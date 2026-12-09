@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+asyncpg
+pydantic[dotenv]
+python-jwt[crypto]
+bcrypt
+python-dotenv
+python-multipart

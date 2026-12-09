@@ -1,0 +1,46 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+compose() {
+  docker compose \
+    -p task-platform \
+    -f "$project_dir/compose.yaml" \
+    -f "$project_dir/compose.ports.yaml" \
+    --env-file "$project_dir/.env.local" \
+    "$@"
+}
+
+case "${1:-}" in
+  build)
+    "$project_dir/scripts/init-env.sh"
+    compose build worker gateway
+    ;;
+  start)
+    "$project_dir/scripts/init-env.sh"
+    compose up -d --wait checkpoint-postgres gateway-postgres
+    compose up -d --wait worker gateway
+    ;;
+  stop)
+    compose stop gateway worker gateway-postgres checkpoint-postgres
+    ;;
+  down)
+    compose down --remove-orphans
+    ;;
+  status)
+    compose ps --all
+    ;;
+  logs)
+    compose logs --tail 200 "${2:-worker}"
+    ;;
+  smoke)
+    engine=${2:-direct}
+    failure_mode=${3:-none}
+    compose run --rm --no-deps --entrypoint python worker \
+      -m task_platform.smoke --engine "$engine" --failure-mode "$failure_mode"
+    ;;
+  *)
+    echo "Usage: $0 {build|start|stop|down|status|logs [service]|smoke [direct|langgraph] [none|connection|policy|timeout]}" >&2
+    exit 2
+    ;;
+esac

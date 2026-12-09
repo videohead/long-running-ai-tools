@@ -1,0 +1,145 @@
+name: task-platform
+
+services:
+  gateway-postgres:
+    image: postgres:16.11
+    environment:
+      POSTGRES_DB: task_gateway
+      POSTGRES_USER: task_gateway_app
+      POSTGRES_PASSWORD: ${GATEWAY_POSTGRES_PASSWORD:?Run ./scripts/init-env.sh first}
+    volumes:
+      - task_gateway_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U task_gateway_app -d task_gateway"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: local
+      options:
+        max-file: "5"
+        max-size: 25m
+
+  checkpoint-postgres:
+    image: postgres:16.11
+    environment:
+      POSTGRES_DB: task_checkpoints
+      POSTGRES_USER: task_checkpoint_app
+      POSTGRES_PASSWORD: ${CHECKPOINT_POSTGRES_PASSWORD:?Run ./scripts/init-env.sh first}
+    volumes:
+      - task_checkpoint_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U task_checkpoint_app -d task_checkpoints"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: local
+      options:
+        max-file: "5"
+        max-size: 25m
+
+  gateway:
+    build:
+      context: .
+    image: local/task-platform-worker:0.1.0
+    network_mode: host
+    command: ["uvicorn", "task_platform.gateway.app:app", "--host", "127.0.0.1", "--port", "8020"]
+    env_file:
+      - .env.hatchet
+      - .env.local
+    environment:
+      GATEWAY_DATABASE_URL: postgresql://task_gateway_app:${GATEWAY_POSTGRES_PASSWORD}@127.0.0.1:15437/task_gateway?sslmode=disable
+      TASK_GATEWAY_FAULT_INJECTION: "true"
+      TASK_PLATFORM_LOG_LEVEL: INFO
+    depends_on:
+      gateway-postgres:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8020/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    logging:
+      driver: local
+      options:
+        max-file: "5"
+        max-size: 25m
+
+  worker:
+    build:
+      context: .
+    image: local/task-platform-worker:0.1.0
+    network_mode: host
+    env_file:
+      - .env.hatchet
+      - .env.local
+    environment:
+      CHECKPOINT_DATABASE_URL: postgresql://task_checkpoint_app:${CHECKPOINT_POSTGRES_PASSWORD}@127.0.0.1:15436/task_checkpoints?sslmode=disable
+      LANGGRAPH_STRICT_MSGPACK: "true"
+      TASK_PLATFORM_WORKER_NAME: core-services-test-worker-a
+      TASK_PLATFORM_LOG_LEVEL: INFO
+    depends_on:
+      checkpoint-postgres:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging:
+      driver: local
+      options:
+        max-file: "5"
+        max-size: 25m
+
+  worker-b:
+    profiles: ["reassignment"]
+    build:
+      context: .
+    image: local/task-platform-worker:0.1.0
+    network_mode: host
+    env_file:
+      - .env.hatchet
+      - .env.local
+    environment:
+      CHECKPOINT_DATABASE_URL: postgresql://task_checkpoint_app:${CHECKPOINT_POSTGRES_PASSWORD}@127.0.0.1:15436/task_checkpoints?sslmode=disable
+      LANGGRAPH_STRICT_MSGPACK: "true"
+      TASK_PLATFORM_WORKER_NAME: core-services-test-worker-b
+      TASK_PLATFORM_LOG_LEVEL: INFO
+    depends_on:
+      checkpoint-postgres:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+    stop_grace_period: 30s
+    logging:
+      driver: local
+      options:
+        max-file: "5"
+        max-size: 25m
+
+volumes:
+  task_checkpoint_postgres_data:
+  task_gateway_postgres_data:

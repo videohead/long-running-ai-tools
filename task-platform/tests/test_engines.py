@@ -1,0 +1,59 @@
+import pytest
+from pydantic import ValidationError
+
+from task_platform.contracts import SmokeTaskInput
+from task_platform.engines.langgraph import graph_engine_for
+from task_platform.engines.direct import DirectExecutionEngine
+
+
+@pytest.mark.asyncio
+async def test_direct_engine_normalizes_message() -> None:
+    request = SmokeTaskInput(
+        request_id="test-direct",
+        message="  Durable Hello  ",
+        engine="direct",
+    )
+
+    result = await DirectExecutionEngine().execute(request)
+
+    assert result.normalized_message == "durable hello"
+    assert result.engine == "direct"
+    assert result.checkpoint_thread_id is None
+    assert [event.status for event in result.trace.timeline] == [
+        "started",
+        "completed",
+    ]
+    assert result.trace.correlation_id == request.request_id
+
+
+def test_delay_is_bounded() -> None:
+    with pytest.raises(ValidationError):
+        SmokeTaskInput(
+            request_id="test-delay",
+            message="delay",
+            delay_seconds=61,
+        )
+
+
+def test_langgraph_v1_requires_allowlisted_graph_and_subject(monkeypatch) -> None:
+    with pytest.raises(ValidationError):
+        SmokeTaskInput(
+            request_id="graph-missing",
+            message="Normalize me",
+            workflow="langgraph_v1",
+        )
+
+    request = SmokeTaskInput(
+        request_id="graph-ok",
+        message="Normalize me",
+        workflow="langgraph_v1",
+        graph_name="normalize_text",
+        subject_id="user-a",
+        chat_id="chat-a",
+        parent_run_id="run-a",
+        parent_task_id="task-a",
+    )
+
+    monkeypatch.setenv("CHECKPOINT_DATABASE_URL", "postgresql://test")
+    engine = graph_engine_for(request)
+    assert engine.__class__.__name__ == "LangGraphExecutionEngine"

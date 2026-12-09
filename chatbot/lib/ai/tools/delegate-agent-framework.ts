@@ -1,0 +1,801 @@
+import { tool, type UIMessageStreamWriter } from "ai";
+import { Agent as UndiciAgent } from "undici";
+import { z } from "zod";
+import { context, propagation } from "@opentelemetry/api";
+import { classifyUpstreamErrorMessage } from "@/lib/ai/classify-upstream-error";
+import { logger } from "@/lib/logger";
+import type { ChatMessage } from "@/lib/types";
+
+const AGENT_FRAMEWORK_URL =
+  process.env.AGENT_FRAMEWORK_URL ?? "http://agent-framework:8000";
+
+// The harness holds POST /chat open without sending response headers until the
+// entire agent run completes (up to MAX_RUN_SECONDS=1800 on the server, see
+// agent-framework-service/app.py). Node's default undici headersTimeout
+// (~300s) fires before that, aborting the request with HeadersTimeoutError and
+// surfacing as a false "harness unavailable" while the run is still
+// legitimately in progress. Give the dispatcher a headers and body ceiling
+// above the harness budget so long delegations can complete. Keep this above
+// MAX_RUN_SECONDS * 1000 if that env var changes.
+const HARNESS_RUN_BUDGET_MS = 1_830_000;
+const agentFrameworkDispatcher = new UndiciAgent({
+  headersTimeout: HARNESS_RUN_BUDGET_MS + 30_000,
+  bodyTimeout: HARNESS_RUN_BUDGET_MS + 30_000,
+});
+
+// How often to poll the harness's /runs/{session_id}/progress endpoint while
+// the main /chat request is still in flight. The harness loop can run for
+// several minutes with nothing but this polling to report back.
+const PROGRESS_POLL_INTERVAL_MS = 6000;
+
+const agentFrameworkResponseSchema = z.object({
+  finish_reason: z.string().nullable().optional(),
+  model: z.string().optional(),
+  pending_tasks: z.array(z.string()).default([]),
+  response: z.string().trim().min(1),
+  status: z.enum(["completed", "incomplete"]).optional(),
+});
+
+// Structured error detail the harness attaches to a 502 when its own run
+// fails (see agent-framework-service/app.py's _classify_upstream_error).
+// Older/unrebuilt harness instances may still return a plain string detail,
+// so every field here is optional and callers must fall back to classifying
+// the raw text themselves.
+const agentFrameworkErrorDetailSchema = z.object({
+  component: z.string().optional(),
+  error: z.string().optional(),
+  message: z.string().optional(),
+  raw: z.string().optional(),
+});
+
+const agentFrameworkProgressSchema = z.object({
+  active: z.boolean().optional(),
+  elapsed_s: z.number(),
+  history: z.array(z.string()).default([]),
+  iteration: z.number(),
+  last_event: z.string(),
+  last_tool: z.string().nullable(),
+  max_iterations: z.number(),
+});
+
+// --- Long-running task schemas (async request-reply pattern) ---
+
+const taskSubmitResponseSchema = z.object({
+  task_id: z.string(),
+  session_id: z.string(),
+  status: z.string(),
+  message: z.string().optional(),
+});
+
+const taskStatusSchema = z.object({
+  task_id: z.string(),
+  session_id: z.string(),
+  status: z.string(),
+  progress_pct: z.number(),
+  current_step: z.number(),
+  total_steps: z.number(),
+  last_event: z.string(),
+  history: z.array(z.string()).default([]),
+  step_status: z.object({
+    current_step: z.number(),
+    total_steps: z.number(),
+    steps: z.array(z.object({
+      step: z.number(),
+      title: z.string(),
+      status: z.string(),
+      duration_s: z.number().nullable().optional(),
+    })).default([]),
+    completed: z.number(),
+    failed: z.number(),
+  }).default({ current_step: 0, total_steps: 0, steps: [], completed: 0, failed: 0 }),
+  verdict: z.string().nullable().optional(),
+  verdict_summary: z.string().nullable().optional(),
+  response: z.string().default(""),
+  error: z.string().nullable().optional(),
+  finish_reason: z.string().nullable().optional(),
+  created_at: z.string(),
+  updated_at: z.string(),
+  started_at: z.string().nullable().optional(),
+  finished_at: z.string().nullable().optional(),
+  total_duration_s: z.number().nullable().optional(),
+  tokens_used: z.number().default(0),
+  tokens_budget: z.number().default(0),
+  user_interventions: z.array(z.object({
+    step: z.number(),
+    input: z.string(),
+    timestamp: z.string(),
+  })).default([]),
+  active: z.boolean().default(false),
+});
+
+const platformTaskSchema = z.object({
+  session_id: z.string(),
+  platform_task_id: z.string(),
+  correlation_id: z.string(),
+  status: z.enum(["admitted", "executing", "evaluating", "verified", "partial", "failed"]),
+  gateway_status: z.string(),
+  plan: z.array(z.object({
+    step: z.number(),
+    title: z.string(),
+    detail: z.string(),
+    tools: z.array(z.string()).default([]),
+  })).default([]),
+  verdict: z.string().nullable().optional(),
+  verdict_summary: z.string().nullable().optional(),
+  response: z.string().default(""),
+  error: z.string().nullable().optional(),
+});
+
+// How often to poll the task status endpoint while a long-running task is in
+// flight. The task runner checkpoints after each plan step, so progress
+// updates are available at each step boundary.
+const TASK_POLL_INTERVAL_MS = 5000;
+
+function agentFrameworkHeaders(sessionId: string, runId: string) {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-Chat-ID": sessionId,
+    "X-Run-ID": runId,
+  };
+  propagation.inject(context.active(), headers);
+  return headers;
+}
+
+function platformPollIntervalMs() {
+  const configured = Number(process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS);
+  return Number.isFinite(configured) && configured >= 0
+    ? configured
+    : TASK_POLL_INTERVAL_MS;
+}
+
+// Maximum time to wait for a task to complete before giving up on polling.
+// This is much longer than the synchronous /chat budget because tasks can
+// run for hours or days with user interventions.
+const TASK_MAX_WAIT_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+// A single poll result from GET /runs/{session_id}/progress, shaped for
+// rendering: a short human-readable summary plus the harness's deduped event
+// log so the UI can show a turn-by-turn timeline instead of only the latest
+// line (which otherwise looks identical to a hang once nothing new happens
+// between polls).
+type AgentFrameworkProgressUpdate = {
+  elapsedS: number;
+  history: string[];
+  iteration: number;
+  maxIterations: number;
+  message: string;
+};
+
+// Upper bound for watching someone else's already-running session via the
+// 409 "busy" path. Matches agent-framework-service's own MAX_RUN_SECONDS
+// default so we never wait meaningfully longer than the harness itself would
+// before giving up on a run.
+const BUSY_SESSION_WATCH_TIMEOUT_MS = 1_800_000;
+
+function busySessionWatchTimeoutMs() {
+  const configured = Number(process.env.CHATBOT_BUSY_SESSION_WATCH_TIMEOUT_MS);
+  return Number.isFinite(configured) && configured >= 0
+    ? configured
+    : BUSY_SESSION_WATCH_TIMEOUT_MS;
+}
+
+async function fetchAgentFrameworkProgress(
+  sessionId: string
+): Promise<(AgentFrameworkProgressUpdate & { active: boolean }) | null> {
+  try {
+    const response = await fetch(
+      `${AGENT_FRAMEWORK_URL}/runs/${sessionId}/progress`,
+      { signal: AbortSignal.timeout(4000) }
+    );
+    if (!response.ok) {
+      return null;
+    }
+    const parsed = agentFrameworkProgressSchema.safeParse(
+      await response.json()
+    );
+    if (!parsed.success) {
+      return null;
+    }
+    const {
+      active,
+      elapsed_s,
+      history,
+      iteration,
+      last_event,
+      last_tool,
+      max_iterations,
+    } = parsed.data;
+    const toolSuffix = last_tool ? ` (${last_tool})` : "";
+    return {
+      active: active ?? true,
+      elapsedS: elapsed_s,
+      history,
+      iteration,
+      maxIterations: max_iterations,
+      message: `Agent Framework: ${last_event}${toolSuffix} \u2014 step ${iteration}/${max_iterations}, ${Math.round(elapsed_s)}s elapsed`,
+    };
+  } catch {
+    // Progress polling is best-effort; the main /chat request is the source
+    // of truth, so a failed poll just means one fewer status update.
+    return null;
+  }
+}
+
+/**
+ * Watch an already-running session's progress until it frees up (or we time
+ * out), surfacing the same live updates a normal run would. Without this, a
+ * duplicate/concurrent delegation that hits the harness's 409 "busy" response
+ * returns one static sentence and then the UI goes completely silent for
+ * however long the original run takes — indistinguishable from a hang.
+ */
+async function watchBusySession(
+  sessionId: string,
+  onProgress?: (update: AgentFrameworkProgressUpdate) => void
+): Promise<"freed" | "timed_out"> {
+  const deadline = Date.now() + busySessionWatchTimeoutMs();
+  while (Date.now() < deadline) {
+    const progress = await fetchAgentFrameworkProgress(sessionId);
+    if (progress) {
+      onProgress?.(progress);
+      if (!progress.active) {
+        return "freed";
+      }
+    }
+    await new Promise((resolve) =>
+      setTimeout(resolve, PROGRESS_POLL_INTERVAL_MS)
+    );
+  }
+  return "timed_out";
+}
+
+// --- Long-running task functions (async request-reply pattern) ---
+
+/**
+ * Submit a long-running task to the agent framework. Returns immediately
+ * with a task_id (202 Accepted). The task executes in the background.
+ */
+async function submitAgentFrameworkTask(
+  request: string,
+  sessionId: string,
+  modelId: string | undefined,
+  runId: string
+): Promise<{ taskId: string; sessionId: string; status: string } | null> {
+  try {
+    const body: Record<string, string> = {
+      message: request,
+      session_id: sessionId,
+      run_id: runId,
+    };
+    if (modelId) {
+      body.model = modelId;
+    }
+
+    const response = await fetch(`${AGENT_FRAMEWORK_URL}/tasks`, {
+      body: JSON.stringify(body),
+      headers: agentFrameworkHeaders(sessionId, runId),
+      method: "POST",
+      signal: AbortSignal.timeout(10_000), // Short timeout: should return 202 quickly
+    });
+
+    if (!response.ok) {
+      logger.error("agent_framework.task.submit_failed", {
+        httpStatus: response.status,
+        runId,
+        sessionId,
+      });
+      return null;
+    }
+
+    const parsed = taskSubmitResponseSchema.safeParse(await response.json());
+    if (!parsed.success) {
+      logger.error("agent_framework.task.submit_parse_failed", {
+        runId,
+        sessionId,
+      });
+      return null;
+    }
+
+    logger.info("agent_framework.task.submitted", {
+      taskId: parsed.data.task_id,
+      runId,
+      sessionId,
+    });
+    return {
+      taskId: parsed.data.task_id,
+      sessionId: parsed.data.session_id,
+      status: parsed.data.status,
+    };
+  } catch (error) {
+    logger.error("agent_framework.task.submit_error", {
+      error,
+      runId,
+      sessionId,
+    });
+    return null;
+  }
+}
+
+/**
+ * Poll the status of a long-running task. Returns the task status or null
+ * if the task is not found.
+ */
+async function fetchAgentFrameworkTaskStatus(
+  sessionId: string
+): Promise<{
+  status: string;
+  progressPct: number;
+  currentStep: number;
+  totalSteps: number;
+  lastEvent: string;
+  history: string[];
+  response: string;
+  verdict: string | null;
+  error: string | null;
+  active: boolean;
+} | null> {
+  try {
+    const response = await fetch(
+      `${AGENT_FRAMEWORK_URL}/tasks/session/${sessionId}`,
+      { signal: AbortSignal.timeout(5000) }
+    );
+    if (!response.ok) {
+      return null;
+    }
+    const parsed = taskStatusSchema.safeParse(await response.json());
+    if (!parsed.success) {
+      return null;
+    }
+    const t = parsed.data;
+    return {
+      status: t.status,
+      progressPct: t.progress_pct,
+      currentStep: t.current_step,
+      totalSteps: t.total_steps,
+      lastEvent: t.last_event,
+      history: t.history,
+      response: t.response,
+      verdict: t.verdict ?? null,
+      error: t.error ?? null,
+      active: t.active,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Poll a long-running task until it completes, fails, or times out.
+ * Surfaces progress updates via the onProgress callback.
+ */
+async function pollAgentFrameworkTask(
+  sessionId: string,
+  onProgress?: (update: AgentFrameworkProgressUpdate) => void
+): Promise<{
+  outcome: "completed" | "failed" | "cancelled" | "timed_out";
+  response: string;
+  verdict: string | null;
+  error: string | null;
+}> {
+  const deadline = Date.now() + TASK_MAX_WAIT_MS;
+  let lastStatus = "";
+
+  while (Date.now() < deadline) {
+    const taskStatus = await fetchAgentFrameworkTaskStatus(sessionId);
+    if (taskStatus) {
+      // Emit progress update
+      if (onProgress) {
+        const stepInfo = taskStatus.totalSteps > 0
+          ? `step ${taskStatus.currentStep}/${taskStatus.totalSteps}`
+          : "planning";
+        onProgress({
+          elapsedS: 0,
+          history: taskStatus.history,
+          iteration: taskStatus.currentStep,
+          maxIterations: taskStatus.totalSteps,
+          message: `Agent Framework task: ${taskStatus.lastEvent} \u2014 ${stepInfo}, ${taskStatus.progressPct}%`,
+        });
+      }
+
+      // Check for terminal states
+      if (taskStatus.status === "completed") {
+        return {
+          outcome: "completed",
+          response: taskStatus.response,
+          verdict: taskStatus.verdict,
+          error: null,
+        };
+      }
+      if (taskStatus.status === "failed") {
+        return {
+          outcome: "failed",
+          response: taskStatus.response,
+          verdict: taskStatus.verdict,
+          error: taskStatus.error,
+        };
+      }
+      if (taskStatus.status === "cancelled") {
+        return {
+          outcome: "cancelled",
+          response: taskStatus.response,
+          verdict: null,
+          error: "Task was cancelled.",
+        };
+      }
+
+      // Track status changes for logging
+      if (taskStatus.status !== lastStatus) {
+        logger.info("agent_framework.task.status_changed", {
+          from: lastStatus || "none",
+          to: taskStatus.status,
+          progressPct: taskStatus.progressPct,
+          sessionId,
+        });
+        lastStatus = taskStatus.status;
+      }
+    }
+
+    await new Promise((resolve) =>
+      setTimeout(resolve, TASK_POLL_INTERVAL_MS)
+    );
+  }
+
+  return {
+    outcome: "timed_out",
+    response: "",
+    verdict: null,
+    error: `Task polling timed out after ${TASK_MAX_WAIT_MS / 3600000} hours.`,
+  };
+}
+
+/**
+ * Submit a long-running task and poll until completion. This is the async
+ * alternative to callAgentFramework for tasks that may run for hours or days.
+ */
+export async function callAgentFrameworkTask(
+  request: string,
+  sessionId: string,
+  modelId: string | undefined,
+  runId: string,
+  onProgress?: (update: AgentFrameworkProgressUpdate) => void
+): Promise<string> {
+  const startedAt = Date.now();
+  logger.info("agent_framework.task.start", { modelId, runId, sessionId });
+
+  // Emit immediate acknowledgement
+  onProgress?.({
+    elapsedS: 0,
+    history: [],
+    iteration: 0,
+    maxIterations: 0,
+    message: "Agent Framework: submitting long-running task...",
+  });
+
+  // Submit the task
+  const submitted = await submitAgentFrameworkTask(request, sessionId, modelId, runId);
+  if (!submitted) {
+    // Fall back to synchronous /chat if task submission fails
+    logger.warn("agent_framework.task.fallback_to_chat", { runId, sessionId });
+    return callAgentFramework(request, sessionId, modelId, runId, onProgress);
+  }
+
+  onProgress?.({
+    elapsedS: 0,
+    history: [],
+    iteration: 0,
+    maxIterations: 0,
+    message: `Agent Framework: task ${submitted.taskId} accepted, executing in background...`,
+  });
+
+  // Poll until completion
+  const result = await pollAgentFrameworkTask(sessionId, onProgress);
+
+  const durationMs = Date.now() - startedAt;
+  logger.info("agent_framework.task.result", {
+    durationMs,
+    outcome: result.outcome,
+    runId,
+    sessionId,
+    taskId: submitted.taskId,
+  });
+
+  if (result.outcome === "completed") {
+    const verdictNote = result.verdict
+      ? ` (verdict: ${result.verdict})`
+      : "";
+    return `The Agent Framework task finished${verdictNote}. Report only changes and validation evidenced by its final report.\nTask report:\n${result.response}`;
+  }
+
+  if (result.outcome === "failed") {
+    return `The Agent Framework task failed: ${result.error ?? "unknown error"}. Host changes may already have been applied. Check the session before retrying.\nPartial report:\n${result.response}`;
+  }
+
+  if (result.outcome === "cancelled") {
+    return "The Agent Framework task was cancelled. No further work was done.";
+  }
+
+  // Timed out
+  return `The Agent Framework task is still running after ${TASK_MAX_WAIT_MS / 3600000} hours of polling. The task may still complete in the background. Check back later or re-poll the task status.`;
+}
+
+export async function callAgentFrameworkPlatformTask(
+  request: string,
+  sessionId: string,
+  subjectId: string,
+  runId: string,
+  onProgress?: (update: AgentFrameworkProgressUpdate) => void
+): Promise<string> {
+  const submitResponse = await fetch(`${AGENT_FRAMEWORK_URL}/platform/tasks`, {
+    body: JSON.stringify({
+      message: request,
+      run_id: runId,
+      session_id: sessionId,
+      subject_id: subjectId,
+    }),
+    headers: agentFrameworkHeaders(sessionId, runId),
+    method: "POST",
+    signal: AbortSignal.timeout(180_000),
+  });
+  if (!submitResponse.ok) {
+    throw new Error(`Platform task submission failed with HTTP ${submitResponse.status}`);
+  }
+  let state = platformTaskSchema.parse(await submitResponse.json());
+  const deadline = Date.now() + TASK_MAX_WAIT_MS;
+  let lastStatus = "";
+  while (Date.now() < deadline) {
+    if (state.status !== lastStatus) {
+      onProgress?.({
+        elapsedS: 0,
+        history: state.plan.map((step) => `${step.step}. ${step.title}`),
+        iteration: state.status === "evaluating" ? 2 : 1,
+        maxIterations: 2,
+        message: `Durable task: ${state.status} (execution: ${state.gateway_status})`,
+      });
+      lastStatus = state.status;
+    }
+    if (["verified", "partial", "failed"].includes(state.status)) {
+      if (state.status === "verified") {
+        return `The durable task completed and MAF verified the evidence (verdict: ${state.verdict ?? "PASS"}).\n${state.response}`;
+      }
+      return `The durable task completed without a passing verification (status: ${state.status}, verdict: ${state.verdict ?? "not reported"}).\n${state.response || state.error || "No verified result was produced."}`;
+    }
+    await new Promise((resolve) => setTimeout(resolve, platformPollIntervalMs()));
+    const pollResponse = await fetch(
+      `${AGENT_FRAMEWORK_URL}/platform/tasks/${encodeURIComponent(sessionId)}?subject_id=${encodeURIComponent(subjectId)}`,
+      { signal: AbortSignal.timeout(180_000) }
+    );
+    if (!pollResponse.ok) {
+      throw new Error(`Platform task poll failed with HTTP ${pollResponse.status}`);
+    }
+    state = platformTaskSchema.parse(await pollResponse.json());
+  }
+  return "The durable task is still running after the polling window. Its session remains persisted and can be checked later.";
+}
+
+export async function callAgentFramework(
+  request: string,
+  sessionId: string,
+  modelId: string | undefined = undefined,
+  runId: string = "",
+  onProgress?: (update: AgentFrameworkProgressUpdate) => void
+) {
+  const startedAt = Date.now();
+  logger.info("agent_framework.delegate.start", { modelId, runId, sessionId });
+
+  // Emit immediately so the user sees an acknowledgement the moment the
+  // delegation starts; the recurring interval alone left a 6-10s silent gap
+  // before the first progress poll fired.
+  onProgress?.({
+    elapsedS: 0,
+    history: [],
+    iteration: 0,
+    maxIterations: 0,
+    message: "Agent Framework: delegation started...",
+  });
+  const pollProgress = () => {
+    fetchAgentFrameworkProgress(sessionId).then((progress) => {
+      if (progress) {
+        onProgress?.(progress);
+      }
+    });
+  };
+  const initialPollTimer = onProgress
+    ? setTimeout(pollProgress, 500)
+    : undefined;
+  const pollTimer = onProgress
+    ? setInterval(pollProgress, PROGRESS_POLL_INTERVAL_MS)
+    : undefined;
+
+  try {
+    const body: Record<string, string> = {
+      message: request,
+      session_id: sessionId,
+    };
+    if (runId) {
+      body.run_id = runId;
+    }
+    if (modelId) {
+      body.model = modelId;
+    }
+
+    const response = await fetch(`${AGENT_FRAMEWORK_URL}/chat`, {
+      body: JSON.stringify(body),
+      headers: agentFrameworkHeaders(sessionId, runId),
+      method: "POST",
+      signal: AbortSignal.timeout(HARNESS_RUN_BUDGET_MS),
+      // @ts-expect-error - `dispatcher` is a valid undici fetch option but is
+      // not present in the DOM/lib fetch RequestInit type.
+      dispatcher: agentFrameworkDispatcher,
+    });
+    const bodyResult: unknown = await response.json();
+    if (!response.ok) {
+      const parsed = z
+        .object({ detail: z.unknown().optional() })
+        .safeParse(bodyResult);
+      const detail = parsed.success ? parsed.data.detail : undefined;
+      if (response.status === 409) {
+        logger.warn("agent_framework.delegate.busy", { runId, sessionId });
+        onProgress?.({
+          elapsedS: 0,
+          history: [],
+          iteration: 0,
+          maxIterations: 0,
+          message:
+            "Agent Framework: waiting for this conversation's already-running delegation to finish...",
+        });
+        const outcome = await watchBusySession(sessionId, onProgress);
+        logger.info("agent_framework.delegate.busy_watch_done", {
+          outcome,
+          runId,
+          sessionId,
+        });
+        return outcome === "freed"
+          ? "The previously active Agent Framework run for this conversation has now finished. No new work was started for this request. Relay that its result should already be visible above; if this request still needs doing, say so and it will be sent as a new delegation."
+          : "The previously active Agent Framework run for this conversation has not finished within the wait window. No new work was started for this request. Do not claim the service or filesystem is unavailable; the original run may still complete separately.";
+      }
+      // Prefer the harness's own classification (it has the real exception
+      // object and knows which component failed) over re-parsing a
+      // stringified blob here. Fall back to classifying the raw text for
+      // harness versions that still return a plain string detail.
+      const detailInfo = agentFrameworkErrorDetailSchema.safeParse(detail);
+      const classifiedMessage =
+        detailInfo.success && detailInfo.data.message
+          ? `${detailInfo.data.message}${
+              detailInfo.data.component
+                ? ` (failure layer: ${detailInfo.data.component})`
+                : ""
+            }`
+          : classifyUpstreamErrorMessage(
+              typeof detail === "string"
+                ? detail
+                : JSON.stringify(detail ?? "no error detail")
+            );
+      logger.error("agent_framework.delegate.upstream_error", {
+        component: detailInfo.success ? detailInfo.data.component : undefined,
+        httpStatus: response.status,
+        raw: detailInfo.success ? detailInfo.data.raw : detail,
+        runId,
+        sessionId,
+      });
+      throw new Error(
+        `Agent Framework returned HTTP ${response.status}: ${classifiedMessage}`
+      );
+    }
+    const result = agentFrameworkResponseSchema.parse(bodyResult);
+
+    const completed =
+      result.status === "completed" &&
+      result.pending_tasks.length === 0 &&
+      result.finish_reason === "stop";
+    const log = completed ? logger.info : logger.warn;
+    log("agent_framework.delegate.result", {
+      durationMs: Date.now() - startedAt,
+      finishReason: result.finish_reason,
+      model: result.model,
+      pendingTaskCount: result.pending_tasks.length,
+      runId,
+      sessionId,
+      status: completed ? "completed" : "incomplete",
+    });
+    if (!completed) {
+      const pending = result.pending_tasks.length
+        ? `\nRemaining tasks:\n${result.pending_tasks.map((task) => `- ${task}`).join("\n")}`
+        : "";
+      return `The Agent Framework run is incomplete or its completion is unverified (finish reason: ${result.finish_reason ?? "not reported"}). Host changes may already have been applied. This is not proof of a filesystem outage. Do not claim the requested work is complete, do not create a substitute artifact, and do not retry the same delegation blindly. Relay the harness status report below to the user verbatim, then add one sentence offering to continue the work (a follow-up delegation resumes the same harness session and its remaining tasks).${pending}\nHarness status report:\n${result.response}`;
+    }
+    return `The Agent Framework run finished. Report only changes and validation evidenced by its final report; do not infer that unmentioned work was completed or create a substitute artifact.\nHarness report:\n${result.response}`;
+  } catch (error) {
+    logger.error("agent_framework.delegate.error", {
+      durationMs: Date.now() - startedAt,
+      error,
+      runId,
+      sessionId,
+    });
+    if (error instanceof Error && error.name === "TimeoutError") {
+      return "The Agent Framework request timed out. Host changes may already have been applied. Check the session and project before retrying; do not claim the work is complete.";
+    }
+    if (error instanceof z.ZodError) {
+      return "The Agent Framework returned an invalid response. The request is not verified as complete; check service logs before retrying.";
+    }
+    return error instanceof Error &&
+      error.message.startsWith("Agent Framework returned HTTP")
+      ? `${error.message.slice(0, 500)}. The request failed; host changes may already have been applied. Check the session before retrying.`
+      : "The Agent Framework harness is currently unavailable. Please check that the agent-framework-mcp service is running and accessible. See service logs for details.";
+  } finally {
+    if (initialPollTimer) {
+      clearTimeout(initialPollTimer);
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+    }
+  }
+}
+
+export function createAgentFrameworkTool(
+  sessionId: string,
+  modelId: string | undefined = undefined,
+  progress?: {
+    dataStream: UIMessageStreamWriter<ChatMessage>;
+    modelName: string;
+    runId?: string;
+  },
+  platform?: {
+    subjectId: string;
+  },
+) {
+  let execution: Promise<string> | undefined;
+  return tool({
+    description:
+      "Delegate host project implementation, complex model-broker, MCP, stack-diagnostics, research, or multiagent work to the Microsoft Agent Framework harness. It can read, edit, browse the web, and validate host projects. Supports long-running multi-step tasks with checkpointing and user intervention. Use direct tools for simple single operations.",
+    execute: ({ request }) => {
+      if (execution) {
+        logger.warn("agent_framework.delegate.duplicate", { sessionId });
+        return execution;
+      }
+      const onProgress = progress
+        ? (update: AgentFrameworkProgressUpdate) => {
+            progress.dataStream.write({
+              data: {
+                elapsedS: update.elapsedS,
+                history: update.history,
+                iteration: update.iteration,
+                maxIterations: update.maxIterations,
+                message: update.message,
+                modelId: modelId ?? "",
+                modelName: progress.modelName,
+                phase: "thinking",
+              },
+              transient: true,
+              type: "data-waiting-status",
+            });
+          }
+        : undefined;
+      // Use the async task pattern: submit to /tasks (202), then poll
+      // /tasks/session/{id} until completion. Falls back to synchronous
+      // /chat if task submission fails.
+      execution = platform
+        ? callAgentFrameworkPlatformTask(
+            request,
+            sessionId,
+            platform.subjectId,
+            progress?.runId ?? crypto.randomUUID(),
+            onProgress
+          )
+        : callAgentFrameworkTask(
+            request,
+            sessionId,
+            modelId,
+            progress?.runId ?? "",
+            onProgress
+          );
+      return execution;
+    },
+    inputSchema: z.object({
+      request: z
+        .string()
+        .min(1)
+        .describe(
+          "A complete, self-contained request for the multiagent harness."
+        ),
+    }),
+  });
+}

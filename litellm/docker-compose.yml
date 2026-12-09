@@ -1,0 +1,63 @@
+name: litellm
+
+services:
+  litellm:
+    image: ghcr.io/berriai/litellm:v1.106.2
+    entrypoint: /app/entrypoint.sh
+    command: ["--config", "/app/config.yaml"]
+    ports:
+      # Loopback-only publish: Traefik (host-net) and host-net consumers
+      # (chatbot, agent-framework) reach this via 127.0.0.1:4200. Other
+      # containers use the ai-mesh network directly, so no LAN or public
+      # exposure of the proxy port is needed.
+      - "127.0.0.1:4200:4000"
+    networks:
+      default:
+        gw_priority: 1
+      ai-mesh: {}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+      - "videohead.duckdns.org:host-gateway"
+    environment:
+      STORE_MODEL_IN_DB: "True"
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set in .env}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY must be set in .env}
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./entrypoint.sh:/app/entrypoint.sh:ro
+      - /opt/provider-keys:/opt/provider-keys:ro
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness')\""]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
+
+  db:
+    image: postgres:16
+    ports:
+      - "127.0.0.1:5433:5432"
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: llmproxy
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+    volumes:
+      - litellm_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d litellm -U llmproxy"]
+      interval: 1s
+      timeout: 5s
+      start_period: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  litellm_postgres_data:
+    name: litellm_postgres_data
+
+networks:
+  ai-mesh:
+    external: true
+    name: ai-mesh

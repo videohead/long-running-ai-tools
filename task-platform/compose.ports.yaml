@@ -1,0 +1,7 @@
+services:
+  checkpoint-postgres:
+    ports:
+      - "127.0.0.1:15436:5432"
+  gateway-postgres:
+    ports:
+      - "127.0.0.1:15437:5432"

@@ -1,0 +1,80 @@
+# Secrets and local environment
+**/.env
+**/.env.*
+!**/.env.example
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/credentials.json
+**/secrets.yaml
+
+task-platform/.gateway-token
+
+# Runtime state and persisted service data
+agent-framework-service/data/
+browser-mcp/data/
+chatbot/logs/
+chatbot/generated-media/
+chatbot/.runtime/
+filebrowser/data/
+
+# Dependencies and virtual environments
+**/node_modules/
+**/.pnpm-store/
+**/.pnp/
+**/.pnp.js
+**/.venv/
+**/venv/
+
+# Build and framework output
+**/.next/
+**/.turbo/
+**/.vercel/
+**/dist/
+**/build/
+**/out/
+**/site/
+**/.cache/
+
+# Python caches and packaging
+**/__pycache__/
+**/*.py[cod]
+**/*.egg-info/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/.tox/
+**/.nox/
+
+# Test and coverage output
+**/coverage/
+**/.coverage
+**/.coverage.*
+**/htmlcov/
+**/test-results/
+**/playwright-report/
+**/blob-report/
+
+# Logs, local databases, and process files
+**/*.log
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+**/*.pid
+**/*.sock
+
+# Editor and operating-system files
+**/.DS_Store
+**/.idea/
+**/.vscode/
+**/*.swp
+**/*~
+
+# Local generated catalog/state
+chatbot/model-catalog.json
+chatbot/model-catalog.*.json
+chatbot/next-env.d.ts
+chatbot/tsconfig.tsbuildinfo
+chatbot/deploy/production/state/
+chatbot/deploy/production/releases/

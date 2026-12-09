@@ -1,0 +1,6 @@
+.env.hatchet
+.gateway-token
+.pytest_cache/
+__pycache__/
+evidence/failure-matrix-*.json
+evidence/reassignment-*.json

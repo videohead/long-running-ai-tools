@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+compose() {
+  docker compose -p hatchet-control -f "$project_dir/compose.yaml" --env-file "$project_dir/.env" "$@"
+}
+
+case "${1:-}" in
+  start)
+    "$project_dir/scripts/init-env.sh"
+    compose up -d --wait
+    ;;
+  stop)
+    compose stop
+    ;;
+  down)
+    compose down --remove-orphans
+    ;;
+  status)
+    compose ps --all
+    ;;
+  logs)
+    compose logs --tail 200 "${2:-hatchet}"
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|down|status|logs [service]}" >&2
+    exit 2
+    ;;
+esac

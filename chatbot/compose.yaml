@@ -1,0 +1,141 @@
+name: chatbot
+
+services:
+  web:
+    build:
+      context: .
+      dockerfile: deploy/production/Dockerfile
+    image: local/chatbot:latest
+    network_mode: host
+    env_file:
+      - .env.local
+    environment:
+      AGENT_FRAMEWORK_URL: http://127.0.0.1:8000
+      AUTH_SERVICE_URL: http://127.0.0.1:8002
+      AUTH_SECRET_FILE: /run/secrets/chatbot-auth-secret
+      AUTH_TRUST_HOST: "true"
+      AUTH_URL: https://videohead.duckdns.org
+      CHATBOT_DEPLOYMENT_LABEL: production
+      NEXT_PUBLIC_DEFAULT_CHAT_MODEL: "local/spark-qwen3.8-flash-next"
+      CHATBOT_MEMORY_ENABLED: "true"
+      CHATBOT_MEMORY_MIN_CONTENT_CHARS: "500"
+      CHATBOT_LOG_BODIES: "false"
+      CHATBOT_LOG_DIR: /app/logs
+      CHATBOT_LOG_LEVEL: info
+      HOSTNAME: 127.0.0.1
+      CHATBOT_POSTGRES_DATABASE: chatbot
+      CHATBOT_POSTGRES_HOST: 127.0.0.1
+      CHATBOT_POSTGRES_PASSWORD_FILE: /run/secrets/chatbot-postgres-password
+      CHATBOT_POSTGRES_PORT: "5433"
+      CHATBOT_POSTGRES_USER: chatbot_app
+      # Auth postgres (dedicated User table)
+      AUTH_POSTGRES_DATABASE: auth
+      AUTH_POSTGRES_HOST: 127.0.0.1
+      AUTH_POSTGRES_PASSWORD_FILE: /run/secrets/auth-postgres-password
+      AUTH_POSTGRES_PORT: "5434"
+      AUTH_POSTGRES_USER: auth_app
+      LITELLM_API_KEY_FILE: /run/secrets/litellm-client-key
+      LITELLM_BASE_URL: http://127.0.0.1:4200/v1
+      LOG_LEVEL: info
+      NEXT_TELEMETRY_DISABLED: "1"
+      NODE_ENV: production
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+    secrets:
+      - auth-postgres-password
+      - chatbot-auth-secret
+      - chatbot-postgres-password
+      - litellm-client-key
+    volumes:
+      - type: bind
+        source: ./logs
+        target: /app/logs
+        bind:
+          create_host_path: false
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - fetch('http://127.0.0.1:3000/api/auth/session').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 20s
+    logging:
+      driver: local
+      options:
+        max-file: "5"
+        max-size: 25m
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+      - /app/.next/cache:size=256m,uid=1000,gid=1000,mode=0700
+    security_opt:
+      - no-new-privileges:true
+
+  auth-fastapi:
+    build:
+      context: ./auth-service
+    image: local/chatbot-auth-fastapi:latest
+    network_mode: host
+    command: ["python", "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8002"]
+    environment:
+      AUTH_SERVICE_PORT: "8002"
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: "5434"
+      POSTGRES_DB: auth
+      POSTGRES_USER: auth_app
+      SECRET_KEY_FILE: /run/secrets/chatbot-auth-secret
+    secrets:
+      - auth-postgres-password
+      - chatbot-auth-secret
+    depends_on:
+      auth-postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-file: "5"
+        max-size: 25m
+
+  auth-postgres:
+    image: postgres:16
+    container_name: chatbot-auth-db
+    environment:
+      POSTGRES_DB: auth
+      POSTGRES_USER: auth_app
+      POSTGRES_PASSWORD_FILE: /run/secrets/auth-postgres-password
+    ports:
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - chatbot_auth_postgres_data:/var/lib/postgresql/data
+    secrets:
+      - auth-postgres-password
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U auth_app -d auth
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-file: "5"
+        max-size: 25m
+
+volumes:
+  chatbot_auth_postgres_data:
+
+secrets:
+  auth-postgres-password:
+    file: /etc/chatbot/secrets/auth-postgres-password
+  chatbot-auth-secret:
+    file: /etc/chatbot/secrets/auth-secret
+  chatbot-postgres-password:
+    file: /etc/chatbot/secrets/postgres-password
+  litellm-client-key:
+    file: /etc/chatbot/secrets/litellm-client.key

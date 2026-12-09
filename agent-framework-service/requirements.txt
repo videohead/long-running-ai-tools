@@ -1,0 +1,14 @@
+# Pinned to the versions running in the deployed image for reproducible builds.
+# Bump deliberately and rebuild -- do not let a rebuild silently drift.
+agent-framework-core==1.17.0
+agent-framework-openai==1.14.2
+fastapi==0.165.0
+fastembed==0.7.4
+httpx==0.29.0
+mcp==1.30.0
+psycopg2-binary==2.9.13
+python-dotenv==1.2.4
+opentelemetry-api==1.44.0
+opentelemetry-sdk==1.44.0
+opentelemetry-exporter-otlp-proto-http==1.44.0
+uvicorn[standard]==0.55.0

@@ -1,0 +1,191 @@
+services:
+  agent-framework:
+    build: .
+    image: agent-framework-service:latest
+    container_name: agent-framework
+    # Host user videohead (1001) : optusers (1005) so ./data is writable.
+    user: "1001:1005"
+    network_mode: host
+    command: ["uvicorn", "app:app", "--host", "127.0.0.1", "--port", "8000"]
+    env_file:
+      - ../litellm/.env
+    environment:
+      OPENAI_BASE_URL: "http://127.0.0.1:4200/v1"
+      OPENAI_MODEL: "local/spark-qwen3.8-flash-next"
+      # Use the Ubuntu controller directly, not the harness's own MCP bridge.
+      MCP_URL: "http://127.0.0.1:8001/mcp"
+      # Browser mesh peer (headless Chromium), mounted as a second MCP tool so
+      # the harness drives the browser directly. Loopback-only service.
+      BROWSER_MCP_URL: "http://127.0.0.1:8010/mcp"
+      MCP_BRIDGE_ENV_FILE: /run/mcp-bridge/.env
+      # Health-check the browser-mcp mesh peer. The primary MCP controller
+      # (MCP_URL) exposes no HTTP health route, so its reachability is gated by
+      # the loaded-tool count in mcp_runtime instead. This key is advisory.
+      MCP_HEALTH_URL: "http://127.0.0.1:8010/health"
+      MEMORY_SERVICE_URL: "http://127.0.0.1:8003"
+      SESSION_STORE_URL: "http://127.0.0.1:8012"
+      TASK_GATEWAY_ENABLED: "true"
+      TASK_GATEWAY_URL: "http://127.0.0.1:8020"
+      TASK_GATEWAY_TOKEN_FILE: "/run/task-gateway/token"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+      LOG_LEVEL: "INFO"
+      # Alert when a harness run has been active this long, independent of
+      # whether the originating chat is still open (e.g. browser closed,
+      # user walked away, but the model is still spending tokens). Defaults
+      # to MAX_RUN_SECONDS (30 min), so it fires once near the hard timeout.
+      # RUN_ALERT_THRESHOLD_SECONDS: "1800"
+      # Webhook that receives the alert as a JSON POST
+      # ({"event": "agent_framework.run_long_running", "session_id": ...,
+      # "elapsed_s": ..., "last_tool": ...}). Unset = alert is logged only,
+      # never sent. Set to a Slack/Discord/ntfy/custom endpoint to enable.
+      # ALERT_WEBHOOK_URL: ""
+    volumes:
+      - agent-framework-mcp-secrets:/run/mcp-bridge:ro
+      - ../task-platform/.gateway-token:/run/task-gateway/token:ro
+    depends_on:
+      memory-service:
+        condition: service_healthy
+      session-store:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/ready"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Provision once, and preserve the existing .env when the stack restarts.
+  agent-framework-mcp-key:
+    image: agent-framework-service:latest
+    user: "0:0"
+    command: ["python", "mcp_secret_init.py"]
+    environment:
+      MCP_BRIDGE_ENV_FILE: /run/mcp-bridge/.env
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - agent-framework-mcp-secrets:/run/mcp-bridge
+    network_mode: none
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
+  # Streamable-HTTP MCP bridge for VS Code Copilot Chat and other MCP clients.
+  agent-framework-mcp:
+    build: .
+    image: agent-framework-service:latest
+    container_name: agent-framework-mcp
+    user: "1001:1005"
+    command: ["python", "mcp_http_bridge.py"]
+    network_mode: host
+    environment:
+      AF_BASE_URL: "http://127.0.0.1:8000"
+      MCP_BRIDGE_HOST: "127.0.0.1"
+      MCP_BRIDGE_ENV_FILE: /run/mcp-bridge/.env
+      PYTHONDONTWRITEBYTECODE: "1"
+      LOG_LEVEL: "INFO"
+    volumes:
+      - agent-framework-mcp-secrets:/run/mcp-bridge:ro
+    depends_on:
+      agent-framework-mcp-key:
+        condition: service_completed_successfully
+      agent-framework:
+        condition: service_started
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "8", "http://127.0.0.1:8642/ready"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Durable session API. It owns Postgres access so the model orchestrator
+  # only loads and saves session state over HTTP.
+  session-store:
+    build: .
+    image: agent-framework-service:latest
+    container_name: agent-framework-session-store
+    user: "1001:1005"
+    command: ["uvicorn", "session_service:app", "--host", "127.0.0.1", "--port", "8012"]
+    network_mode: host
+    environment:
+      PG_HOST: "127.0.0.1"
+      PG_PORT: "5435"
+      PG_DATABASE: "agent_vectors"
+      PG_USER: "agent_vector_app"
+      PG_PASSWORD_FILE: "/run/secrets/agent-vector-password"
+      LOG_LEVEL: "INFO"
+    volumes:
+      - /etc/chatbot/secrets/agent-vector-password:/run/secrets/agent-vector-password:ro
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8012/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Session-scoped semantic memory backed by pgvector and local CPU embeddings.
+  memory-service:
+    build: .
+    image: agent-framework-service:latest
+    container_name: agent-framework-memory
+    user: "1001:1005"
+    command: ["uvicorn", "memory_service:app", "--host", "127.0.0.1", "--port", "8003"]
+    network_mode: host
+    environment:
+        PG_HOST: "127.0.0.1"
+        PG_PORT: "5435"
+        PG_DATABASE: "agent_vectors"
+        PG_USER: "agent_vector_app"
+        PG_PASSWORD_FILE: "/run/secrets/agent-vector-password"
+        MEMORY_EMBEDDING_MODEL: "BAAI/bge-small-en-v1.5"
+        MEMORY_EMBEDDING_DIMENSIONS: "384"
+        MEMORY_EMBEDDING_CACHE_DIR: "/var/cache/fastembed"
+        HF_HOME: "/var/cache/fastembed/huggingface"
+        HOME: "/var/cache/fastembed"
+        LOG_LEVEL: "INFO"
+    volumes:
+        - /etc/chatbot/secrets/agent-vector-password:/run/secrets/agent-vector-password:ro
+        - agent-memory-model-cache:/var/cache/fastembed
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+        - no-new-privileges:true
+    healthcheck:
+        test: ["CMD", "curl", "-fsS", "--max-time", "25", "http://127.0.0.1:8003/health"]
+        interval: 30s
+        timeout: 30s
+        retries: 3
+        start_period: 300s
+    logging:
+        driver: "json-file"
+        options:
+          max-size: "10m"
+          max-file: "3"
+
+volumes:
+  agent-framework-mcp-secrets:
+  agent-memory-model-cache:

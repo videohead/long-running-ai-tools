@@ -1,0 +1,15 @@
+.git
+.next
+node_modules
+logs
+generated-media
+.runtime
+deploy/production/state
+deploy/production/releases
+playwright-report
+test-results
+.env
+.env.*
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*

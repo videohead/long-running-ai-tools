@@ -1,0 +1,370 @@
+from types import SimpleNamespace
+import asyncio
+import os
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from agent_framework import AgentSession
+from starlette.requests import Request
+
+from platform_tasks import PlatformTaskCoordinator, agent_task_session_id
+from pipeline import parse_verdict
+from context_manager import context_manager
+
+
+class FakeAgent:
+    def __init__(self, text: str = "") -> None:
+        self.text = text
+        self.calls = 0
+
+    async def run(self, prompt, session=None):
+        self.calls += 1
+        return SimpleNamespace(
+            messages=[SimpleNamespace(role="assistant", text=self.text, contents=[])]
+        )
+
+
+class FakeGateway:
+    def __init__(self) -> None:
+        self.submissions = 0
+        self.last_submission = {}
+        self.status = "queued"
+        self.output = {
+            "workflow": "agent_v1",
+            "agent_status": "completed",
+            "verdict": "PASS",
+            "verdict_summary": "Evidence satisfies the plan.",
+            "response": "Durable work completed.",
+        }
+        self.trace_payload = {
+            "correlation_id": "run-1",
+            "backend": {"status": "completed", "logs": []},
+        }
+
+    async def submit(self, **kwargs):
+        self.submissions += 1
+        self.last_submission = kwargs
+        return {
+            "platform_task_id": "platform-1",
+            "status": "queued",
+            "duplicate": False,
+        }
+
+    async def get(self, **kwargs):
+        return {
+            "status": self.status,
+            "output": self.output if self.status == "completed" else None,
+            "error": None,
+        }
+
+    async def trace(self, **kwargs):
+        return self.trace_payload
+
+
+class FakeSessionStore:
+    def __init__(self) -> None:
+        self.sessions = {}
+
+    async def get(self, session_id):
+        return self.sessions.get(session_id)
+
+    async def set(self, session_id, session):
+        self.sessions[session_id] = session
+
+
+PLANNER_TEXT = (
+    'PLAN: [{"step":1,"title":"Execute request",'
+    '"detail":"Run the approved durable workflow.","tools":[]}]'
+)
+
+
+class PlatformTaskCoordinatorTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.gateway = FakeGateway()
+        self.store = FakeSessionStore()
+        self.planner = FakeAgent(PLANNER_TEXT)
+        self.evaluator = FakeAgent("Evidence satisfies the plan.\nVERDICT: PASS")
+        self.coordinator = PlatformTaskCoordinator(
+            gateway=self.gateway,
+            session_store=self.store,
+            planner_agent=self.planner,
+            evaluator_agent=self.evaluator,
+        )
+
+    async def submit(self):
+        return await self.coordinator.submit(
+            message="Perform durable work",
+            subject_id="user-a",
+            session_id="session-a",
+            correlation_id="run-1",
+            model="model-a",
+        )
+
+    async def test_submit_authors_plan_and_persists_platform_mapping(self):
+        state = await self.submit()
+
+        self.assertEqual(state.platform_task_id, "platform-1")
+        self.assertEqual(state.subject_id, "user-a")
+        self.assertEqual(state.model, "model-a")
+        self.assertEqual(state.plan[0]["title"], "Supervise Agent Framework execution")
+        self.assertEqual(self.gateway.last_submission["subject_id"], "user-a")
+        self.assertEqual(
+            self.gateway.last_submission["session_id"],
+            agent_task_session_id("session-a", "run-1"),
+        )
+        self.assertEqual(self.gateway.last_submission["model"], "model-a")
+        self.assertIn("_platform_task", self.store.sessions["session-a"].state)
+
+    async def test_active_resubmit_does_not_replan_or_readmit(self):
+        first = await self.submit()
+        second = await self.submit()
+
+        self.assertEqual(second.platform_task_id, first.platform_task_id)
+        self.assertEqual(self.gateway.submissions, 1)
+        self.assertEqual(self.planner.calls, 0)
+
+    async def test_terminal_resubmit_preserves_prior_turn_history(self):
+        await self.submit()
+        self.gateway.status = "completed"
+        await self.coordinator.poll("session-a")
+
+        second = await self.coordinator.submit(
+            message="Second turn",
+            subject_id="user-a",
+            session_id="session-a",
+            correlation_id="run-2",
+            model="model-a",
+        )
+
+        history = self.store.sessions["session-a"].state["_platform_task_history"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["correlation_id"], "run-1")
+        self.assertEqual(second.correlation_id, "run-2")
+
+    async def test_completed_execution_projects_maf_verdict(self):
+        await self.submit()
+        self.gateway.status = "completed"
+
+        state = await self.coordinator.poll("session-a")
+
+        self.assertEqual(state.status, "verified")
+        self.assertEqual(state.verdict, "PASS")
+        self.assertEqual(state.response, "Durable work completed.")
+        self.assertEqual(self.evaluator.calls, 0)
+
+    async def test_verified_poll_does_not_evaluate_twice(self):
+        await self.submit()
+        self.gateway.status = "completed"
+        await self.coordinator.poll("session-a")
+        state = await self.coordinator.poll("session-a")
+
+        self.assertEqual(state.status, "verified")
+        self.assertEqual(self.evaluator.calls, 0)
+
+    async def test_backend_failure_never_runs_evaluator(self):
+        await self.submit()
+        self.gateway.status = "failed"
+
+        state = await self.coordinator.poll("session-a")
+
+        self.assertEqual(state.status, "failed")
+        self.assertEqual(self.evaluator.calls, 0)
+
+    async def test_embedded_maf_partial_verdict_is_non_passing(self):
+        await self.submit()
+        self.gateway.status = "completed"
+        self.gateway.output.update(
+            verdict="PARTIAL",
+            verdict_summary="Evaluator unavailable.",
+            response="Execution completed but verification was partial.",
+        )
+        state = await self.coordinator.poll("session-a")
+
+        self.assertEqual(state.status, "partial")
+        self.assertEqual(state.verdict, "PARTIAL")
+        self.assertEqual(state.verdict_summary, "Evaluator unavailable.")
+        self.assertEqual(self.evaluator.calls, 0)
+
+    async def test_outer_plan_is_deterministic_supervision_only(self):
+        self.planner.text = (
+            'PLAN: [{"step":1,"title":"Read files","detail":"inspect",'
+            '"tools":["read_file"]},{"step":2,"title":"Write",'
+            '"detail":"mutate","tools":["edit_file"]}]'
+        )
+
+        state = await self.submit()
+
+        self.assertEqual(len(state.plan), 1)
+        self.assertEqual(state.plan[0]["title"], "Supervise Agent Framework execution")
+        self.assertEqual(state.plan[0]["tools"], [])
+        self.assertEqual(self.planner.calls, 0)
+
+    async def test_outer_plan_does_not_depend_on_planner_availability(self):
+        async def fail(prompt, session=None):
+            raise RuntimeError("model unavailable")
+
+        self.planner.run = fail
+
+        state = await self.submit()
+
+        self.assertEqual(self.gateway.submissions, 1)
+        self.assertEqual(len(state.plan), 1)
+        self.assertEqual(state.plan[0]["title"], "Supervise Agent Framework execution")
+        self.assertEqual(state.plan[0]["tools"], [])
+
+    def test_verdict_parser_accepts_markdown_emphasis(self):
+        verdict, summary = parse_verdict("Evidence is insufficient.\n**VERDICT: FAIL**")
+
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn("Evidence is insufficient", summary)
+
+
+class PlatformTaskRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        os.environ.setdefault("OPENAI_API_KEY", "test-key")
+        import app as service
+
+        self.service = service
+        self.gateway = FakeGateway()
+        self.store = FakeSessionStore()
+        self.coordinator = PlatformTaskCoordinator(
+            gateway=self.gateway,
+            session_store=self.store,
+            planner_agent=FakeAgent(PLANNER_TEXT),
+            evaluator_agent=FakeAgent("Verified.\nVERDICT: PASS"),
+        )
+        self.original_coordinator = service._platform_coordinator
+        service._platform_coordinator = lambda model=None: self.coordinator
+
+    async def asyncTearDown(self):
+        self.service._platform_coordinator = self.original_coordinator
+
+    def http_request(self):
+        return Request({"type": "http", "headers": []})
+
+    async def test_submit_route_returns_authored_platform_state(self):
+        request = self.service.PlatformTaskSubmitRequest(
+            message="Perform durable work",
+            subject_id="user-a",
+            session_id="route-session",
+            run_id="route-run",
+        )
+
+        response = await self.service.submit_platform_task(request, self.http_request())
+
+        self.assertEqual(response.session_id, "route-session")
+        self.assertEqual(response.platform_task_id, "platform-1")
+        self.assertEqual(response.correlation_id, "route-run")
+
+    async def test_poll_route_hides_task_from_other_subject(self):
+        request = self.service.PlatformTaskSubmitRequest(
+            message="Perform durable work",
+            subject_id="user-a",
+            session_id="route-session",
+            run_id="route-run",
+        )
+        await self.service.submit_platform_task(request, self.http_request())
+
+        with self.assertRaises(self.service.HTTPException) as raised:
+            await self.service.poll_platform_task("route-session", "user-b")
+
+        self.assertEqual(raised.exception.status_code, 404)
+
+    async def test_task_submit_readopts_terminal_matching_run(self):
+        task = self.service.TaskState(
+            task_id="existing-task",
+            session_id="idempotent-session",
+            run_id="same-run",
+            message="Perform work",
+            status=self.service.COMPLETED,
+        )
+        original_loader = self.service._load_task_state_async
+
+        async def load_task_state(session_id, task_id=None):
+            return task
+
+        self.service._load_task_state_async = load_task_state
+        try:
+            response = await self.service.submit_task(
+                self.service.TaskSubmitRequest(
+                    message="Perform work",
+                    session_id="idempotent-session",
+                    run_id="same-run",
+                )
+            )
+        finally:
+            self.service._load_task_state_async = original_loader
+
+        self.assertEqual(response.task_id, "existing-task")
+        self.assertEqual(response.status, self.service.COMPLETED)
+        self.assertIn("idempotent", response.message)
+
+    async def test_langgraph_tool_requires_platform_lineage(self):
+        result = await self.service.langgraph_submit("normalize_text", " Hello ")
+
+        self.assertIn("no authenticated platform-task lineage", result)
+
+    async def test_langgraph_tool_propagates_trusted_lineage(self):
+        gateway = AsyncMock()
+        gateway.submit_langgraph.return_value = {
+            "platform_task_id": "child-platform-1",
+            "status": "queued",
+        }
+        gateway.get.return_value = {
+            "status": "completed",
+            "output": {"normalized_message": "hello"},
+            "error": None,
+        }
+
+        with patch.object(self.service, "TaskGatewayClient", return_value=gateway):
+            async with context_manager.bind(
+                "inner-session",
+                "parent-run",
+                "user-a",
+                "maf-task-1",
+                "chat-a",
+            ):
+                result = await self.service.langgraph_submit(
+                    "normalize_text", " Hello "
+                )
+
+        submitted = gateway.submit_langgraph.await_args.kwargs
+        self.assertEqual(submitted["subject_id"], "user-a")
+        self.assertEqual(submitted["chat_id"], "chat-a")
+        self.assertEqual(submitted["parent_run_id"], "parent-run")
+        self.assertEqual(submitted["parent_task_id"], "maf-task-1")
+        self.assertIn('"platform_task_id":"child-platform-1"', result)
+        self.assertIn('"normalized_message":"hello"', result)
+
+    async def test_langgraph_tool_cancels_child_with_parent(self):
+        gateway = AsyncMock()
+        gateway.submit_langgraph.return_value = {
+            "platform_task_id": "child-platform-1",
+            "status": "queued",
+        }
+        gateway.get.return_value = {"status": "running"}
+
+        with patch.object(self.service, "TaskGatewayClient", return_value=gateway):
+            async with context_manager.bind(
+                "inner-session",
+                "parent-run",
+                "user-a",
+                "maf-task-1",
+                "chat-a",
+            ):
+                execution = asyncio.create_task(
+                    self.service.langgraph_submit("normalize_text", " Hello ")
+                )
+                await asyncio.sleep(0)
+                execution.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await execution
+
+        gateway.cancel.assert_awaited_once_with(
+            subject_id="user-a",
+            platform_task_id="child-platform-1",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

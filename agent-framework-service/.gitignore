@@ -1,0 +1,5 @@
+.env
+data/sessions/
+data/quarantine/
+__pycache__/
+BYOK_SETUP_LOCAL.md

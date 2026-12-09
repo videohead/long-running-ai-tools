@@ -1,0 +1,9 @@
+litellm_settings:
+  user_url_allowed_hosts: [spec-host:8080]
+  drop_params: true
+  # Expose Prometheus usage metrics at /metrics (scrape with the master key).
+  callbacks:
+    - prometheus
+general_settings:
+  store_model_in_db: true
+  proxy_config_reload_interval_seconds: 3600

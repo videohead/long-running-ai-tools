@@ -1,0 +1,83 @@
+name: hatchet-control
+
+services:
+  postgres:
+    image: postgres:16.11
+    command: ["postgres", "-c", "max_connections=200"]
+    environment:
+      POSTGRES_DB: hatchet
+      POSTGRES_USER: hatchet
+      POSTGRES_PASSWORD: ${HATCHET_POSTGRES_PASSWORD:?Run ./scripts/init-env.sh first}
+    volumes:
+      - hatchet_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hatchet -d hatchet"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: local
+      options:
+        max-file: "5"
+        max-size: 25m
+
+  hatchet:
+    image: ghcr.io/hatchet-dev/hatchet/hatchet-lite@sha256:a979887c4b07795dc9c080525f99c63051d7a53c384fcc55e7bcac49579ea6ad
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ADMIN_EMAIL: ${HATCHET_ADMIN_EMAIL:?Run ./scripts/init-env.sh first}
+      ADMIN_NAME: Local Hatchet Administrator
+      ADMIN_PASSWORD: ${HATCHET_ADMIN_PASSWORD:?Run ./scripts/init-env.sh first}
+      DATABASE_URL: postgresql://hatchet:${HATCHET_POSTGRES_PASSWORD}@postgres:5432/hatchet?sslmode=disable
+      DEFAULT_TENANT_NAME: Core Services Test
+      DEFAULT_TENANT_SLUG: core-services-test
+      SERVER_ALLOW_CREATE_TENANT: "false"
+      SERVER_ALLOW_INVITES: "false"
+      SERVER_ALLOW_SIGNUP: "false"
+      SERVER_ANALYTICS_POSTHOG_ENABLED: "false"
+      SERVER_AUTH_COOKIE_DOMAIN: hatchet.videohead.duckdns.org
+      SERVER_AUTH_COOKIE_INSECURE: "false"
+      SERVER_AUTH_COOKIE_SECRETS: ${HATCHET_COOKIE_SECRET_CURRENT:?Run ./scripts/init-env.sh first} ${HATCHET_COOKIE_SECRET_PREVIOUS:?Run ./scripts/init-env.sh first}
+      SERVER_AUTH_SET_EMAIL_VERIFIED: "false"
+      SERVER_GRPC_BIND_ADDRESS: 0.0.0.0
+      SERVER_GRPC_BROADCAST_ADDRESS: 127.0.0.1:17077
+      SERVER_GRPC_INSECURE: "true"
+      SERVER_GRPC_PORT: "7077"
+      SERVER_HEALTHCHECK: "true"
+      SERVER_INTERNAL_CLIENT_BASE_STRATEGY: none
+      SERVER_INTERNAL_CLIENT_INTERNAL_GRPC_BROADCAST_ADDRESS: 127.0.0.1:7077
+      SERVER_LOGGER_FORMAT: console
+      SERVER_LOGGER_LEVEL: info
+      SERVER_MSGQUEUE_KIND: postgres
+      SERVER_MSGQUEUE_PUBSUB_KIND: postgres
+      SERVER_SECURITY_CHECK_ENABLED: "false"
+      SERVER_URL: https://hatchet.videohead.duckdns.org
+    ports:
+      - "127.0.0.1:18888:8888"
+      - "127.0.0.1:17077:7077"
+    volumes:
+      - hatchet_config:/config
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8733/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: local
+      options:
+        max-file: "5"
+        max-size: 25m
+
+volumes:
+  hatchet_config:
+  hatchet_postgres_data:

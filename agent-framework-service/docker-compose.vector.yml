@@ -1,0 +1,47 @@
+# Vector-store service for the agent-framework harness ("the brain").
+#
+# Dedicated pgvector (PostgreSQL 16 + pgvector) instance holding the agent's
+# vector data: searchable conversation history, knowledge/RAG collections, and
+# the MCP tool/server semantic index. Separate from the auth/state DB so the
+# vector workload is isolated and can be tuned/backed up independently.
+#
+# Loopback-only: only the agent-framework harness (network_mode: host) and
+# local tooling connect. Not exposed to the LAN.
+name: agent-vector-db
+
+services:
+  vector-postgres:
+    image: pgvector/pgvector:pg16
+    container_name: agent-vector-db
+    environment:
+      POSTGRES_DB: agent_vectors
+      POSTGRES_USER: agent_vector_app
+      POSTGRES_PASSWORD_FILE: /run/secrets/agent-vector-password
+      # Reasonable defaults for a vector workload on this host.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8"
+    ports:
+      - "127.0.0.1:5435:5432"
+    volumes:
+      - agent_vector_postgres_data:/var/lib/postgresql/data
+    secrets:
+      - agent-vector-password
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U agent_vector_app -d agent_vectors
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-file: "5"
+        max-size: 25m
+
+volumes:
+  agent_vector_postgres_data:
+
+secrets:
+  agent-vector-password:
+    file: /etc/chatbot/secrets/agent-vector-password

@@ -1,0 +1,115 @@
+#!/bin/sh
+set -eu
+
+chatbot() { docker compose -p chatbot -f /opt/core-services/chatbot/compose.yaml "$@"; }
+litellm() { docker compose -p litellm -f /opt/core-services/litellm/docker-compose.yml "$@"; }
+ubuntu_mcp() { docker compose -p ubuntu-mcp-server -f /opt/core-services/ubuntu_mcp_server/docker-compose.yml "$@"; }
+agent_framework() { docker compose -p agent-framework-service -f /opt/core-services/agent-framework-service/docker-compose.yml "$@"; }
+vector_db() { docker compose -p agent-vector-db -f /opt/core-services/agent-framework-service/docker-compose.vector.yml "$@"; }
+browser_mcp() { docker compose -p browser-mcp -f /opt/core-services/browser-mcp/docker-compose.yml "$@"; }
+hatchet() {
+  docker compose \
+    -p hatchet-control \
+    -f /opt/core-services/hatchet-control/compose.yaml \
+    --env-file /opt/core-services/hatchet-control/.env \
+    "$@"
+}
+task_platform() {
+  docker compose \
+    -p task-platform \
+    -f /opt/core-services/task-platform/compose.yaml \
+    -f /opt/core-services/task-platform/compose.ports.yaml \
+    --env-file /opt/core-services/task-platform/.env.local \
+    "$@"
+}
+
+start_stack() {
+  /opt/core-services/hatchet-control/scripts/init-env.sh
+  hatchet up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 postgres hatchet
+  /opt/core-services/hatchet-control/scripts/provision-task-platform.sh
+  /opt/core-services/task-platform/scripts/init-env.sh
+  task_platform up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 checkpoint-postgres gateway-postgres
+  task_platform up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 worker gateway
+  litellm up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 db
+  litellm up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 litellm
+  vector_db up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 vector-postgres
+  agent_framework run --rm --no-deps --pull never agent-framework-mcp-key
+  ubuntu_mcp up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 ubuntu-mcp
+  browser_mcp up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 browser-mcp
+  attempts=0
+  until curl -fs --max-time 2 http://127.0.0.1:8010/ready >/dev/null; do
+    attempts=$((attempts + 1))
+    if [ "$attempts" -ge 60 ]; then
+      echo "Browser MCP did not become ready." >&2
+      return 1
+    fi
+    sleep 1
+  done
+  agent_framework up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 360 session-store memory-service
+  agent_framework up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 agent-framework
+  agent_framework up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 agent-framework-mcp
+  chatbot up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 auth-postgres
+  chatbot up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 auth-fastapi
+  chatbot up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 web
+}
+
+stop_stack() {
+  failed=0
+  chatbot stop web || failed=1
+  chatbot stop auth-fastapi || failed=1
+  chatbot stop auth-postgres || failed=1
+  agent_framework stop agent-framework-mcp agent-framework || failed=1
+  agent_framework stop memory-service session-store || failed=1
+  browser_mcp stop browser-mcp || failed=1
+  ubuntu_mcp stop ubuntu-mcp || failed=1
+  task_platform stop gateway worker || failed=1
+  task_platform stop gateway-postgres checkpoint-postgres || failed=1
+  hatchet stop hatchet || failed=1
+  hatchet stop postgres || failed=1
+  vector_db stop vector-postgres || failed=1
+  litellm stop litellm || failed=1
+  litellm stop db || failed=1
+  if [ "$failed" -ne 0 ]; then
+    echo "One or more services failed to stop; inspect stack status." >&2
+    return 1
+  fi
+}
+
+status_stack() {
+  chatbot ps --all
+  agent_framework ps --all
+  browser_mcp ps --all
+  ubuntu_mcp ps --all
+  task_platform ps --all
+  hatchet ps --all
+  vector_db ps --all
+  litellm ps --all
+}
+
+# Full teardown: removes containers AND any orphan/leftover one-shot
+# containers of each project (reverse dependency order), without -v so named
+# volumes (MCP secrets, embedding-model cache, Postgres data) are preserved.
+down_stack() {
+  failed=0
+  chatbot down --remove-orphans || failed=1
+  agent_framework down --remove-orphans || failed=1
+  browser_mcp down --remove-orphans || failed=1
+  ubuntu_mcp down --remove-orphans || failed=1
+  task_platform down --remove-orphans || failed=1
+  hatchet down --remove-orphans || failed=1
+  vector_db down --remove-orphans || failed=1
+  litellm down --remove-orphans || failed=1
+  if [ "$failed" -ne 0 ]; then
+    echo "One or more projects failed to come down; inspect stack status." >&2
+    return 1
+  fi
+}
+
+case "${1:-}" in
+  start) start_stack ;;
+  stop) stop_stack ;;
+  down) down_stack ;;
+  restart) stop_stack; start_stack ;;
+  status) status_stack ;;
+  *) echo "Usage: $0 {start|stop|down|restart|status}" >&2; exit 2 ;;
+esac
