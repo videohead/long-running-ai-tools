@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import inspect
+import copy
+import json
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -57,12 +59,16 @@ class _RunBinding:
         subject_id: str | None = None,
         task_id: str | None = None,
         chat_id: str | None = None,
+        context_window_tokens: int | None = None,
+        max_output_tokens: int | None = None,
     ) -> None:
         self.session_id = session_id
         self.run_id = run_id
         self.subject_id = subject_id
         self.task_id = task_id
         self.chat_id = chat_id
+        self.context_window_tokens = context_window_tokens
+        self.max_output_tokens = max_output_tokens
 
 
 class _LifecycleMiddleware(ChatMiddleware, FunctionMiddleware):
@@ -110,6 +116,11 @@ class _LifecycleMiddleware(ChatMiddleware, FunctionMiddleware):
             "messages": len(getattr(context, "messages", ()) or ()),
             "stream": bool(getattr(context, "stream", False)),
         }
+        compacted = self._manager.compact_chat_context(context)
+        payload.update(
+            estimated_input_tokens=compacted["tokens_after"],
+            compaction_removed_messages=compacted["messages_removed"],
+        )
         await self._manager.hooks.dispatch("before_model_call", payload)
         try:
             await call_next()
@@ -152,6 +163,8 @@ class ContextManager:
         subject_id: str | None = None,
         task_id: str | None = None,
         chat_id: str | None = None,
+        context_window_tokens: int | None = None,
+        max_output_tokens: int | None = None,
     ):
         token: Token[_RunBinding | None] = self._binding.set(
             _RunBinding(
@@ -160,6 +173,8 @@ class ContextManager:
                 subject_id=subject_id,
                 task_id=task_id,
                 chat_id=chat_id,
+                context_window_tokens=context_window_tokens,
+                max_output_tokens=max_output_tokens,
             )
         )
         try:
@@ -193,10 +208,184 @@ class ContextManager:
 
     @classmethod
     def estimate_tokens(cls, messages: list[Any]) -> int:
-        return max(1, sum(len(cls._content(message)) for message in messages) // 4)
+        def serialized(message: Any) -> str:
+            to_dict = getattr(message, "to_dict", None)
+            if callable(to_dict):
+                try:
+                    return json.dumps(to_dict(), ensure_ascii=False, default=str)
+                except (TypeError, ValueError):
+                    pass
+            try:
+                return json.dumps(message, ensure_ascii=False, default=str)
+            except (TypeError, ValueError):
+                return cls._content(message)
+
+        return max(1, sum(len(serialized(message)) for message in messages) // 4)
+
+    @classmethod
+    def _truncate_longest_string(
+        cls, value: Any, *, needed_chars: int, protected_keys: set[str]
+    ) -> tuple[Any, int]:
+        if isinstance(value, dict):
+            removed = 0
+            for key, item in value.items():
+                if key in protected_keys:
+                    continue
+                replacement, count = cls._truncate_longest_string(
+                    item, needed_chars=max(0, needed_chars - removed), protected_keys=protected_keys
+                )
+                value[key] = replacement
+                removed += count
+                if removed >= needed_chars:
+                    break
+            return value, removed
+        if isinstance(value, list):
+            removed = 0
+            for index, item in enumerate(value):
+                replacement, count = cls._truncate_longest_string(
+                    item, needed_chars=max(0, needed_chars - removed), protected_keys=protected_keys
+                )
+                value[index] = replacement
+                removed += count
+                if removed >= needed_chars:
+                    break
+            return value, removed
+        if isinstance(value, str) and needed_chars > 0 and len(value) > 1024:
+            marker = "\n[… context compacted …]\n"
+            removable = max(0, len(value) - 1024 - len(marker))
+            remove = min(removable, needed_chars)
+            if remove > 0:
+                head = max(512, (len(value) - remove - len(marker)) // 2)
+                tail = max(0, len(value) - remove - len(marker) - head)
+                return value[:head] + marker + value[-tail:] if tail else value[:head] + marker, remove
+        return value, 0
+
+    def compact_chat_context(self, context: ChatContext) -> dict[str, int]:
+        """Trim a live request before provider serialization.
+
+        This handles tool output and in-flight harness history, which session
+        compaction cannot see until after a model call has completed.
+        """
+        messages = copy.deepcopy(list(getattr(context, "messages", ()) or ()))
+        tokens_before = self.estimate_tokens(messages)
+        binding = self._binding.get()
+        context_window = (
+            binding.context_window_tokens
+            if binding and binding.context_window_tokens
+            else int(os.environ.get("HARNESS_CONTEXT_WINDOW_TOKENS", "65536"))
+        )
+        max_output = (
+            binding.max_output_tokens
+            if binding and binding.max_output_tokens
+            else int(os.environ.get("HARNESS_MAX_OUTPUT_TOKENS", "2048"))
+        )
+        try:
+            options_text = json.dumps(
+                getattr(context, "options", None), ensure_ascii=False, default=str
+            )
+        except (TypeError, ValueError):
+            options_text = ""
+        options_tokens = len(options_text) // 4
+        target = max(
+            512,
+            min(self.threshold_tokens, int((context_window - max_output) * 0.75) - options_tokens),
+        )
+        if tokens_before <= target:
+            context.messages = messages
+            return {
+                "tokens_before": tokens_before,
+                "tokens_after": tokens_before,
+                "messages_removed": 0,
+            }
+
+        original_count = len(messages)
+        system_messages = [message for message in messages if getattr(message, "role", None) == "system"]
+        request_messages = [message for message in messages if getattr(message, "role", None) != "system"]
+        while request_messages and self.estimate_tokens(system_messages + request_messages) > target:
+            if len(request_messages) == 1:
+                break
+            request_messages.pop(0)
+        compacted_messages = system_messages + request_messages
+
+        over = self.estimate_tokens(compacted_messages) - target
+        if over > 0:
+            payloads = [
+                message.to_dict() if callable(getattr(message, "to_dict", None)) else message
+                for message in compacted_messages
+            ]
+            needed_chars = over * 4
+            self._truncate_longest_string(
+                payloads,
+                needed_chars=needed_chars,
+                protected_keys={"type", "role", "message_id", "call_id", "name", "id"},
+            )
+            from agent_framework import Message
+
+            compacted_messages = [
+                Message.from_dict(payload) if isinstance(payload, dict) else payload
+                for payload in payloads
+            ]
+
+        context.messages = compacted_messages
+        tokens_after = self.estimate_tokens(compacted_messages)
+        logger.info(
+            "live model context compacted",
+            extra={
+                "fields": {
+                    "tokens_before": tokens_before,
+                    "tokens_after": tokens_after,
+                    "token_target": target,
+                    "messages_removed": max(0, original_count - len(compacted_messages)),
+                }
+            },
+        )
+        return {
+            "tokens_before": tokens_before,
+            "tokens_after": tokens_after,
+            "messages_removed": max(0, original_count - len(compacted_messages)),
+        }
 
     def usage(self, session_id: str) -> int:
         return self._usage_by_session.get(session_id, 0)
+
+    def compact_text(
+        self,
+        text: str,
+        *,
+        context_window_tokens: int,
+        max_output_tokens: int,
+    ) -> str:
+        """Bound one new stage input while preserving its head and tail.
+
+        Stage entry prompts may themselves be larger than the model window
+        before they ever become session history. Compacting them here keeps
+        every agent/provider path safe; the live chat middleware separately
+        handles tool results created during an agent loop.
+        """
+        token_budget = min(
+            self.threshold_tokens,
+            max(512, int((context_window_tokens - max_output_tokens) * 0.6)),
+        )
+        char_budget = token_budget * 4
+        if len(text) <= char_budget:
+            return text
+        marker = "\n\n[… request compacted to fit the model context …]\n\n"
+        retained = max(0, char_budget - len(marker))
+        head = retained // 2
+        tail = retained - head
+        compacted = text[:head] + marker + (text[-tail:] if tail else "")
+        logger.info(
+            "stage input compacted",
+            extra={
+                "fields": {
+                    "chars_before": len(text),
+                    "chars_after": len(compacted),
+                    "token_budget": token_budget,
+                    "context_window_tokens": context_window_tokens,
+                }
+            },
+        )
+        return compacted
 
     def current_session_id(self) -> str | None:
         """The session_id bound to the current run, or None outside a run.

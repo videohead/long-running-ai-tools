@@ -3,7 +3,10 @@ import test from "node:test";
 import { getModelProvider } from "../../lib/ai/models";
 
 test("groups bare local deployments with their own first segment", () => {
-  assert.equal(getModelProvider("local/qwen3.8-27b-nvfp4"), "local");
+  assert.equal(
+    getModelProvider("local/spark-qwen4-35b-a3b-nvfp4-dflash2"),
+    "local"
+  );
 });
 
 test("keeps NVIDIA's hosted Qwen deployment in the NVIDIA group", () => {

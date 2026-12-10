@@ -356,6 +356,7 @@ def build_stage_agent(
     client: OpenAIChatCompletionClient,
     tools: list[Any] | None = None,
     extra_tools: list[Any] | None = None,
+    context_window_tokens: int | None = None,
 ) -> Agent:
     """Build a MAF harness agent for a single pipeline stage.
 
@@ -363,6 +364,7 @@ def build_stage_agent(
     - Generator: full tool access, bounded by plan.
     - Evaluator: no tools, so it cannot make changes.
     """
+    context_window = context_window_tokens or config.context_window_tokens
     if not config.has_tools:
         return Agent(
             client=client,
@@ -379,7 +381,7 @@ def build_stage_agent(
         tools=list(tools or []) + list(extra_tools or []),
         middleware=[context_manager.middleware],
         max_output_tokens=config.max_output_tokens,
-        max_context_window_tokens=config.context_window_tokens,
+        max_context_window_tokens=context_window,
         disable_file_memory=True,
     )
 
@@ -432,6 +434,7 @@ async def run_pipeline(
     memory_context: str = "",
     context: ContextManager = context_manager,
     workflow_hint: str | None = None,
+    context_window_tokens: int | None = None,
 ) -> PipelineResult:
     """Run the three-stage pipeline: Planner → Generator → Evaluator.
 
@@ -459,6 +462,17 @@ async def run_pipeline(
     PipelineResult with the full pipeline output.
     """
     stage_timings: dict[str, float] = {}
+    planner_context_window = min(
+        context_window_tokens or PLANNER_CONFIG.context_window_tokens,
+        PLANNER_CONFIG.context_window_tokens,
+    )
+    generator_context_window = (
+        context_window_tokens or GENERATOR_CONFIG.context_window_tokens
+    )
+    evaluator_context_window = min(
+        context_window_tokens or EVALUATOR_CONFIG.context_window_tokens,
+        EVALUATOR_CONFIG.context_window_tokens,
+    )
     overall_start = time.monotonic()
 
     def _trace(stage: str, event: str, **kwargs: Any) -> None:
@@ -484,6 +498,11 @@ async def run_pipeline(
         )
     if workflow_hint:
         request_with_memory += f"\n\nRequested workflow specialization: {workflow_hint}"
+    request_with_memory = context.compact_text(
+        request_with_memory,
+        context_window_tokens=planner_context_window,
+        max_output_tokens=PLANNER_CONFIG.max_output_tokens,
+    )
 
     planner_session = _get_stage_session(session, "planner")
 
@@ -497,7 +516,7 @@ async def run_pipeline(
         context.prepare_session(
             f"{session_id}:planner",
             planner_session,
-            context_window_tokens=PLANNER_CONFIG.context_window_tokens,
+            context_window_tokens=planner_context_window,
         )
         with start_span(
             "agent.stage.planner",
@@ -546,13 +565,18 @@ async def run_pipeline(
         f"Original request:\n{request_with_memory}\n\n"
         f"{plan.to_prompt()}"
     )
+    generator_input = context.compact_text(
+        generator_input,
+        context_window_tokens=generator_context_window,
+        max_output_tokens=GENERATOR_CONFIG.max_output_tokens,
+    )
 
     generator_session = _get_stage_session(session, "generator")
     try:
         context.prepare_session(
             f"{session_id}:generator",
             generator_session,
-            context_window_tokens=GENERATOR_CONFIG.context_window_tokens,
+            context_window_tokens=generator_context_window,
         )
         with start_span(
             "agent.stage.generator",
@@ -601,13 +625,18 @@ async def run_pipeline(
         "Verify the executor's output against the plan. Check each step using only "
         "the plan and output provided; you have no tools."
     )
+    evaluator_input = context.compact_text(
+        evaluator_input,
+        context_window_tokens=evaluator_context_window,
+        max_output_tokens=EVALUATOR_CONFIG.max_output_tokens,
+    )
 
     evaluator_session = _get_stage_session(session, "evaluator")
     try:
         context.prepare_session(
             f"{session_id}:evaluator",
             evaluator_session,
-            context_window_tokens=EVALUATOR_CONFIG.context_window_tokens,
+            context_window_tokens=evaluator_context_window,
         )
         with start_span(
             "agent.stage.evaluator",

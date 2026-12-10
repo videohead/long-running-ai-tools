@@ -93,13 +93,12 @@ functions it does not own, generating false failures and duplicate tool calls.
 The application provider never injects MCP gateway tools, even when no
 application tools are active: otherwise models call functions the SDK cannot
 execute and receive `AI_NoSuchToolError` with an empty available-tools list.
-Qwen 3.8 Flash Next has a verified tool-capability override because the
-generated catalog incorrectly marks it tool-disabled. Truly tool-disabled
-models receive a no-tools prompt rather than instructions to call the harness.
-The model picker distinguishes `local/spark-qwen3.8-27b` (this Spark) from
-`local/qwen3.8-27b-nvfp4` (the LiteLLM service at `10.0.0.250:4000`). Both
-are shown only when advertised by the main LiteLLM proxy and are conservatively
-marked as tool-disabled in the chatbot.
+Qwen 4 35B A3B DFlash2 has a verified tool-capability override because the
+generated catalog does not contain the locally routed deployment ID. Truly
+tool-disabled models receive a no-tools prompt rather than instructions to call
+the harness. The model picker identifies
+`local/spark-qwen4-35b-a3b-nvfp4-dflash2` as the model on this Spark and shows
+it only when advertised by the main LiteLLM proxy.
 The account-scoped workspace setting does not govern `/opt` access.
 Keep `CHATBOT_ENABLE_DIRECT_MCP_TOOLS=false`: local MCP stubs do not execute
 host edits. Multiple delegation calls in one chat turn share one execution;

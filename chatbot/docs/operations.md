@@ -37,9 +37,9 @@ against this database.
 ## Model routing
 
 The chatbot uses LiteLLM directly at `127.0.0.1:4200`, with
-`nvidia/qwen/qwen3.8-flash-next` as the configured default. Remote models in
-the selector require an explicit selection, which is remembered in the browser
-until changed.
+`local/spark-qwen4-35b-a3b-nvfp4-dflash2` as the configured default. Remote
+models in the selector require an explicit selection, which is remembered in
+the browser until changed.
 Title generation always uses the configured default and falls back to a
 local text title if that request fails. If the default is absent from the
 inventory, the selector does not automatically choose a remote model.

@@ -9,10 +9,6 @@ const LITELLM_API_KEY = process.env.LITELLM_API_KEY ?? "not-needed";
 const LITELLM_MCP_SERVER = process.env.LITELLM_MCP_SERVER ?? "";
 const LITELLM_MCP_TOOL_PREFIX = `${LITELLM_MCP_SERVER}-`;
 const TOOL_CHOICE_COMPAT_MODELS = new Set(["azure/openai/gpt-5.4"]);
-const QWEN_LITELLM_BASE_URL =
-  process.env.QWEN_LITELLM_BASE_URL ?? "http://10.0.0.250:4000/v1";
-const QWEN_LITELLM_API_KEY =
-  process.env.QWEN_LITELLM_API_KEY ?? "not-needed";
 
 function prepareApplicationTools(
   args: Record<string, any>
@@ -74,14 +70,6 @@ const litellm = createOpenAICompatible({
   transformRequestBody: prepareLitellmRequestBody,
 });
 
-// Qwen model provider pointed at the additional LiteLLM instance at 10.0.0.250
-const qwen = createOpenAICompatible({
-  apiKey: QWEN_LITELLM_API_KEY,
-  baseURL: QWEN_LITELLM_BASE_URL,
-  name: "qwen",
-  transformRequestBody: prepareLitellmRequestBody,
-});
-
 export const myProvider = isTestEnvironment
   ? (() => {
       const {
@@ -103,10 +91,6 @@ export function getLanguageModel(modelId: string) {
   }
 
   return litellm.chatModel(modelId);
-}
-
-export function getQwenModel(modelId: string) {
-  return qwen.chatModel(modelId);
 }
 
 export function getTitleModel() {

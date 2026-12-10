@@ -62,12 +62,17 @@ let cache: LitellmState | null = null;
 const CAPABILITY_OVERRIDES: Record<string, ModelCapabilities> = {
   "gpt-4o": { reasoning: false, tools: true, vision: true },
   "local/spark-qwen3.8-27b": { reasoning: true, tools: true, vision: false },
-  "local/qwen3.8-27b-nvfp4": { reasoning: true, tools: true, vision: false },
+  "local/spark-qwen4-35b-a3b-nvfp4-dflash2": {
+    reasoning: true,
+    tools: true,
+    vision: false,
+  },
 };
 
 const MODEL_NAME_OVERRIDES: Record<string, string> = {
   "local/spark-qwen3.8-27b": "Qwen 3.8 27B (this Spark)",
-  "local/qwen3.8-27b-nvfp4": "Qwen 3.8 NVFP4 (10.0.0.250)",
+  "local/spark-qwen4-35b-a3b-nvfp4-dflash2":
+    "Qwen 4 35B A3B DFlash2 (this Spark)",
 };
 
 const DEFAULT_CAPABILITIES: ModelCapabilities = {

@@ -154,11 +154,11 @@ See [DEPLOYMENT.md](../../DEPLOYMENT.md) for per-service operator commands and c
   neither error establishes a host filesystem outage.
 - Keep `CHATBOT_ENABLE_DIRECT_MCP_TOOLS=false`; the local MCP definitions are
   failure stubs, not a host execution path.
-- Qwen 3.8 Flash Next supports function calls in this deployment despite its
-  stale catalog flag. The verified tool override in `lib/ai/litellm.ts` preserves
-  its other catalog capabilities. Truly tool-disabled models get no tools and
-  a no-tools prompt. Verify support with a synthetic function call before
-  adding model-specific overrides.
+- Qwen 4 35B A3B DFlash2 supports automatic function calls in this deployment.
+  The verified local override in `lib/ai/litellm.ts` declares its capabilities
+  because the generated catalog does not include the deployment. Truly
+  tool-disabled models get no tools and a no-tools prompt. Verify support with
+  a synthetic function call before adding model-specific overrides.
 - One turn shares one delegation execution. The harness returns HTTP 409 for
   overlapping requests to the same session; wait rather than retrying.
 - Open todos continue for at most three harness passes and eight minutes.

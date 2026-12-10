@@ -281,7 +281,7 @@ class TaskRunner:
         update_progress_fn: Any = None,
         max_step_seconds: float = 600,
         max_total_seconds: float = 86400 * 7,  # 7 days default
-        context_window_tokens: int = 131072,
+        context_window_tokens: int = 262144,
         max_output_tokens: int = 2048,
     ) -> None:
         self.task = task_state
@@ -504,10 +504,16 @@ class TaskRunner:
             context_window_tokens=self.context_window_tokens,
         )
 
+        planner_input = context_manager.compact_text(
+            task.message,
+            context_window_tokens=self.context_window_tokens,
+            max_output_tokens=self.max_output_tokens,
+        )
+
         async def _attempt() -> str:
             async with asyncio.timeout(120):
                 result: AgentResponse = await self.planner_agent.run(
-                    task.message, session=planner_session
+                    planner_input, session=planner_session
                 )
             return _extract_text(result)
 
@@ -545,7 +551,12 @@ class TaskRunner:
         try:
             async with asyncio.timeout(self.max_step_seconds):
                 gen_result: AgentResponse = await self.generator_agent.run(
-                    step_prompt, session=generator_session
+                    context_manager.compact_text(
+                        step_prompt,
+                        context_window_tokens=self.context_window_tokens,
+                        max_output_tokens=self.max_output_tokens,
+                    ),
+                    session=generator_session,
                 )
             result.output = _extract_text(gen_result)
             result.status = "completed"
@@ -588,6 +599,11 @@ class TaskRunner:
             + f"\n\n## Executor Output\n{step_outputs}\n\n"
             "Verify the executor's output against the plan. Check each step using only "
             "the plan and output provided; you have no tools."
+        )
+        evaluator_input = context_manager.compact_text(
+            evaluator_input,
+            context_window_tokens=self.context_window_tokens,
+            max_output_tokens=self.max_output_tokens,
         )
 
         evaluator_session = self._get_stage_session("evaluator")
@@ -800,6 +816,8 @@ class TaskRegistry:
                 runner.task.subject_id or None,
                 runner.task.task_id,
                 runner.task.chat_id or runner.task.session_id,
+                context_window_tokens=runner.context_window_tokens,
+                max_output_tokens=runner.max_output_tokens,
             ):
                 await runner.run()
 

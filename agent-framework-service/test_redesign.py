@@ -139,6 +139,56 @@ class ContextManagerTests(unittest.TestCase):
         asyncio.run(run_middleware())
         self.assertEqual(events, ["before", "model", "after"])
 
+    def test_live_model_context_compacts_oversized_tool_output(self):
+        manager = ContextManager(
+            threshold_tokens=2000,
+            keep_recent_messages=2,
+        )
+        messages = [
+            Message("system", ["Keep the core instructions."]),
+            Message("user", ["Inspect the repository and report the preset files."]),
+            Message("tool", ["large tool payload " * 50000]),
+        ]
+        chat_context = SimpleNamespace(
+            messages=messages,
+            options={"tools": [{"type": "function"}]},
+            stream=False,
+            result=None,
+        )
+        observed_tokens = 0
+
+        async def next_call():
+            nonlocal observed_tokens
+            observed_tokens = manager.estimate_tokens(list(chat_context.messages))
+
+        async def run_middleware():
+            async with manager.bind(
+                "session-a",
+                "run-a",
+                context_window_tokens=10000,
+                max_output_tokens=1000,
+            ):
+                await manager.middleware.process(chat_context, next_call)
+
+        asyncio.run(run_middleware())
+        self.assertLess(observed_tokens, 2100)
+        self.assertIn("… context compacted …", chat_context.messages[-1].text)
+        self.assertEqual(len(chat_context.messages), 2)
+
+    def test_stage_input_preserves_tail_when_over_model_budget(self):
+        manager = ContextManager(threshold_tokens=12000)
+        original = "prefix " * 50000 + " FINAL TASK: survey and create preset.json"
+        compacted = manager.compact_text(
+            original,
+            context_window_tokens=20000,
+            max_output_tokens=2000,
+        )
+
+        self.assertLess(len(compacted), len(original))
+        self.assertTrue(compacted.startswith("prefix"))
+        self.assertTrue(compacted.endswith("preset.json"))
+        self.assertIn("request compacted", compacted)
+
     def test_evaluator_has_no_tool_access(self):
         self.assertFalse(EVALUATOR_CONFIG.has_tools)
 

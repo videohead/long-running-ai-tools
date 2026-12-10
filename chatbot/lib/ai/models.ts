@@ -7,9 +7,10 @@
 
 export const DEFAULT_CHAT_MODEL =
   process.env.NEXT_PUBLIC_DEFAULT_CHAT_MODEL ??
-  "local/spark-qwen3.8-flash-next";
+  "local/spark-qwen4-35b-a3b-nvfp4-dflash2";
 
 const RETIRED_MODEL_ALIASES = new Set([
+  "local/spark-qwen3.8-flash-next",
   "local/spark-qwen3.8-27b",
   "local/qwen3.8-27b-nvfp4",
   "nvidia/qwen/qwen3.8-27b",
@@ -27,7 +28,7 @@ export const titleModel = {
   description: "Fast model for title generation",
   gatewayOrder: [] as string[],
   id: DEFAULT_CHAT_MODEL,
-  name: "Qwen 3.8 Flash",
+  name: "Qwen 4 35B DFlash2",
   provider: getModelProvider(DEFAULT_CHAT_MODEL),
 };
 
@@ -66,9 +67,9 @@ export function resolveAvailableModelId(
 // always comes from LiteLLM at runtime.
 export const chatModels: ChatModel[] = [
   {
-    description: "Qwen 3.8 Flash Next served through LiteLLM",
+    description: "Qwen 4 35B A3B NVFP4 with DFlash2 served through LiteLLM",
     id: DEFAULT_CHAT_MODEL,
-    name: "Qwen 3.8 Flash Next",
+    name: "Qwen 4 35B A3B DFlash2",
     provider: getModelProvider(DEFAULT_CHAT_MODEL),
   },
 ];

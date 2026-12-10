@@ -3,7 +3,7 @@ import { mock, test } from "node:test";
 import { getCapabilities, getLitellmModels } from "../../lib/ai/litellm";
 import { systemPrompt } from "../../lib/ai/prompts";
 
-test("enables verified Flash Next function calls despite stale catalog metadata", async () => {
+test("enables verified local Qwen 4 function calls", async () => {
   const fetch = mock.method(
     globalThis,
     "fetch",
@@ -14,8 +14,8 @@ test("enables verified Flash Next function calls despite stale catalog metadata"
             ? {
                 data: [
                   { id: "nvidia/qwen/qwen3.8-flash-next" },
+                  { id: "local/spark-qwen4-35b-a3b-nvfp4-dflash2" },
                   { id: "local/spark-qwen3.8-27b" },
-                  { id: "local/qwen3.8-27b-nvfp4" },
                   { id: "unknown/model" },
                 ],
               }
@@ -32,16 +32,26 @@ test("enables verified Flash Next function calls despite stale catalog metadata"
     });
     const models = await getLitellmModels();
     assert.equal(
+      models.find(
+        (model) =>
+          model.id === "local/spark-qwen4-35b-a3b-nvfp4-dflash2"
+      )
+        ?.name,
+      "Qwen 4 35B A3B DFlash2 (this Spark)"
+    );
+    assert.equal(
       models.find((model) => model.id === "local/spark-qwen3.8-27b")?.name,
       "Qwen 3.8 27B (this Spark)"
     );
     assert.equal(
-      models.find((model) => model.id === "local/qwen3.8-27b-nvfp4")?.name,
-      "Qwen 3.8 NVFP4 (10.0.0.250)"
+      models.some((model) => model.id === "unknown/model"),
+      false
     );
-    assert.equal(models.some((model) => model.id === "unknown/model"), false);
+    assert.equal(
+      capabilities["local/spark-qwen4-35b-a3b-nvfp4-dflash2"]?.tools,
+      true
+    );
     assert.equal(capabilities["local/spark-qwen3.8-27b"]?.tools, true);
-    assert.equal(capabilities["local/qwen3.8-27b-nvfp4"]?.tools, true);
   } finally {
     fetch.mock.restore();
   }

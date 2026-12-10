@@ -179,25 +179,25 @@ MAX_RUN_SECONDS = float(os.environ.get("MAX_RUN_SECONDS", "1800"))
 # entire context window, leaving "0 output tokens" and a hard
 # ContextWindowExceededError (observed as HTTP 502 from /chat). Reserving a
 # fixed output budget + declaring the context window lets the framework
-# compact history instead of erroring. Keep in sync with the model runner's
-# --max-model-len (currently 131072 on the Qwen trial).
+# compact history instead of erroring. These are host-policy ceilings; the
+# broker's per-model context metadata narrows them for each request.
 # Keep the default per-completion output budget modest: the local Qwen runner
 # decodes at ~11 tok/s, so an 8192-token budget can block a single completion
 # for 10+ minutes. 2048 tokens is still ample for plans/tool calls and bounds
 # one completion near ~3 minutes; raise via env when running a faster model.
 HARNESS_MAX_OUTPUT_TOKENS = int(os.environ.get("HARNESS_MAX_OUTPUT_TOKENS", "2048"))
-HARNESS_CONTEXT_WINDOW_TOKENS = int(os.environ.get("HARNESS_CONTEXT_WINDOW_TOKENS", "131072"))
+HARNESS_CONTEXT_WINDOW_TOKENS = int(os.environ.get("HARNESS_CONTEXT_WINDOW_TOKENS", "262144"))
 
 # --- Long-running task configuration ----------------------------------------
 # Budgets for the task runner (multi-day plans with sporadic user intervention).
 # TASK_MAX_STEP_SECONDS: max time for a single plan step (default 10 min).
 # TASK_MAX_TOTAL_SECONDS: max total time for the entire task (default 7 days).
-# TASK_CONTEXT_WINDOW_TOKENS: context window for task stages (default 131072,
-#   raise to ~1M for models that support it).
+# TASK_CONTEXT_WINDOW_TOKENS: maximum context budget for task stages. LiteLLM's
+#   per-model metadata narrows this host-policy ceiling for each task.
 # TASK_MAX_OUTPUT_TOKENS: per-completion output budget for task stages.
 TASK_MAX_STEP_SECONDS = float(os.environ.get("TASK_MAX_STEP_SECONDS", "600"))
 TASK_MAX_TOTAL_SECONDS = float(os.environ.get("TASK_MAX_TOTAL_SECONDS", str(86400 * 7)))
-TASK_CONTEXT_WINDOW_TOKENS = int(os.environ.get("TASK_CONTEXT_WINDOW_TOKENS", "131072"))
+TASK_CONTEXT_WINDOW_TOKENS = int(os.environ.get("TASK_CONTEXT_WINDOW_TOKENS", "262144"))
 TASK_MAX_OUTPUT_TOKENS = int(os.environ.get("TASK_MAX_OUTPUT_TOKENS", "2048"))
 
 # Alert when a harness run has been active for this long, regardless of
@@ -415,19 +415,9 @@ logger = logging.getLogger(SERVICE_NAME)
 
 # --- Dynamic model selection -----------------------------------------------
 
-# Models known to support function calling, ordered by preference.
-# Used as a fallback when LiteLLM's health/models endpoints are queried.
-TOOL_CAPABLE_MODELS = [
-    "nvidia/qwen/qwen3.8-flash-next",
-    "openai/openai/gpt-5.5",
-    "nvidia/nvidia/llama-3.3-nemotron-super-49b-v1",
-    "nvidia/meta/llama-3.3-70b-instruct",
-    "nvidia/nvidia/nemotron-3.5-lightning",
-    "nvidia/meta/llama-3.1-70b-instruct",
-]
-
 _resolved_model: str | None = None
 _resolved_at: float = 0
+_model_metadata: dict[str, dict[str, Any]] = {}
 _MODEL_CACHE_TTL = 60  # seconds
 
 
@@ -438,7 +428,7 @@ async def resolve_model() -> str:
     for available models and pick the first tool-capable one that's healthy.
     Results are cached for 60 seconds.
     """
-    global _resolved_model, _resolved_at
+    global _resolved_model, _resolved_at, _model_metadata
 
     now = time.monotonic()
     if _resolved_model and (now - _resolved_at) < _MODEL_CACHE_TTL:
@@ -453,25 +443,43 @@ async def resolve_model() -> str:
                 f"{BASE_URL.rstrip('/')}/models", headers=auth_headers
             )
             models_resp.raise_for_status()
-            available_ids = {
-                m["id"] for m in models_resp.json().get("data", [])
-            }
+            available_ids = {m["id"] for m in models_resp.json().get("data", [])}
+
+            info_url = BASE_URL.rstrip("/").replace("/v1", "") + "/model/info"
+            info_resp = await client.get(info_url, headers=auth_headers)
+            if info_resp.status_code == 200:
+                _model_metadata = {
+                    row["model_name"]: row.get("model_info") or {}
+                    for row in info_resp.json().get("data", [])
+                    if row.get("model_name")
+                }
 
             # Get healthy/unhealthy from /health
             health_url = BASE_URL.rstrip("/").replace("/v1", "") + "/health"
-            health_resp = await client.get(health_url, headers=auth_headers)
             unhealthy_models: set[str] = set()
-            if health_resp.status_code == 200:
-                for ep in health_resp.json().get("unhealthy_endpoints", []):
-                    model_str = ep.get("model", "")
-                    # Health returns "openai/model-name"; strip prefix for matching
-                    unhealthy_models.add(model_str)
-                    if model_str.startswith("openai/"):
-                        unhealthy_models.add(model_str[len("openai/"):])
+            try:
+                health_resp = await client.get(health_url, headers=auth_headers)
+                if health_resp.status_code == 200:
+                    for ep in health_resp.json().get("unhealthy_endpoints", []):
+                        model_str = ep.get("model", "")
+                        # Health returns "openai/model-name"; strip prefix for matching
+                        unhealthy_models.add(model_str)
+                        if model_str.startswith("openai/"):
+                            unhealthy_models.add(model_str[len("openai/"):])
+            except httpx.HTTPError as exc:
+                logger.warning(
+                    "model.health_check_failed",
+                    extra={"fields": {"error": repr(exc)}},
+                )
 
-            # If preferred model is set and healthy, use it
+            # If preferred model is set and healthy, use it. Tool capability
+            # comes from LiteLLM metadata, not model-name conventions.
             if PREFERRED_MODEL and PREFERRED_MODEL in available_ids:
-                if PREFERRED_MODEL not in unhealthy_models:
+                info = _model_metadata.get(PREFERRED_MODEL, {})
+                if (
+                    PREFERRED_MODEL not in unhealthy_models
+                    and info.get("supports_function_calling", True)
+                ):
                     _resolved_model = PREFERRED_MODEL
                     _resolved_at = now
                     logger.info("model.resolved", extra={"fields": {
@@ -479,15 +487,25 @@ async def resolve_model() -> str:
                     }})
                     return PREFERRED_MODEL
 
-            # Pick the first healthy, tool-capable model from our preference list
-            for candidate in TOOL_CAPABLE_MODELS:
-                if candidate in available_ids and candidate not in unhealthy_models:
-                    _resolved_model = candidate
-                    _resolved_at = now
-                    logger.info("model.resolved", extra={"fields": {
-                        "model": candidate, "source": "auto"
-                    }})
-                    return candidate
+            # Otherwise select any healthy model LiteLLM says can call tools.
+            # Prefer local deployments, then retain the broker's inventory order
+            # as a deterministic tie-breaker.
+            candidates = [
+                model_id
+                for model_id in available_ids
+                if model_id not in unhealthy_models
+                and _model_metadata.get(model_id, {}).get(
+                    "supports_function_calling", False
+                )
+            ]
+            candidates.sort(key=lambda model_id: (not model_id.startswith("local/"), model_id))
+            for candidate in candidates:
+                _resolved_model = candidate
+                _resolved_at = now
+                logger.info("model.resolved", extra={"fields": {
+                    "model": candidate, "source": "auto"
+                }})
+                return candidate
 
             # Last resort: pick any available model not in unhealthy set
             for mid in available_ids:
@@ -509,7 +527,9 @@ async def resolve_model() -> str:
         return _resolved_model
 
     # Absolute fallback
-    fallback = PREFERRED_MODEL or TOOL_CAPABLE_MODELS[0]
+    fallback = PREFERRED_MODEL
+    if not fallback:
+        raise RuntimeError("No model is configured and LiteLLM model discovery failed")
     logger.warning("model.using_fallback", extra={"fields": {"model": fallback}})
     return fallback
 
@@ -519,8 +539,16 @@ def resolve_model_sync() -> str:
     global _resolved_model
     if _resolved_model:
         return _resolved_model
-    # At startup, use preferred or first candidate; async resolution happens on first request
-    return PREFERRED_MODEL or TOOL_CAPABLE_MODELS[0]
+    # At startup, use the deployment default; async discovery happens on the
+    # first request and replaces this with a metadata-verified model.
+    return PREFERRED_MODEL
+
+
+def model_context_window(model: str) -> int:
+    """Return the broker-advertised context window, bounded by host policy."""
+    raw = _model_metadata.get(model, {}).get("max_input_tokens")
+    broker_limit = int(raw) if isinstance(raw, (int, float)) and raw > 0 else HARNESS_CONTEXT_WINDOW_TOKENS
+    return min(HARNESS_CONTEXT_WINDOW_TOKENS, broker_limit)
 
 
 # --- Agent -----------------------------------------------------------------
@@ -578,7 +606,7 @@ def build_agent(
         loop_next_message=todos_remaining_message,
         loop_max_iterations=MAX_RUN_ITERATIONS,
         max_output_tokens=HARNESS_MAX_OUTPUT_TOKENS,
-        max_context_window_tokens=HARNESS_CONTEXT_WINDOW_TOKENS,
+        max_context_window_tokens=model_context_window(m),
         middleware=[context_manager.middleware],
     )
 
@@ -590,13 +618,14 @@ def build_agent(
 # tool access, and iteration budget. The planner has no tools; the generator
 # has full tool access; the evaluator verifies from supplied evidence.
 
-_pipeline_agents: dict[tuple[str, str, str], dict[str, Agent]] = {}
+_pipeline_agents: dict[tuple[Any, ...], dict[str, Agent]] = {}
 
 
 def build_pipeline_agents(
     mcp_tool: MCPStreamableHTTPTool,
     model: str | None = None,
     extra_tools: list[MCPStreamableHTTPTool] | None = None,
+    context_window_tokens: int | None = None,
 ) -> dict[str, Agent]:
     """Build (or return cached) the three pipeline stage agents."""
     m = model or resolve_model_sync()
@@ -605,18 +634,37 @@ def build_pipeline_agents(
         m if model else os.environ.get("GENERATOR_MODEL", m),
         m if model else os.environ.get("EVALUATOR_MODEL", m),
     )
-    cache_key = stage_models
+    stage_context_window = context_window_tokens or model_context_window(m)
+    cache_key = (*stage_models, stage_context_window)
     if cache_key in _pipeline_agents:
         return _pipeline_agents[cache_key]
 
     all_tools = [mcp_tool, *(extra_tools or [])]
 
-    planner = build_stage_agent(PLANNER_CONFIG, build_client(stage_models[0]), tools=[], extra_tools=[])
+    planner = build_stage_agent(
+        PLANNER_CONFIG,
+        build_client(stage_models[0]),
+        tools=[],
+        extra_tools=[],
+        context_window_tokens=min(
+            PLANNER_CONFIG.context_window_tokens, stage_context_window
+        ),
+    )
     generator = build_stage_agent(
-        GENERATOR_CONFIG, build_client(stage_models[1]), tools=all_tools, extra_tools=PIPELINE_LOCAL_TOOLS
+        GENERATOR_CONFIG,
+        build_client(stage_models[1]),
+        tools=all_tools,
+        extra_tools=PIPELINE_LOCAL_TOOLS,
+        context_window_tokens=stage_context_window,
     )
     evaluator = build_stage_agent(
-        EVALUATOR_CONFIG, build_client(stage_models[2]), tools=[], extra_tools=[]
+        EVALUATOR_CONFIG,
+        build_client(stage_models[2]),
+        tools=[],
+        extra_tools=[],
+        context_window_tokens=min(
+            EVALUATOR_CONFIG.context_window_tokens, stage_context_window
+        ),
     )
 
     _pipeline_agents[cache_key] = {
@@ -1381,7 +1429,13 @@ def _platform_coordinator(model: str | None = None) -> PlatformTaskCoordinator:
         raise HTTPException(status_code=503, detail={"error": "task_gateway_token_missing"})
     model_key = model or ""
     if model_key not in _platform_coordinators:
-        agents = build_pipeline_agents(mcp_tool, model=model, extra_tools=EXTRA_MCP_TOOLS)
+        selected_model = model or resolve_model_sync()
+        agents = build_pipeline_agents(
+            mcp_tool,
+            model=selected_model,
+            extra_tools=EXTRA_MCP_TOOLS,
+            context_window_tokens=model_context_window(selected_model),
+        )
         _platform_coordinators[model_key] = PlatformTaskCoordinator(
             gateway=TaskGatewayClient(
                 os.environ.get("TASK_GATEWAY_URL", "http://127.0.0.1:8020"),
@@ -1473,10 +1527,15 @@ def _rebuild_runner(task_state: TaskState) -> TaskRunner:
     ``run()`` detects the existing plan and continues from the first step
     without a recorded result, so the work picks up where it left off.
     """
+    task_model = task_state.model or resolve_model_sync()
+    task_context_window = min(
+        TASK_CONTEXT_WINDOW_TOKENS, model_context_window(task_model)
+    )
     pipeline_agents = build_pipeline_agents(
         mcp_tool,
-        model=task_state.model or None,
+        model=task_model,
         extra_tools=EXTRA_MCP_TOOLS,
+        context_window_tokens=task_context_window,
     )
     return TaskRunner(
         task_state,
@@ -1488,7 +1547,7 @@ def _rebuild_runner(task_state: TaskState) -> TaskRunner:
         update_progress_fn=_update_progress,
         max_step_seconds=TASK_MAX_STEP_SECONDS,
         max_total_seconds=TASK_MAX_TOTAL_SECONDS,
-        context_window_tokens=TASK_CONTEXT_WINDOW_TOKENS,
+        context_window_tokens=task_context_window,
         max_output_tokens=TASK_MAX_OUTPUT_TOKENS,
     )
 
@@ -1633,6 +1692,11 @@ async def submit_task(
             message="Task already in progress for this session.",
         )
 
+    task_model = req.model or await resolve_model()
+    task_context_window = min(
+        TASK_CONTEXT_WINDOW_TOKENS, model_context_window(task_model)
+    )
+
     # Create the task state
     task_state = TaskState(
         task_id=task_id,
@@ -1640,12 +1704,12 @@ async def submit_task(
         run_id=run_id,
         message=req.message,
         status=PENDING,
-        model=req.model or "",
+        model=task_model,
         subject_id=req.subject_id or "",
         chat_id=req.chat_id or session_id,
         created_at=datetime.now(timezone.utc).isoformat(),
         updated_at=datetime.now(timezone.utc).isoformat(),
-        tokens_budget=TASK_CONTEXT_WINDOW_TOKENS,
+        tokens_budget=task_context_window,
     )
 
     try:
@@ -1662,8 +1726,9 @@ async def submit_task(
 
     pipeline_agents = build_pipeline_agents(
         mcp_tool,
-        model=req.model,
+        model=task_model,
         extra_tools=EXTRA_MCP_TOOLS,
+        context_window_tokens=task_context_window,
     )
     runner = TaskRunner(
         task_state,
@@ -1675,7 +1740,7 @@ async def submit_task(
         update_progress_fn=_update_progress,
         max_step_seconds=TASK_MAX_STEP_SECONDS,
         max_total_seconds=TASK_MAX_TOTAL_SECONDS,
-        context_window_tokens=TASK_CONTEXT_WINDOW_TOKENS,
+        context_window_tokens=task_context_window,
         max_output_tokens=TASK_MAX_OUTPUT_TOKENS,
     )
     await task_registry.start(task_id, runner)
@@ -2094,7 +2159,8 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
 
 async def run_chat(req: ChatRequest, session_id: str) -> ChatResponse:
     """Run the three-stage pipeline on a message, continuing its session."""
-    request_model = req.model or os.environ.get("GENERATOR_MODEL") or resolve_model_sync()
+    request_model = req.model or os.environ.get("GENERATOR_MODEL") or await resolve_model()
+    request_context_window = model_context_window(request_model)
 
     # Load an existing session (working copy) or start a fresh one.
     try:
@@ -2130,8 +2196,9 @@ async def run_chat(req: ChatRequest, session_id: str) -> ChatResponse:
     workflow_hint = WORKFLOW_CONFIGS.get(req.workflow or "", {}).get("description")
     pipeline_agents = build_pipeline_agents(
         mcp_tool,
-        model=req.model,
+        model=request_model,
         extra_tools=EXTRA_MCP_TOOLS,
+        context_window_tokens=request_context_window,
     )
 
     if session is None:
@@ -2140,7 +2207,12 @@ async def run_chat(req: ChatRequest, session_id: str) -> ChatResponse:
     pipeline_result: PipelineResult | None = None
     model_call_start = time.monotonic()
     try:
-        async with context_manager.bind(session_id, run_id):
+        async with context_manager.bind(
+            session_id,
+            run_id,
+            context_window_tokens=request_context_window,
+            max_output_tokens=HARNESS_MAX_OUTPUT_TOKENS,
+        ):
             async with asyncio.timeout(MAX_RUN_SECONDS):
                 pipeline_result = await run_pipeline(
                     req.message,
@@ -2155,6 +2227,7 @@ async def run_chat(req: ChatRequest, session_id: str) -> ChatResponse:
                     max_run_seconds=MAX_RUN_SECONDS,
                     memory_context=memory_context,
                     workflow_hint=workflow_hint,
+                    context_window_tokens=request_context_window,
                 )
     except TimeoutError:
         logger.warning(
@@ -2201,7 +2274,11 @@ async def run_chat(req: ChatRequest, session_id: str) -> ChatResponse:
             conversation.append(
                 {"role": "assistant", "content": pipeline_result.response}
             )
-        context_manager.prepare_session(session_id, session)
+        context_manager.prepare_session(
+            session_id,
+            session,
+            context_window_tokens=request_context_window,
+        )
         try:
             await session_store.set(session_id, session)
         except SessionStoreError as exc:

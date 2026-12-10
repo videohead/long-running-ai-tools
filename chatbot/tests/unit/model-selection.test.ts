@@ -28,6 +28,7 @@ test("an explicit remote selection is retained while available", () => {
 
 test("a retired local Qwen selection is redirected to the configured default", () => {
   for (const retiredId of [
+    "local/spark-qwen3.8-flash-next",
     "local/spark-qwen3.8-27b",
     "local/qwen3.8-27b-nvfp4",
     "nvidia/qwen/qwen3.8-27b",
