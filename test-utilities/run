@@ -1,0 +1,101 @@
+#!/bin/sh
+set -eu
+
+root=/opt/core-services
+compose_file="$root/test-utilities/compose.yaml"
+
+compose() {
+  docker compose -p core-services-tests -f "$compose_file" "$@"
+}
+
+usage() {
+  cat <<'EOF'
+Usage: ./test-utilities/run COMMAND [TEST_ARGS...]
+
+Commands:
+  list              List available suites.
+  task-platform     Run pytest with Task Platform's pinned dependencies.
+  agent-framework   Run unittest with Agent Framework's pinned dependencies.
+  langgraph-e2e     Run the live Agent Framework retrieval graph canary.
+  chatbot-unit      Run the chatbot Node unit suite.
+  chatbot-e2e       Run the chatbot Playwright suite against the live stack.
+  all               Run task-platform, agent-framework, and chatbot-unit.
+  build             Build all test images without running tests.
+
+Examples:
+  ./test-utilities/run task-platform -q tests/test_engines.py
+  ./test-utilities/run agent-framework test_platform_tasks.PlatformTaskRouteTests
+  ./test-utilities/run langgraph-e2e
+  ./test-utilities/run chatbot-unit
+EOF
+}
+
+build_suite() {
+  compose build "$1"
+}
+
+run_task_platform() {
+  build_suite task-platform
+  if [ "$#" -eq 0 ]; then
+    compose run --rm task-platform
+  else
+    compose run --rm task-platform "$@"
+  fi
+}
+
+run_agent_framework() {
+  build_suite agent-framework
+  if [ "$#" -eq 0 ]; then
+    compose run --rm agent-framework
+  else
+    compose run --rm agent-framework "$@"
+  fi
+}
+
+run_chatbot() {
+  service="$1"
+  shift
+  build_suite "$service"
+  compose run --rm "$service" "$@"
+}
+
+command="${1:-}"
+if [ "$#" -gt 0 ]; then
+  shift
+fi
+
+case "$command" in
+  list)
+    printf '%s\n' task-platform agent-framework langgraph-e2e chatbot-unit chatbot-e2e
+    ;;
+  task-platform)
+    run_task_platform "$@"
+    ;;
+  agent-framework)
+    run_agent_framework "$@"
+    ;;
+  langgraph-e2e)
+    /opt/core-services/scripts/stack doctor
+    build_suite langgraph-e2e
+    compose run --rm langgraph-e2e "$@"
+    ;;
+  chatbot-unit|chatbot-e2e)
+    run_chatbot "$command" "$@"
+    ;;
+  all)
+    run_task_platform
+    run_agent_framework
+    run_chatbot chatbot-unit
+    ;;
+  build)
+    compose build task-platform agent-framework chatbot-unit chatbot-e2e
+    ;;
+  -h|--help|help|"")
+    usage
+    ;;
+  *)
+    echo "Unknown command: $command" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

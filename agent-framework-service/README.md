@@ -170,6 +170,12 @@ curl -fsS -X POST http://127.0.0.1:8000/chat \
 
 ### Pipeline, context, and memory services
 
+Project profiles can be selected explicitly with stable tags such as
+`@audiobrain`; inspect all deployed tags with
+`/opt/core-services/scripts/stack projects | jq`. Copy-paste durable requests,
+LangGraph child calls, direct Gateway JSON, and graph authoring steps are in
+[`../docs/structured-task-cookbook.md`](../docs/structured-task-cookbook.md).
+
 Every `/chat` and `/route` invocation runs a planner with no tools, a
 tool-enabled generator, and a no-tool evaluator. Workflow classifications are
 planner hints, not separate system-prompt agents. The evaluator verifies only

@@ -1,10 +1,13 @@
+from dataclasses import dataclass
 from os import environ
+from typing import Protocol
 from typing import TypedDict
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, StateGraph
 
-from task_platform.contracts import SmokeTaskInput, SmokeTaskOutput
+from task_platform.contracts import GraphName, SmokeTaskInput, SmokeTaskOutput
+from task_platform.engines.retrieval_answer import RetrievalAnswerEngine
 from task_platform.observability import TimelineRecorder
 
 
@@ -56,15 +59,39 @@ class LangGraphExecutionEngine:
         )
 
 
-GRAPH_REGISTRY = {
-    "normalize_text": LangGraphExecutionEngine,
+
+class GraphEngine(Protocol):
+    async def execute(self, request: SmokeTaskInput) -> SmokeTaskOutput: ...
+
+
+@dataclass(frozen=True)
+class GraphDefinition:
+    engine_type: type[GraphEngine]
+    purpose: str
+    version: str
+
+
+GRAPH_REGISTRY: dict[GraphName, GraphDefinition] = {
+    GraphName.NORMALIZE_TEXT: GraphDefinition(
+        engine_type=LangGraphExecutionEngine,
+        purpose="Normalize bounded text for smoke and checkpoint verification.",
+        version="1",
+    ),
+    GraphName.RETRIEVAL_ANSWER: GraphDefinition(
+        engine_type=RetrievalAnswerEngine,
+        purpose=(
+            "Retrieve, deduplicate, rerank, and assess scoped memory evidence "
+            "for parent-agent synthesis."
+        ),
+        version="1",
+    ),
 }
 
 
-def graph_engine_for(request: SmokeTaskInput) -> LangGraphExecutionEngine:
+def graph_engine_for(request: SmokeTaskInput) -> GraphEngine:
     if request.graph_name is None:
         raise ValueError("A graph_name is required for langgraph_v1.")
-    engine_type = GRAPH_REGISTRY.get(request.graph_name)
-    if engine_type is None:
+    definition = GRAPH_REGISTRY.get(request.graph_name)
+    if definition is None:
         raise ValueError(f"Unknown LangGraph workflow: {request.graph_name}")
-    return engine_type()
+    return definition.engine_type()

@@ -16,6 +16,7 @@ projects coordinated by [`scripts/stack`](scripts/stack).
 | `ubuntu_mcp_server/` | Policy-controlled host filesystem, command, and Docker MCP tools |
 | `browser-mcp/` | Stateful browser automation MCP service |
 | `filebrowser/` | Human file management for `/opt` |
+| `test-utilities/` | Docker-only, service-pinned unit and integration test runners |
 | `docs/` | Cross-service architecture, routing, logging, and dependency documentation |
 | `scripts/` | Integrated stack lifecycle commands |
 
@@ -23,6 +24,8 @@ Start with:
 
 - [`docs/agent-task-routing.md`](docs/agent-task-routing.md) for direct chat,
   MAF, Hatchet, and LangGraph routing;
+- [`docs/structured-task-cookbook.md`](docs/structured-task-cookbook.md) for
+  project tags, structured durable requests, LangGraph JSON, and authoring;
 - [`.github/architecture-summary.md`](.github/architecture-summary.md) for the
   current architecture baseline;
 - [`docs/tool-chain-logging.md`](docs/tool-chain-logging.md) for trace and log

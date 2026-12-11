@@ -130,16 +130,20 @@ PROJECT_PROFILES: tuple[ProjectProfile, ...] = (
 
 
 def resolve_project_profiles(message: str) -> list[ProjectProfile]:
-    """Resolve explicit paths and human aliases to stable project profiles."""
+    """Resolve @project-id tags, explicit paths, and aliases to project profiles."""
     lowered = message.lower()
     resolved: list[ProjectProfile] = []
     for profile in PROJECT_PROFILES:
+        tag_match = re.search(
+            rf"(?<![a-z0-9])@{re.escape(profile.project_id.lower())}(?![a-z0-9])",
+            lowered,
+        )
         path_match = profile.root.lower() in lowered
         alias_match = any(
             re.search(rf"(?<![a-z0-9]){re.escape(alias.lower())}(?![a-z0-9])", lowered)
             for alias in profile.aliases
         )
-        if path_match or alias_match:
+        if tag_match or path_match or alias_match:
             resolved.append(profile)
     known_roots = {profile.root for profile in resolved}
     for match in re.finditer(r"/opt/dev-projects/([A-Za-z0-9._-]+)", message):
@@ -173,6 +177,7 @@ def profiles_to_prompt(profiles: list[dict[str, Any]]) -> str:
     for profile in profiles:
         lines.extend([
             f"### {profile.get('project_id')}",
+            f"- Tag: @{profile.get('project_id')}",
             f"- Root: {profile.get('root')}",
             f"- Architecture: {profile.get('architecture')}",
             f"- Runtime: {profile.get('runtime')}",

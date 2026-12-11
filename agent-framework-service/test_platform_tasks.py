@@ -351,8 +351,42 @@ class PlatformTaskRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(submitted["chat_id"], "chat-a")
         self.assertEqual(submitted["parent_run_id"], "parent-run")
         self.assertEqual(submitted["parent_task_id"], "maf-task-1")
+        self.assertIsNone(submitted["project_id"])
         self.assertIn('"platform_task_id":"child-platform-1"', result)
         self.assertIn('"normalized_message":"hello"', result)
+
+    async def test_retrieval_graph_requires_and_propagates_project_scope(self):
+        async with context_manager.bind(
+            "inner-session", "parent-run", "user-a", "maf-task-1", "chat-a"
+        ):
+            missing = await self.service.langgraph_submit(
+                "retrieval_answer", "Question"
+            )
+        self.assertIn("requires project_id", missing)
+
+        gateway = AsyncMock()
+        gateway.submit_langgraph.return_value = {
+            "platform_task_id": "retrieval-child-1",
+            "status": "queued",
+        }
+        gateway.get.return_value = {
+            "status": "completed",
+            "output": {"retrieval_evidence": [], "evidence_sufficient": False},
+            "error": None,
+        }
+        with patch.object(self.service, "TaskGatewayClient", return_value=gateway):
+            async with context_manager.bind(
+                "inner-session", "parent-run", "user-a", "maf-task-1", "chat-a"
+            ):
+                result = await self.service.langgraph_submit(
+                    "retrieval_answer",
+                    "How is this project validated?",
+                    "audiobrain",
+                )
+
+        submitted = gateway.submit_langgraph.await_args.kwargs
+        self.assertEqual(submitted["project_id"], "audiobrain")
+        self.assertIn('"platform_task_id":"retrieval-child-1"', result)
 
     async def test_langgraph_tool_cancels_child_with_parent(self):
         gateway = AsyncMock()

@@ -1,0 +1,108 @@
+name: core-services-tests
+
+services:
+  task-platform:
+    build:
+      context: ..
+      dockerfile: test-utilities/task-platform.Dockerfile
+    image: local/core-services-task-platform-tests:latest
+    working_dir: /workspace
+    environment:
+      PYTEST_ADDOPTS: -p no:cacheprovider
+    volumes:
+      - ../task-platform:/workspace:ro
+      - ./task-platform.env.hatchet:/workspace/.env.hatchet:ro
+      - ./task-platform.env.hatchet:/workspace/.env.local:ro
+    network_mode: host
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+
+  agent-framework:
+    build:
+      context: ../agent-framework-service
+    image: agent-framework-service:latest
+    working_dir: /workspace
+    entrypoint: ["python", "-m", "unittest"]
+    command: ["discover", "-v"]
+    environment:
+      OPENAI_API_KEY: test-key
+      OPENAI_MODEL: test-model
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ../agent-framework-service:/workspace:ro
+    network_mode: host
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+
+  langgraph-e2e:
+    build:
+      context: ../agent-framework-service
+    image: agent-framework-service:latest
+    working_dir: /workspace
+    entrypoint: ["python", "/test/langgraph_retrieval_e2e.py"]
+    environment:
+      OPENAI_API_KEY: test-key
+      OPENAI_MODEL: test-model
+      OPENAI_BASE_URL: http://127.0.0.1:4200/v1
+      MCP_URL: http://127.0.0.1:8001/mcp
+      BROWSER_MCP_URL: ""
+      MEMORY_SERVICE_URL: http://127.0.0.1:8003
+      SESSION_STORE_URL: http://127.0.0.1:8012
+      TASK_GATEWAY_ENABLED: "true"
+      TASK_GATEWAY_URL: http://127.0.0.1:8020
+      TASK_GATEWAY_TOKEN_FILE: /run/task-gateway/token
+      PYTHONPATH: /workspace
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ../agent-framework-service:/workspace:ro
+      - ./langgraph_retrieval_e2e.py:/test/langgraph_retrieval_e2e.py:ro
+      - ../task-platform/.gateway-token:/run/task-gateway/token:ro
+    network_mode: host
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+
+  chatbot-unit:
+    build:
+      context: ../chatbot
+      dockerfile: Dockerfile
+      target: test
+    image: local/core-services-chatbot-tests:latest
+    entrypoint: ["pnpm", "test:unit"]
+    environment:
+      CI: "true"
+      NEXT_TELEMETRY_DISABLED: "1"
+    network_mode: host
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+      - /app/test-results:size=128m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+
+  chatbot-e2e:
+    build:
+      context: ../chatbot
+      dockerfile: Dockerfile
+      target: test
+    image: local/core-services-chatbot-tests:latest
+    entrypoint: ["pnpm", "test"]
+    environment:
+      CI: "true"
+      NEXT_TELEMETRY_DISABLED: "1"
+    network_mode: host
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+      - /app/test-results:size=256m,mode=1777
+      - /app/playwright-report:size=128m,mode=1777
+    security_opt:
+      - no-new-privileges:true

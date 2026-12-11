@@ -76,3 +76,8 @@ LiteLLM&apos;s native `/spend/logs/v2` endpoint using the existing server-side
 the key to the browser. LiteLLM scopes returned rows to that key, so the health
 view labels the section as this chatbot key&apos;s traffic. The key keeps
 `llm_api_routes` plus explicit read access to `/spend/logs/v2`.
+
+For frequent project work, use explicit profile tags such as `@audiobrain` or
+`@videobrain` in `/durable` requests. See the platform
+[structured task cookbook](../../docs/structured-task-cookbook.md) for complete
+tag listings, request templates, Task Gateway JSON, and LangGraph examples.

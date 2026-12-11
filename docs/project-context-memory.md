@@ -11,7 +11,30 @@ This document defines how the agent platform identifies projects, carries author
 | Semantic memory | `agent_memories` in pgvector | Reusable project/user/session/task facts and verified summaries | Scope, age, TTL, revision, confidence, supersession, purge |
 | Raw evidence | Service logs, task traces, files, screenshots | Full command/tool evidence and artifacts | Retained by the owning service; referenced rather than embedded wholesale |
 
-Project profiles are deterministic. Memory is probabilistic, bounded reference context and must not decide a project's identity, filesystem root, or build strategy. A request containing either `AudioBrain` or `/opt/dev-projects/audiobrain` resolves the stable profile ID `audiobrain` and root `/opt/dev-projects/audiobrain` before planning.
+Project profiles are deterministic. Memory is probabilistic, bounded reference context and must not decide a project's identity, filesystem root, or build strategy. A request containing `@audiobrain`, the alias `AudioBrain`, or `/opt/dev-projects/audiobrain` resolves the stable profile ID `audiobrain` and root `/opt/dev-projects/audiobrain` before planning.
+
+## Using project taxonomy
+
+Use the stable tag in a durable request when you want the profile to be
+unambiguous:
+
+```text
+/durable Audit @audiobrain documentation and validate the production build.
+/durable Fix the current @videobrain help route and verify its public URL.
+```
+
+Aliases and canonical paths still work, so `AudioBrain` and
+`/opt/dev-projects/audiobrain` resolve the same profile. Resolution happens
+before planning. The planner and generator receive the profile&apos;s root,
+architecture, runtime type, Docker strategy, validation command, public URL,
+instruction files, and operational notes.
+
+Inspect deployed tags and complete profile data with:
+
+```bash
+/opt/core-services/scripts/stack projects | jq
+curl -fsS http://127.0.0.1:8000/project-profiles | jq
+```
 
 ## Adding or changing a profile
 

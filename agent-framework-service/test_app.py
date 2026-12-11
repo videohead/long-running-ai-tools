@@ -64,6 +64,14 @@ class HarnessCompletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(profiles[0].toolchain_strategy, "docker-compose-build")
         self.assertIn("production-only nginx", profiles[0].runtime)
 
+    def test_project_profile_tag_resolves_stable_identity(self):
+        profiles = service.resolve_project_profiles(
+            "/durable Audit @audiobrain documentation and deployment guidance."
+        )
+
+        self.assertEqual([profile.project_id for profile in profiles], ["audiobrain"])
+        self.assertEqual(profiles[0].root, "/opt/dev-projects/audiobrain")
+
     def test_unknown_explicit_project_path_gets_conservative_profile(self):
         profiles = service.resolve_project_profiles(
             "Inspect /opt/dev-projects/new-fast-project before changing it."

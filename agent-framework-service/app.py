@@ -428,17 +428,27 @@ async def memory_write(content: str, kind: str = "note") -> str:
     return f"Stored memory #{result.get('memory_id', '?')} ({category})."
 
 
-async def langgraph_submit(graph_name: str, input_text: str) -> str:
+async def langgraph_submit(
+    graph_name: str,
+    input_text: str,
+    project_id: str = "",
+) -> str:
     """Run an allowlisted LangGraph workflow as a durable child task.
 
     Use this when an explicit graph is a better fit than free-form tool use.
     The Task Gateway authenticates and journals the child task, Hatchet owns its
     run state, and the worker executes the named graph. Available graph names
-    are defined by the Task Platform contract; currently: ``normalize_text``.
+    are defined by the Task Platform contract; currently: ``normalize_text``
+    and ``retrieval_answer``. ``retrieval_answer`` returns scoped evidence and
+    gap metadata for this parent agent to synthesize; it does not generate the
+    final natural-language answer itself.
 
     Args:
-        graph_name: Allowlisted graph identifier, currently ``normalize_text``.
+        graph_name: Allowlisted graph identifier (``normalize_text`` or
+            ``retrieval_answer``).
         input_text: Bounded text input for the graph.
+        project_id: Stable project profile ID (for example ``audiobrain``).
+            Required for ``retrieval_answer`` and ignored by ``normalize_text``.
     """
     subject_id = context_manager.current_subject_id()
     chat_id = context_manager.current_chat_id()
@@ -454,6 +464,11 @@ async def langgraph_submit(graph_name: str, input_text: str) -> str:
         return "langgraph_submit rejected: input_text must not be empty."
     if len(text) > 4096:
         return "langgraph_submit rejected: input_text exceeds 4096 characters."
+    scoped_project = (project_id or "").strip().lower()
+    if graph_name == "retrieval_answer" and not scoped_project:
+        return "langgraph_submit rejected: retrieval_answer requires project_id."
+    if len(scoped_project) > 128:
+        return "langgraph_submit rejected: project_id exceeds 128 characters."
     request_id = "lg-" + hashlib.sha256(
         f"{chat_id}\0{parent_run_id}\0{parent_task_id}\0{graph_name}\0{text}".encode(
             "utf-8"
@@ -471,6 +486,7 @@ async def langgraph_submit(graph_name: str, input_text: str) -> str:
         chat_id=chat_id,
         parent_run_id=parent_run_id,
         parent_task_id=parent_task_id,
+        project_id=scoped_project or None,
     )
     platform_task_id = str(submitted["platform_task_id"])
     trace_event(
@@ -503,6 +519,7 @@ async def langgraph_submit(graph_name: str, input_text: str) -> str:
         "platform_task_id": platform_task_id,
         "request_id": request_id,
         "graph_name": graph_name,
+        "project_id": scoped_project or None,
         "status": status,
         "output": state.get("output"),
         "error": state.get("error"),
@@ -2239,8 +2256,15 @@ async def list_workflows() -> dict[str, Any]:
 async def list_project_profiles() -> dict[str, Any]:
     """Return the deterministic project taxonomy used by durable tasks."""
     return {
-        "profiles": [profile.to_dict() for profile in PROJECT_PROFILES],
+        "profiles": [
+            {**profile.to_dict(), "tag": f"@{profile.project_id}"}
+            for profile in PROJECT_PROFILES
+        ],
         "count": len(PROJECT_PROFILES),
+        "usage": (
+            "Use @project-id, a configured alias, or the canonical /opt path "
+            "in a durable request. Example: /durable Audit @audiobrain documentation."
+        ),
     }
 
 

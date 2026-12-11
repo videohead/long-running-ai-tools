@@ -6,8 +6,13 @@ lifecycle with Hatchet. `agent_v1` durably supervises the existing
 host/browser-capable Agent Framework task runner. `normalize_v1` remains as the
 direct/LangGraph smoke and failure-injection workflow. `langgraph_v1` is the
 typed, allowlisted child-workflow surface used by MAF's `langgraph_submit` tool
-and by direct platform callers. See
+and by direct platform callers. Its registry contains the normalization canary
+and a bounded, model-free `retrieval_answer` graph that returns scoped memory
+evidence and gap metadata for parent-agent synthesis. See
 [`../docs/agent-task-routing.md`](../docs/agent-task-routing.md).
+Use [`../docs/structured-task-cookbook.md`](../docs/structured-task-cookbook.md)
+for concrete Gateway payloads, `langgraph_submit` examples, checkpoint queries,
+and the new-graph checklist.
 
 ## Services
 

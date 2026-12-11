@@ -101,9 +101,13 @@ The same retrieval runs before each step. See
 
 ## When LangGraph runs
 
-LangGraph currently runs only when a typed `normalize_v1` task sets
-`engine="langgraph"`. That graph trims and lowercases text and writes a
-checkpoint using the request ID as its thread ID.
+LangGraph runs when a typed task explicitly selects it. The canonical
+allowlisted route is `workflow="langgraph_v1"`, `engine="langgraph"`, plus a
+registered `graph_name`. The retained `normalize_v1` smoke path can also set
+`engine="langgraph"` for direct-versus-graph comparison. `normalize_text` trims
+and lowercases text. `retrieval_answer` performs bounded scoped-memory
+retrieval, deterministic deduplication/reranking, and evidence-sufficiency
+assessment. Both write checkpoints using the request ID as their thread ID.
 
 `agent_v1` does **not** traverse LangGraph. Its checkpoint boundaries are the
 MAF task runner's persisted plan steps. However, its tool-enabled generator can
@@ -147,6 +151,83 @@ output trace.
 Use LangGraph when the workflow itself is naturally a graph with explicit
 nodes, edges, and checkpointable state. Do not add it merely because a task is
 long-running; Hatchet plus MAF already provide durability for `agent_v1`.
+
+### Calling registered graphs
+
+The deployed graphs are `normalize_text` and `retrieval_answer`. A direct typed
+normalization request uses:
+
+```json
+{
+  "idempotency_key": "normalize-example-1",
+  "task": {
+   "request_id": "normalize-example-1",
+   "message": "  Normalize Me  ",
+   "workflow": "langgraph_v1",
+   "graph_name": "normalize_text",
+   "engine": "langgraph",
+   "subject_id": "USER_ID",
+   "chat_id": "CHAT_ID",
+   "parent_run_id": "PARENT_RUN_ID",
+   "parent_task_id": "PARENT_TASK_ID"
+  }
+}
+```
+
+Submit that JSON to `POST /v1/tasks` on the Task Gateway with the trusted
+actor/subject headers. The output returns `engine: "langgraph"`, the normalized
+text, and `checkpoint_thread_id` equal to `request_id`.
+
+Inside an authenticated `agent_v1` generator run, the model can instead call:
+
+```text
+langgraph_submit(graph_name="normalize_text", input_text="  Normalize Me  ")
+```
+
+That tool derives a deterministic child request ID, copies trusted
+`subject_id`, `chat_id`, parent run, and parent MAF task lineage, submits a
+`langgraph_v1` child through Gateway/Hatchet, polls it, and returns bounded JSON
+evidence. It is unavailable outside a platform-task lineage.
+
+For scoped retrieval, the generator calls:
+
+```text
+langgraph_submit(
+  graph_name="retrieval_answer",
+  input_text="How is this project validated?",
+  project_id="audiobrain"
+)
+```
+
+The tool converts `project_id` to a typed project retrieval scope. The graph
+returns evidence, query refinements, sufficiency, and gaps; it deliberately does
+not generate the final answer or call another model. The MAF generator
+synthesizes from that package and must not present an incomplete package as
+conclusive.
+
+### Authoring another graph
+
+Graphs are code allowlists today, not runtime YAML/configuration. To add one:
+
+1. Define a typed graph state and node functions in
+  `task_platform/engines/langgraph.py` (or a focused imported module).
+2. Implement an engine class whose `execute()` compiles a `StateGraph` with
+  `AsyncPostgresSaver`, invokes it with `thread_id=request.request_id`, and
+  returns a `SmokeTaskOutput` plus lineage trace.
+3. Register the name in `GRAPH_REGISTRY`.
+4. Add the name to `GraphName` in `contracts.py`; this enum is the API allowlist
+  and rejects unknown names before admission.
+5. Add engine, contract, Gateway idempotency, checkpoint, lineage, cancellation,
+  and failure tests. Update `langgraph_submit` documentation if the graph is
+  model-callable.
+6. Rebuild/recreate Task Platform worker and Gateway with both
+  `compose.yaml` and `compose.ports.yaml`.
+
+Do not let a caller supply arbitrary Python modules, graph source, or node names.
+The registry and typed contract are the security boundary.
+
+For copy-paste requests and inspection commands, see
+[structured-task-cookbook.md](structured-task-cookbook.md).
 
 ## Extending capabilities
 
@@ -202,8 +283,8 @@ platform-scheduled operation belongs in a typed worker workflow**.
 
 - `agent_v1` is deployed in the Task Platform worker and verified end to end.
 - MAF can submit authenticated, traceable `langgraph_v1` child tasks through
-  `langgraph_submit`; the deployed `normalize_text` graph completed canaries
-  both directly and through MAF.
+  `langgraph_submit`; `normalize_text` has completed canaries both directly and
+  through MAF. `retrieval_answer` is the first scoped evidence graph.
 - A non-mutating canary completed with Gateway status `completed` and MAF
   verdict `PASS` using `azure/openai/gpt-5.4-mini`.
 - `normalize_v1` remains as the direct/LangGraph smoke and failure-injection

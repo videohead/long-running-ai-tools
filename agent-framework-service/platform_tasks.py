@@ -191,6 +191,7 @@ class TaskGatewayClient:
         chat_id: str,
         parent_run_id: str,
         parent_task_id: str,
+        project_id: str | None = None,
     ) -> dict[str, Any]:
         payload = {
             "idempotency_key": f"langgraph:{request_id}",
@@ -204,6 +205,11 @@ class TaskGatewayClient:
                 "chat_id": chat_id,
                 "parent_run_id": parent_run_id,
                 "parent_task_id": parent_task_id,
+                "retrieval_scopes": (
+                    [{"type": "project", "id": project_id}]
+                    if project_id
+                    else []
+                ),
             },
         }
         async with httpx.AsyncClient(timeout=self.timeout) as client:
