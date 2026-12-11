@@ -113,6 +113,12 @@ query/memory IDs, scopes, revisions, selected IDs, durations, and purge matches.
 Task status exposes `project_profiles`, `project_scopes`, `working_context`, and
 `memory_events`, which remain inspectable after container logs rotate.
 
+Terminal Task Platform errors include a `task_platform_failure=<json>` marker.
+The worker preserves typed inner failures (for example
+`agent_framework.planner_timeout`) and the Agent Framework platform coordinator
+projects only the concise summary/code/retry guidance to chat. Raw Hatchet and
+Python tracebacks stay in Gateway/worker logs and are not user-facing prose.
+
 `/health` model activity is sourced from LiteLLM&apos;s stored spend logs, not
 chatbot or Agent Framework counters. It shows the rows authorized for the
 chatbot virtual key (requests, prompt/completion tokens, spend, model). Use the

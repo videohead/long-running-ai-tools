@@ -56,6 +56,13 @@ distinct. Delegation prompts, tool inputs, correlation IDs, and full backend
 diagnostics remain in structured chatbot and Agent Framework logs rather than
 the end-user transcript.
 
+Agent Framework and Task Platform failures render as operational prose, not
+fenced code or raw tracebacks. Structured `task_platform_failure` metadata is
+reduced to the failing stage/code, specific cause, whether any host work may
+have started, and safe retry guidance. Historical unclassified failures are
+normalized when enough operator evidence is available; full tracebacks remain
+in service logs.
+
 Each chat persists its own selected model in browser storage and assistant
 message attribution. New chats inherit the most recent selection as a default,
 but sending a message pins that selection to the new chat ID. Durable platform
