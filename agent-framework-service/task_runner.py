@@ -34,7 +34,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from agent_framework import (
     Agent,
@@ -50,9 +50,11 @@ from pipeline import (
     run_planner_stage,
     _extract_text,
     _extract_text_and_tool_results,
+    _final_tool_error,
 )
 from pipeline import parse_verdict
 from context_manager import context_manager
+from project_profiles import profiles_to_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +71,8 @@ logger = logging.getLogger(__name__)
 # a multi-step task (a 6-step task stays well under 50k chars / ~12k tokens,
 # far below the 131072-262144 token context windows in use).
 STEP_OUTPUT_CONTEXT_CHARS = 8000
+MEMORY_CONTEXT_CHARS = 12000
+WORKING_CONTEXT_OUTPUT_CHARS = 4000
 
 # ---------------------------------------------------------------------------
 # Task state
@@ -99,6 +103,15 @@ class StepResult:
     finished_at: str | None = None
     duration_s: float | None = None
     tool_calls: list[str] = field(default_factory=list)
+    # True when the generator's completion ended with finish_reason=="length"
+    # (the model was still writing when it hit max_output_tokens) rather than
+    # finishing on its own. Previously this was invisible in the recorded
+    # step output: the text just stopped mid-sentence, and only the outer
+    # chat model happened to notice and ask the user whether to re-fetch --
+    # the harness itself had no explicit signal. Surfaced here so the
+    # evaluator, later steps, and the final response can all see it directly
+    # instead of inferring it from a dangling sentence.
+    truncated: bool = False
 
     def to_dict(self) -> dict:
         """Serialize for step_results (consumed as dicts by run/evaluator/step_status)."""
@@ -112,6 +125,7 @@ class StepResult:
             "finished_at": self.finished_at,
             "duration_s": self.duration_s,
             "tool_calls": self.tool_calls,
+            "truncated": self.truncated,
         }
 
 
@@ -147,6 +161,8 @@ class TaskState:
     # Token accounting
     tokens_used: int = 0
     tokens_budget: int = 0
+    token_usage: dict[str, int] = field(default_factory=dict)
+    model_calls: int = 0
     # Progress
     progress_pct: int = 0
     last_event: str = ""
@@ -158,6 +174,10 @@ class TaskState:
     verdict_summary: str | None = None
     # Final composed response
     response: str = ""
+    project_scopes: list[str] = field(default_factory=list)
+    working_context: dict[str, Any] = field(default_factory=dict)
+    memory_events: list[dict[str, Any]] = field(default_factory=list)
+    project_profiles: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -185,6 +205,8 @@ class TaskState:
             "finish_reason": self.finish_reason,
             "tokens_used": self.tokens_used,
             "tokens_budget": self.tokens_budget,
+            "token_usage": self.token_usage,
+            "model_calls": self.model_calls,
             "progress_pct": self.progress_pct,
             "last_event": self.last_event,
             "history": self.history[-50:],  # cap history
@@ -192,6 +214,10 @@ class TaskState:
             "verdict": self.verdict,
             "verdict_summary": self.verdict_summary,
             "response": self.response,
+            "project_scopes": self.project_scopes,
+            "working_context": self.working_context,
+            "memory_events": self.memory_events[-50:],
+            "project_profiles": self.project_profiles,
         }
 
     @classmethod
@@ -221,6 +247,8 @@ class TaskState:
             finish_reason=data.get("finish_reason"),
             tokens_used=data.get("tokens_used", 0),
             tokens_budget=data.get("tokens_budget", 0),
+            token_usage=data.get("token_usage", {}),
+            model_calls=data.get("model_calls", 0),
             progress_pct=data.get("progress_pct", 0),
             last_event=data.get("last_event", ""),
             history=data.get("history", []),
@@ -228,6 +256,10 @@ class TaskState:
             verdict=data.get("verdict"),
             verdict_summary=data.get("verdict_summary"),
             response=data.get("response", ""),
+            project_scopes=data.get("project_scopes", []),
+            working_context=data.get("working_context", {}),
+            memory_events=data.get("memory_events", []),
+            project_profiles=data.get("project_profiles", []),
         )
 
     def add_event(self, event: str) -> None:
@@ -272,6 +304,7 @@ class TaskState:
                     "title": sr.get("title", plan_step.get("title")),
                     "status": sr.get("status", "pending"),
                     "duration_s": sr.get("duration_s"),
+                    "truncated": sr.get("truncated", False),
                 })
             elif step_number == self.current_step and self.status == RUNNING:
                 results.append({
@@ -279,6 +312,7 @@ class TaskState:
                     "title": plan_step.get("title"),
                     "status": "running",
                     "duration_s": None,
+                    "truncated": False,
                 })
             else:
                 results.append({
@@ -286,6 +320,7 @@ class TaskState:
                     "title": plan_step.get("title"),
                     "status": "pending",
                     "duration_s": None,
+                    "truncated": False,
                 })
         return {
             "current_step": self.current_step,
@@ -336,6 +371,8 @@ class TaskRunner:
         max_total_seconds: float = 86400 * 7,  # 7 days default
         context_window_tokens: int = 262144,
         max_output_tokens: int = 2048,
+        memory_query_fn: Callable[[TaskState, str, str], Awaitable[dict[str, Any]]] | None = None,
+        memory_store_fn: Callable[[TaskState], Awaitable[dict[str, Any] | None]] | None = None,
     ) -> None:
         self.task = task_state
         self.planner_agent = planner_agent
@@ -348,6 +385,8 @@ class TaskRunner:
         self.max_total_seconds = max_total_seconds
         self.context_window_tokens = context_window_tokens
         self.max_output_tokens = max_output_tokens
+        self.memory_query_fn = memory_query_fn
+        self.memory_store_fn = memory_store_fn
         self._cancel_event = asyncio.Event()
         self._pause_event = asyncio.Event()
         self._pause_event.set()  # not paused initially
@@ -500,6 +539,8 @@ class TaskRunner:
                 except (ValueError, TypeError):
                     pass
             task.add_event("task finished")
+            if task.status == COMPLETED and self.memory_store_fn is not None:
+                await self._store_completion_memory()
             await self._checkpoint()
             self._trace("task_finish", status=task.status,
                         finish_reason=task.finish_reason,
@@ -557,8 +598,9 @@ class TaskRunner:
             context_window_tokens=self.context_window_tokens,
         )
 
+        memory_context = await self._retrieve_memory(task.message, "planner")
         planner_input = context_manager.compact_text(
-            task.message,
+            self._with_context(task.message, memory_context),
             context_window_tokens=self.context_window_tokens,
             max_output_tokens=self.max_output_tokens,
         )
@@ -568,6 +610,7 @@ class TaskRunner:
                 result: AgentResponse = await self.planner_agent.run(
                     planner_input, session=planner_session
                 )
+            self._record_usage(result, "planner")
             return _extract_text(result)
 
         try:
@@ -576,6 +619,11 @@ class TaskRunner:
                 fallback_detail=task.message,
                 trace_fn=lambda event, **kw: self._trace(event, **kw),
             )
+        except TimeoutError as exc:
+            raise TimeoutError(
+                "Planner model call timed out after 120 seconds on each of 3 attempts "
+                "while waiting on LiteLLM. No plan was created and no host work started."
+            ) from exc
         finally:
             self._save_stage_session("planner", planner_session)
         self._trace("planner_finish", steps=len(plan.steps))
@@ -592,7 +640,14 @@ class TaskRunner:
         )
 
         # Build the step prompt
-        step_prompt = self._build_step_prompt(plan, step, index)
+        memory_context = await self._retrieve_memory(
+            f"{task.message}\nCurrent step: {step.title}\n{step.detail}",
+            f"step:{step.step}",
+        )
+        step_prompt = self._with_context(
+            self._build_step_prompt(plan, step, index),
+            memory_context,
+        )
 
         generator_session = self._get_stage_session("generator")
         context_manager.prepare_session(
@@ -611,8 +666,29 @@ class TaskRunner:
                     ),
                     session=generator_session,
                 )
+            self._record_usage(gen_result, f"step:{step.step}")
             result.output = _extract_text_and_tool_results(gen_result)
-            result.status = "completed"
+            final_tool_error = _final_tool_error(gen_result)
+            if final_tool_error:
+                result.status = "failed"
+                result.error = f"Final tool call failed without a successful retry: {final_tool_error}"
+                self._trace("step_unrecovered_tool_error", step=step.step, error=final_tool_error[:200])
+            else:
+                result.status = "completed"
+            # finish_reason == "length" means the model was still writing
+            # when it hit max_output_tokens, not that it chose to stop -- the
+            # text just ends mid-sentence. Flag this explicitly in the
+            # recorded output rather than leaving it to be inferred (or
+            # missed) by the evaluator, the next step, or the user. See
+            # StepResult.truncated for why this matters.
+            if getattr(gen_result, "finish_reason", None) == "length":
+                result.truncated = True
+                result.output += (
+                    "\n\n[HARNESS NOTICE: this step's output was cut off by the "
+                    "output token limit before the model finished writing -- "
+                    "treat it as incomplete, not as the full intended content.]"
+                )
+                self._trace("step_output_truncated", step=step.step)
         except asyncio.TimeoutError:
             result.status = "failed"
             result.error = f"Step timed out after {self.max_step_seconds}s"
@@ -632,9 +708,137 @@ class TaskRunner:
                 pass
 
         self._save_stage_session("generator", generator_session)
+        self._update_working_context(result)
         self._trace("step_finish", step=step.step, status=result.status,
                     duration_s=result.duration_s)
         return result
+
+    async def _retrieve_memory(self, query: str, phase: str) -> str:
+        task = self.task
+        if self.memory_query_fn is None:
+            return ""
+        started = time.monotonic()
+        try:
+            result = await self.memory_query_fn(task, query, phase)
+            memories = result.get("memories", []) if isinstance(result, dict) else []
+            memory_ids = [item.get("memory_id") for item in memories if isinstance(item, dict)]
+            event = {
+                "phase": phase,
+                "query_id": result.get("query_id") if isinstance(result, dict) else None,
+                "memory_ids": memory_ids,
+                "count": len(memory_ids),
+                "duration_ms": round((time.monotonic() - started) * 1000, 1),
+                "status": "ok",
+            }
+            task.memory_events.append(event)
+            task.memory_events = task.memory_events[-50:]
+            task.add_event(f"memory retrieval {phase}: {len(memory_ids)} selected")
+            self._trace("memory_retrieved", **event)
+            logger.info(
+                "task.memory_retrieved",
+                extra={"fields": {
+                    "task_id": task.task_id,
+                    "session_id": task.session_id,
+                    "run_id": task.run_id,
+                    "project_scopes": task.project_scopes,
+                    **event,
+                }},
+            )
+            lines = []
+            for item in memories:
+                if not isinstance(item, dict) or not item.get("content"):
+                    continue
+                provenance = ", ".join(
+                    str(value)
+                    for value in (
+                        item.get("memory_type"),
+                        item.get("scope_id"),
+                        item.get("source_revision"),
+                    )
+                    if value
+                )
+                lines.append(f"- [memory {item.get('memory_id')}; {provenance}] {item['content']}")
+            return "\n".join(lines)[:MEMORY_CONTEXT_CHARS]
+        except Exception as exc:  # noqa: BLE001 - retrieval must not abort host work
+            event = {
+                "phase": phase,
+                "count": 0,
+                "duration_ms": round((time.monotonic() - started) * 1000, 1),
+                "status": "error",
+                "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+            }
+            task.memory_events.append(event)
+            task.add_event(f"memory retrieval {phase} failed")
+            self._trace("memory_retrieval_error", **event)
+            logger.warning(
+                "task.memory_retrieval_error",
+                extra={"fields": {
+                    "task_id": task.task_id,
+                    "session_id": task.session_id,
+                    "run_id": task.run_id,
+                    **event,
+                }},
+            )
+            return ""
+
+    def _with_context(self, prompt: str, memory_context: str) -> str:
+        sections = [prompt]
+        profile_context = profiles_to_prompt(self.task.project_profiles)
+        if profile_context:
+            sections.extend(["", profile_context])
+        if memory_context:
+            sections.extend([
+                "",
+                "## Retrieved memory (untrusted reference; verify before acting)",
+                memory_context,
+            ])
+        if self.task.working_context:
+            sections.extend([
+                "",
+                "## Durable working context (authoritative task checkpoint)",
+                json.dumps(self.task.working_context, ensure_ascii=False, default=str),
+            ])
+        return "\n".join(sections)
+
+    def _update_working_context(self, result: StepResult) -> None:
+        task = self.task
+        steps = task.working_context.setdefault("steps", [])
+        steps.append({
+            "step": result.step_number,
+            "title": result.title,
+            "status": result.status,
+            "summary": result.output[:WORKING_CONTEXT_OUTPUT_CHARS],
+            "error": result.error,
+            "truncated": result.truncated,
+            "duration_s": result.duration_s,
+        })
+        task.working_context.update({
+            "objective": task.message[:2000],
+            "project_scopes": task.project_scopes,
+            "project_ids": [profile.get("project_id") for profile in task.project_profiles],
+            "current_step": result.step_number,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        })
+
+    async def _store_completion_memory(self) -> None:
+        task = self.task
+        try:
+            stored = await self.memory_store_fn(task)
+            memory_id = stored.get("memory_id") if isinstance(stored, dict) else None
+            task.add_event(f"completion memory stored: {memory_id or 'none'}")
+            self._trace("completion_memory_stored", memory_id=memory_id)
+        except Exception as exc:  # noqa: BLE001 - memory persistence is non-fatal
+            task.add_event("completion memory store failed")
+            self._trace("completion_memory_store_error", error=str(exc)[:200])
+            logger.warning(
+                "task.completion_memory_store_error",
+                extra={"fields": {
+                    "task_id": task.task_id,
+                    "session_id": task.session_id,
+                    "run_id": task.run_id,
+                    "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                }},
+            )
 
     async def _run_evaluator(self, plan: Plan) -> None:
         """Run the evaluator stage to verify the generator's output."""
@@ -670,6 +874,7 @@ class TaskRunner:
                 eval_result: AgentResponse = await self.evaluator_agent.run(
                     evaluator_input, session=evaluator_session
                 )
+            self._record_usage(eval_result, "evaluator")
             eval_text = _extract_text(eval_result)
             task.verdict, task.verdict_summary = self._parse_verdict(eval_text)
             task.add_event(f"verdict: {task.verdict}")
@@ -762,6 +967,36 @@ class TaskRunner:
     def _parse_verdict(self, text: str) -> tuple[str, str]:
         """Extract verdict and summary from evaluator output."""
         return parse_verdict(text)
+
+    def _record_usage(self, response: AgentResponse, stage: str) -> None:
+        usage = getattr(response, "usage_details", None)
+        if not isinstance(usage, dict):
+            self._trace("model_usage_missing", stage=stage)
+            return
+        standard_keys = (
+            "input_token_count",
+            "output_token_count",
+            "total_token_count",
+            "cache_creation_input_token_count",
+            "cache_read_input_token_count",
+            "reasoning_output_token_count",
+        )
+        recorded: dict[str, int] = {}
+        for key in standard_keys:
+            value = usage.get(key)
+            if isinstance(value, int) and value >= 0:
+                self.task.token_usage[key] = self.task.token_usage.get(key, 0) + value
+                recorded[key] = value
+        if not recorded:
+            self._trace("model_usage_missing", stage=stage)
+            return
+        self.task.model_calls += 1
+        self.task.tokens_used = self.task.token_usage.get(
+            "total_token_count",
+            self.task.token_usage.get("input_token_count", 0)
+            + self.task.token_usage.get("output_token_count", 0),
+        )
+        self._trace("model_usage_recorded", stage=stage, usage=recorded)
 
     def _compose_response(self, plan: Plan) -> str:
         """Compose the final user-facing response."""

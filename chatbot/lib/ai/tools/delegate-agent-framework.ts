@@ -590,6 +590,7 @@ export async function callAgentFrameworkPlatformTask(
   sessionId: string,
   subjectId: string,
   runId: string,
+  modelId?: string,
   onProgress?: (update: AgentFrameworkProgressUpdate) => void
 ): Promise<string> {
   const submitResponse = await fetch(`${AGENT_FRAMEWORK_URL}/platform/tasks`, {
@@ -598,6 +599,7 @@ export async function callAgentFrameworkPlatformTask(
       run_id: runId,
       session_id: sessionId,
       subject_id: subjectId,
+      ...(modelId ? { model: modelId } : {}),
     }),
     headers: agentFrameworkHeaders(sessionId, runId),
     method: "POST",
@@ -926,6 +928,7 @@ export function createAgentFrameworkTool(
             sessionId,
             platform.subjectId,
             progress?.runId ?? crypto.randomUUID(),
+            modelId,
             onProgress
           )
         : callAgentFrameworkTask(

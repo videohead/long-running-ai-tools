@@ -74,8 +74,10 @@ sequenceDiagram
     GW->>H: admit typed task
     H->>W: execute agent_v1
     W->>TR: POST /tasks (authenticated subject, derived session)
+    TR->>TR: resolve project profiles + retrieve scoped memory
     TR->>TR: planner
     TR->>MCP: generator tool calls as required
+    TR->>TR: checkpoint working context + memory events per step
     TR->>TR: evaluator
     W->>TR: poll durable task session
     TR-->>W: status + verdict + response
@@ -90,6 +92,12 @@ idempotent MAF task and polls its durable state. The inner MAF session uses a
 deterministic SHA-256-derived identifier so its `_task` checkpoints cannot race
 with the outer chat session's `_platform_task` state. Retries with the same run
 ID re-adopt the existing MAF task rather than repeating external side effects.
+
+Before planning, the task runner resolves deterministic project profiles from
+aliases or canonical `/opt/...` paths. Profiles provide stable identity and
+operational parameters; scoped pgvector memory supplies fresh reusable facts.
+The same retrieval runs before each step. See
+[project-context-memory.md](project-context-memory.md).
 
 ## When LangGraph runs
 

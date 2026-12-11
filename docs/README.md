@@ -9,6 +9,7 @@ not owned by any single service directory.
 | [new-architecture.md](new-architecture.md) | Target vs current architecture, the client-access decision, MAF HTTP API reference, blockers, MCP bridge key runbook |
 | [tool-chain-logging.md](tool-chain-logging.md) | Where each service's logs live, the real log-event names per hop, failure signatures, and how to trace one delegated call end to end |
 | [agent-task-routing.md](agent-task-routing.md) | Direct chat vs MAF routing, Hatchet ownership, the LangGraph boundary, and MCP/REST workflow extension rules |
+| [project-context-memory.md](project-context-memory.md) | Deterministic project profiles, durable task context, scoped pgvector memory, freshness/purge policy, and trace fields |
 | [dependencies.md](dependencies.md) | Service dependency graph, startup order, and container states across the stack |
 | [model-probe.md](model-probe.md) | Model capability probing (the chatbot's `/api/models/probe` route + `lib/ai/model-probe.ts`) |
 

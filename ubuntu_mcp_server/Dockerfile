@@ -16,8 +16,10 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Nested one level below /app so the server's own path-protection logic
-# (which blocks dirname(script_dir)) doesn't resolve to "/"
-COPY main.py config.py check_disk_space.py ./server/
+# (which blocks dirname(script_dir)) doesn't resolve to "/". The canonical
+# implementation lives under server/ and is also what Compose bind-mounts in
+# development; bake those same tested files so an unmounted image cannot drift.
+COPY server/main.py server/config.py server/check_disk_space.py ./server/
 
 USER mcp
 

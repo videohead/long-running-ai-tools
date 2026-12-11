@@ -1,13 +1,77 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from mcp.server.mcpserver import MCPServer
-from server.main import add_policy_endpoint, create_secure_policy, load_policy_config
+from server.main import (
+    SecurityChecker,
+    SecurityViolation,
+    add_policy_endpoint,
+    create_ubuntu_mcp_server,
+    create_secure_policy,
+    load_policy_config,
+)
 
 
 class PolicyConfigTests(unittest.TestCase):
+    def test_display_path_hides_container_host_prefix(self):
+        with patch.dict(os.environ, {"HOST_ROOT": "/host"}):
+            checker = SecurityChecker(create_secure_policy())
+
+        self.assertEqual(
+            checker.display_path("/host/opt/dev-projects/audiobrain"),
+            "/opt/dev-projects/audiobrain",
+        )
+
+    def test_execute_command_tool_returns_actionable_error_data(self):
+        server = create_ubuntu_mcp_server(create_secure_policy())
+
+        async def call_tool():
+            return await server.call_tool(
+                "execute_command",
+                {"command": "ls /opt; echo done"},
+            )
+
+        import asyncio
+
+        result = asyncio.run(call_tool())
+        payload = json.loads(result.content[0].text)
+        self.assertTrue(payload["error"])
+        self.assertEqual(payload["tool"], "execute_command")
+        self.assertEqual(payload["error_type"], "SecurityViolation")
+        self.assertIn("Run one command per tool call", payload["message"])
+        self.assertIn("working_dir", payload["suggestion"])
+
+    def test_nonzero_command_exit_is_structured_error_data(self):
+        server = create_ubuntu_mcp_server(create_secure_policy())
+
+        async def call_tool():
+            return await server.call_tool(
+                "execute_command",
+                {"command": "ls /definitely-not-present"},
+            )
+
+        import asyncio
+
+        result = asyncio.run(call_tool())
+        payload = json.loads(result.content[0].text)
+        self.assertTrue(payload["error"])
+        self.assertEqual(payload["error_type"], "CommandExitError")
+        self.assertNotEqual(payload["return_code"], 0)
+        self.assertTrue(payload["retryable"])
+
+    def test_direct_execution_rejects_shell_syntax_with_actionable_error(self):
+        checker = SecurityChecker(create_secure_policy())
+
+        with self.assertRaisesRegex(
+            SecurityViolation,
+            "Run one command per tool call",
+        ):
+            checker.validate_command("ls /opt; echo done")
+
     def test_loads_valid_policy_values(self):
         with tempfile.TemporaryDirectory(dir="/host/tmp") as directory:
             path = Path(directory) / "policy.json"

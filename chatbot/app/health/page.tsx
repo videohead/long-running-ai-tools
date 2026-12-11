@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import { SystemHealthView } from "@/components/system-health-view";
-import { collectSystemHealth } from "@/lib/system-health";
+import { collectLiteLLMUsage, collectSystemHealth } from "@/lib/system-health";
 import { auth } from "../(auth)/auth";
 
 async function HealthContent() {
@@ -9,7 +9,11 @@ async function HealthContent() {
   if (!session?.user) {
     redirect("/login");
   }
-  return <SystemHealthView services={await collectSystemHealth()} />;
+  const [services, usage] = await Promise.all([
+    collectSystemHealth(),
+    collectLiteLLMUsage(),
+  ]);
+  return <SystemHealthView services={services} usage={usage} />;
 }
 
 export default function HealthPage() {

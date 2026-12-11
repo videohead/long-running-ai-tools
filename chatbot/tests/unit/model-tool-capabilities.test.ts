@@ -15,6 +15,7 @@ test("enables verified local Qwen 4 function calls", async () => {
                 data: [
                   { id: "nvidia/qwen/qwen3.8-flash-next" },
                   { id: "local/spark-qwen4-35b-a3b-nvfp4-dflash2" },
+                  { id: "lan/spark-qwen4-35b-a3b-nvfp4" },
                   { id: "local/spark-qwen3.8-27b" },
                   { id: "unknown/model" },
                 ],
@@ -43,6 +44,16 @@ test("enables verified local Qwen 4 function calls", async () => {
       models.find((model) => model.id === "local/spark-qwen3.8-27b")?.name,
       "Qwen 3.8 27B (this Spark)"
     );
+    assert.equal(
+      models.find((model) => model.id === "lan/spark-qwen4-35b-a3b-nvfp4")
+        ?.name,
+      "Qwen 4 35B A3B (LAN Spark)"
+    );
+    assert.deepEqual(capabilities["lan/spark-qwen4-35b-a3b-nvfp4"], {
+      reasoning: false,
+      tools: true,
+      vision: false,
+    });
     assert.equal(
       models.some((model) => model.id === "unknown/model"),
       false

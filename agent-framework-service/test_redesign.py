@@ -248,6 +248,71 @@ class ContextManagerTests(unittest.TestCase):
 
         self.assertEqual(combined, "no tools needed here")
 
+    def test_run_pipeline_flags_generator_output_truncated_by_length(self):
+        # Regression: run_pipeline's generator stage previously had no
+        # signal at all when a completion was cut off by max_output_tokens
+        # (finish_reason == "length") rather than finishing on its own --
+        # the text just stopped mid-sentence, identical in shape to a
+        # normal finish. Observed live: a detailed multi-section summary
+        # hit the limit partway through; only the outer chat model noticed
+        # by reading the dangling sentence. The pipeline's generator_text
+        # (and therefore the final composed response) must say so plainly.
+        class PlannerAgent:
+            async def run(self, prompt, *, session):
+                return SimpleNamespace(
+                    messages=[
+                        SimpleNamespace(
+                            role="assistant",
+                            text='PLAN: [{"step": 1, "title": "Write summary", '
+                            '"detail": "write it", "tools": []}]',
+                            contents=[],
+                        )
+                    ]
+                )
+
+        class TruncatedGeneratorAgent:
+            async def run(self, prompt, *, session):
+                return SimpleNamespace(
+                    messages=[
+                        SimpleNamespace(
+                            role="assistant",
+                            text="This summary covers the main po",
+                            contents=[],
+                        )
+                    ],
+                    finish_reason="length",
+                )
+
+        class EvaluatorAgent:
+            async def run(self, prompt, *, session):
+                return SimpleNamespace(
+                    messages=[
+                        SimpleNamespace(
+                            role="assistant",
+                            text="Incomplete.\nVERDICT: PARTIAL",
+                            contents=[],
+                        )
+                    ]
+                )
+
+        async def run():
+            parent = AgentSession(session_id="generator-truncated")
+            return await run_pipeline(
+                "Summarize this article",
+                parent,
+                planner_agent=PlannerAgent(),
+                generator_agent=TruncatedGeneratorAgent(),
+                evaluator_agent=EvaluatorAgent(),
+                session_id="generator-truncated",
+                run_id="run-truncated",
+            )
+
+        result = asyncio.run(run())
+
+        self.assertIn("HARNESS NOTICE", result.generator_text)
+        self.assertIn("This summary covers the main po", result.generator_text)
+        self.assertIn("HARNESS NOTICE", result.response)
+
     def test_planner_and_evaluator_do_not_send_harness_tools(self):
         class RecordingClient(BaseChatClient):
             def __init__(self):
@@ -617,6 +682,71 @@ class MemoryClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(requests[0]["query"]), MAX_MEMORY_QUERY_CHARS)
         self.assertEqual(requests[0]["query"], prompt[:MAX_MEMORY_QUERY_CHARS])
 
+    async def test_scoped_query_sends_freshness_and_revision_filters(self):
+        requests = []
+
+        class FakeClient:
+            def __init__(self, *, base_url, timeout):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc_value, traceback):
+                return False
+
+            async def post(self, path, *, json):
+                requests.append((path, json))
+                request = httpx.Request("POST", f"http://memory{path}")
+                return httpx.Response(200, json={"query_id": "q1", "memories": []}, request=request)
+
+        with patch("memory_client.httpx.AsyncClient", FakeClient):
+            await MemoryServiceClient("http://memory").query(
+                "session-a",
+                "find project conventions",
+                subject_id="user-a",
+                scopes=[{"type": "project", "id": "/opt/project"}],
+                current_revision="abc123",
+                max_age_days=30,
+            )
+
+        payload = requests[0][1]
+        self.assertEqual(payload["subject_id"], "user-a")
+        self.assertEqual(payload["scopes"], [{"type": "project", "id": "/opt/project"}])
+        self.assertEqual(payload["current_revision"], "abc123")
+        self.assertFalse(payload["include_revisioned_without_current"])
+        self.assertEqual(payload["max_age_days"], 30)
+
+    async def test_purge_defaults_can_be_sent_as_dry_run(self):
+        requests = []
+
+        class FakeClient:
+            def __init__(self, *, base_url, timeout):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc_value, traceback):
+                return False
+
+            async def post(self, path, *, json):
+                requests.append((path, json))
+                request = httpx.Request("POST", f"http://memory{path}")
+                return httpx.Response(200, json={"dry_run": True, "matched_count": 2}, request=request)
+
+        with patch("memory_client.httpx.AsyncClient", FakeClient):
+            result = await MemoryServiceClient("http://memory").purge(
+                subject_id="user-a",
+                scope_type="project",
+                scope_id="/opt/project",
+                expired_only=True,
+                dry_run=True,
+            )
+
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(requests[0][0], "/memory/purge")
+
 
 @unittest.skipUnless(
     os.environ.get("RUN_MEMORY_SERVICE_INTEGRATION_TESTS") == "1",
@@ -625,6 +755,8 @@ class MemoryClientTests(unittest.IsolatedAsyncioTestCase):
 class MemoryServicePostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_store_query_list_delete_round_trip(self):
         session_id = f"memory-test-{uuid4().hex}"
+        subject_id = f"subject-{uuid4().hex}"
+        project_scope = f"/opt/test-project-{uuid4().hex}"
         client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=memory_app),
             base_url="http://test",
@@ -637,22 +769,68 @@ class MemoryServicePostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "session_id": session_id,
                     "content": "The project uses a local vector database.",
                     "metadata": {"source": "integration-test"},
+                    "subject_id": subject_id,
+                    "scope_type": "project",
+                    "scope_id": project_scope,
+                    "memory_type": "project-fact",
+                    "source_uri": "README.md",
+                    "confidence": 0.9,
                 },
             )
             if response.status_code == 201:
                 memory_id = response.json()["memory_id"]
             self.assertEqual(response.status_code, 201)
+            duplicate = await client.post(
+                "/memory",
+                json={
+                    "session_id": session_id,
+                    "content": "The project uses a local vector database.",
+                    "metadata": {"source": "integration-test"},
+                    "subject_id": subject_id,
+                    "scope_type": "project",
+                    "scope_id": project_scope,
+                    "memory_type": "project-fact",
+                    "source_uri": "README.md",
+                    "confidence": 0.9,
+                },
+            )
+            self.assertEqual(duplicate.status_code, 201)
+            self.assertEqual(duplicate.json()["memory_id"], memory_id)
 
             response = await client.post(
                 "/memory/query",
-                json={"session_id": session_id, "query": "Where are project vectors stored?"},
+                json={
+                    "session_id": session_id,
+                    "subject_id": subject_id,
+                    "scopes": [{"type": "project", "id": project_scope}],
+                    "query": "Where are project vectors stored?",
+                },
             )
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json()["memories"][0]["content"], "The project uses a local vector database.")
+            self.assertEqual(response.json()["memories"][0]["scope_id"], project_scope)
+            self.assertTrue(response.json()["query_id"])
 
-            response = await client.get("/memory", params={"session_id": session_id})
+            response = await client.get(
+                "/memory",
+                params={"subject_id": subject_id, "scope_type": "project", "scope_id": project_scope},
+            )
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json()["memories"][0]["metadata"]["source"], "integration-test")
+            self.assertEqual(response.json()["memories"][0]["memory_type"], "project-fact")
+
+            response = await client.post(
+                "/memory/purge",
+                json={
+                    "subject_id": subject_id,
+                    "scope_type": "project",
+                    "scope_id": project_scope,
+                    "dry_run": True,
+                },
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["matched_count"], 1)
+            self.assertEqual(response.json()["matches"][0]["memory_id"], memory_id)
         finally:
             if memory_id is not None:
                 response = await client.delete(

@@ -27,6 +27,8 @@ Start with:
   current architecture baseline;
 - [`docs/tool-chain-logging.md`](docs/tool-chain-logging.md) for trace and log
   correlation;
+- [`docs/project-context-memory.md`](docs/project-context-memory.md) for project
+  profiles, durable context, scoped memory, purge controls, and memory tracing;
 - [`docs/dependencies.md`](docs/dependencies.md) for startup order and service
   dependencies.
 
@@ -35,8 +37,17 @@ Start with:
 ```bash
 ./scripts/stack start
 ./scripts/stack status
+./scripts/stack doctor
+./scripts/stack projects
+./scripts/stack trace RUN_ID
+./scripts/stack memory-list USER_ID PROJECT_ID
+./scripts/stack memory-purge USER_ID PROJECT_ID 30
 ./scripts/stack stop
 ```
+
+`memory-purge` is a dry run unless the final argument is `apply`. Review the
+returned provenance and content previews before deletion. See
+[`docs/project-context-memory.md`](docs/project-context-memory.md).
 
 Each project also retains its focused Compose and control scripts for targeted
 builds, tests, and maintenance.

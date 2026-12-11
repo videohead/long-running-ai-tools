@@ -86,6 +86,95 @@ status_stack() {
   litellm ps --all
 }
 
+doctor_stack() {
+  failed=0
+  check() {
+    name="$1"
+    url="$2"
+    if curl -fsS --max-time 15 --retry 15 --retry-delay 1 --retry-connrefused "$url" >/dev/null; then
+      echo "$name: ok"
+    else
+      echo "$name: failed ($url)" >&2
+      failed=1
+    fi
+  }
+  check "Agent Framework readiness" "http://127.0.0.1:8000/ready"
+  check "Agent Framework diagnostics" "http://127.0.0.1:8000/diagnostics"
+  check "Project profiles" "http://127.0.0.1:8000/project-profiles"
+  check "Memory service" "http://127.0.0.1:8003/health"
+  check "Session store" "http://127.0.0.1:8012/health"
+  check "Task Gateway" "http://127.0.0.1:8020/health"
+  check "Browser MCP" "http://127.0.0.1:8010/health"
+  check "Agent Framework MCP" "http://127.0.0.1:8642/health"
+  if ! curl -fsS --max-time 15 --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:8001/policy >/dev/null; then
+    echo "Ubuntu MCP policy: failed (http://127.0.0.1:8001/policy)" >&2
+    failed=1
+  else
+    echo "Ubuntu MCP policy: ok"
+  fi
+  return "$failed"
+}
+
+list_projects() {
+  curl -fsS http://127.0.0.1:8000/project-profiles
+  printf '\n'
+}
+
+trace_run() {
+  run_id="${1:-}"
+  if [ -z "$run_id" ]; then
+    echo "Usage: $0 trace <run_id>" >&2
+    return 2
+  fi
+  echo "== chatbot =="
+  docker logs chatbot-web-1 2>&1 | grep -F "$run_id" || true
+  echo "== agent-framework =="
+  docker logs agent-framework 2>&1 | grep -F "$run_id" || true
+  echo "== task-platform =="
+  docker logs task-platform-gateway-1 2>&1 | grep -F "$run_id" || true
+  docker logs task-platform-worker-1 2>&1 | grep -F "$run_id" || true
+  echo "== note =="
+  echo "Ubuntu/browser MCP do not currently receive run_id; correlate their logs by the tool event timestamp above."
+}
+
+list_project_memory() {
+  subject_id="${1:-}"
+  project_id="${2:-}"
+  if [ -z "$subject_id" ] || [ -z "$project_id" ]; then
+    echo "Usage: $0 memory-list <subject_id> <project_id>" >&2
+    return 2
+  fi
+  curl -fsS -G http://127.0.0.1:8003/memory \
+    --data-urlencode "subject_id=$subject_id" \
+    --data-urlencode "scope_type=project" \
+    --data-urlencode "scope_id=$project_id"
+  printf '\n'
+}
+
+purge_project_memory() {
+  subject_id="${1:-}"
+  project_id="${2:-}"
+  older_than_days="${3:-30}"
+  apply="${4:-}"
+  if [ -z "$subject_id" ] || [ -z "$project_id" ]; then
+    echo "Usage: $0 memory-purge <subject_id> <project_id> [older_than_days] [apply]" >&2
+    return 2
+  fi
+  dry_run=true
+  if [ "$apply" = "apply" ]; then
+    dry_run=false
+  fi
+  payload=$(printf '{"subject_id":"%s","scope_type":"project","scope_id":"%s","older_than_days":%s,"dry_run":%s}' \
+    "$subject_id" "$project_id" "$older_than_days" "$dry_run")
+  curl -fsS -X POST http://127.0.0.1:8000/memory/purge \
+    -H 'Content-Type: application/json' \
+    -d "$payload"
+  printf '\n'
+  if [ "$dry_run" = true ]; then
+    echo "Dry run only. Review matches, then append 'apply' to delete."
+  fi
+}
+
 # Full teardown: removes containers AND any orphan/leftover one-shot
 # containers of each project (reverse dependency order), without -v so named
 # volumes (MCP secrets, embedding-model cache, Postgres data) are preserved.
@@ -111,5 +200,13 @@ case "${1:-}" in
   down) down_stack ;;
   restart) stop_stack; start_stack ;;
   status) status_stack ;;
-  *) echo "Usage: $0 {start|stop|down|restart|status}" >&2; exit 2 ;;
+  doctor) doctor_stack ;;
+  projects) list_projects ;;
+  trace) trace_run "${2:-}" ;;
+  memory-list) list_project_memory "${2:-}" "${3:-}" ;;
+  memory-purge) purge_project_memory "${2:-}" "${3:-}" "${4:-30}" "${5:-}" ;;
+  *)
+    echo "Usage: $0 {start|stop|down|restart|status|doctor|projects|trace <run_id>|memory-list <subject_id> <project_id>|memory-purge <subject_id> <project_id> [days] [apply]}" >&2
+    exit 2
+    ;;
 esac

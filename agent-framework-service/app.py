@@ -21,10 +21,11 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hmac import compare_digest
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -46,6 +47,7 @@ from agent_framework import (
 from agent_framework.openai import OpenAIChatCompletionClient
 from context_manager import context_manager
 from memory_client import MemoryServiceClient
+from project_profiles import PROJECT_PROFILES, resolve_project_profiles
 from session_store_client import RemoteSessionStore, SessionStoreError
 from platform_tasks import (
     PlatformTaskCoordinator,
@@ -194,11 +196,23 @@ HARNESS_CONTEXT_WINDOW_TOKENS = int(os.environ.get("HARNESS_CONTEXT_WINDOW_TOKEN
 # TASK_MAX_TOTAL_SECONDS: max total time for the entire task (default 7 days).
 # TASK_CONTEXT_WINDOW_TOKENS: maximum context budget for task stages. LiteLLM's
 #   per-model metadata narrows this host-policy ceiling for each task.
-# TASK_MAX_OUTPUT_TOKENS: per-completion output budget for task stages.
+# TASK_MAX_OUTPUT_TOKENS: per-completion output budget for task stages. 2048
+#   was too small for a genuinely detailed deliverable (e.g. a multi-section
+#   article summary with topics/concepts/takeaways): the model hit the limit
+#   mid-sentence, and the harness had no explicit signal that it happened --
+#   see task_runner.py's StepResult.truncated / finish_reason=="length" check,
+#   added alongside this increase so a budget that's still too small for some
+#   future request is at least flagged rather than silently cut. At the local
+#   runner's ~11 tok/s decode speed, 4096 tokens is ~370s, still comfortably
+#   under TASK_MAX_STEP_SECONDS (600s).
 TASK_MAX_STEP_SECONDS = float(os.environ.get("TASK_MAX_STEP_SECONDS", "600"))
 TASK_MAX_TOTAL_SECONDS = float(os.environ.get("TASK_MAX_TOTAL_SECONDS", str(86400 * 7)))
 TASK_CONTEXT_WINDOW_TOKENS = int(os.environ.get("TASK_CONTEXT_WINDOW_TOKENS", "262144"))
-TASK_MAX_OUTPUT_TOKENS = int(os.environ.get("TASK_MAX_OUTPUT_TOKENS", "2048"))
+TASK_MAX_OUTPUT_TOKENS = int(os.environ.get("TASK_MAX_OUTPUT_TOKENS", "4096"))
+TASK_MEMORY_LIMIT = int(os.environ.get("TASK_MEMORY_LIMIT", "6"))
+TASK_MEMORY_MAX_AGE_DAYS = int(os.environ.get("TASK_MEMORY_MAX_AGE_DAYS", "30"))
+TASK_MEMORY_TTL_DAYS = int(os.environ.get("TASK_MEMORY_TTL_DAYS", "14"))
+TASK_MEMORY_MIN_SIMILARITY = float(os.environ.get("TASK_MEMORY_MIN_SIMILARITY", "0.35"))
 
 # Alert when a harness run has been active for this long, regardless of
 # whether the originating chat is still open. A run reaching this age is
@@ -213,6 +227,126 @@ MEMORY_SERVICE_URL = os.environ.get("MEMORY_SERVICE_URL", "http://127.0.0.1:8003
 SESSION_STORE_URL = os.environ.get("SESSION_STORE_URL", "http://127.0.0.1:8012")
 memory_client = MemoryServiceClient(MEMORY_SERVICE_URL)
 
+_PROJECT_PATH_RE = re.compile(
+    r"/opt/(?:dev-projects|core-services|trial-projects)/[A-Za-z0-9._-]+"
+    r"|/opt/[A-Za-z0-9._-]+"
+)
+
+
+def _project_scopes(message: str) -> list[str]:
+    """Extract canonical project roots explicitly named in a request."""
+    scopes: list[str] = []
+    for match in _PROJECT_PATH_RE.finditer(message):
+        scope = match.group(0).rstrip(".,:;!?)]}'\"")
+        if scope not in scopes:
+            scopes.append(scope)
+    return scopes[:10]
+
+
+def _task_memory_scopes(task: TaskState) -> list[dict[str, str]]:
+    scopes = [{"type": "project", "id": scope} for scope in task.project_scopes]
+    scopes.extend(
+        {"type": "project", "id": str(profile.get("project_id"))}
+        for profile in task.project_profiles
+        if profile.get("project_id")
+    )
+    scopes.extend([
+        {"type": "session", "id": task.chat_id or task.session_id},
+        {"type": "task", "id": task.session_id},
+    ])
+    if task.subject_id:
+        scopes.append({"type": "user", "id": task.subject_id})
+    return scopes
+
+
+async def _query_task_memory(task: TaskState, query: str, phase: str) -> dict[str, Any]:
+    result = await memory_client.query_with_metadata(
+        task.chat_id or task.session_id,
+        query,
+        TASK_MEMORY_LIMIT,
+        subject_id=task.subject_id,
+        scopes=_task_memory_scopes(task),
+        memory_types=["project-fact", "decision", "task-summary", "preference", "failure-lesson"],
+        max_age_days=TASK_MEMORY_MAX_AGE_DAYS,
+        min_similarity=TASK_MEMORY_MIN_SIMILARITY,
+    )
+    logger.info(
+        "task.memory_query_complete",
+        extra={"fields": {
+            "task_id": task.task_id,
+            "session_id": task.session_id,
+            "chat_id": task.chat_id,
+            "run_id": task.run_id,
+            "phase": phase,
+            "query_id": result.get("query_id"),
+            "project_scopes": task.project_scopes,
+            "selected_memory_ids": [
+                item.get("memory_id")
+                for item in result.get("memories", [])
+                if isinstance(item, dict)
+            ],
+        }},
+    )
+    return result
+
+
+async def _store_task_completion_memory(task: TaskState) -> dict[str, Any] | None:
+    if task.verdict != "PASS":
+        logger.info(
+            "task.memory_store_skipped",
+            extra={"fields": {
+                "task_id": task.task_id,
+                "session_id": task.session_id,
+                "run_id": task.run_id,
+                "reason": "verdict_not_pass",
+                "verdict": task.verdict,
+            }},
+        )
+        return None
+    scope_type = "project" if task.project_profiles or task.project_scopes else "session"
+    scope_id = (
+        str(task.project_profiles[0].get("project_id"))
+        if task.project_profiles
+        else task.project_scopes[0]
+        if task.project_scopes
+        else (task.chat_id or task.session_id)
+    )
+    expires_at = datetime.now(timezone.utc) + timedelta(days=TASK_MEMORY_TTL_DAYS)
+    completed_steps = [
+        {
+            "step": item.get("step"),
+            "title": item.get("title"),
+            "summary": item.get("summary", "")[:1000],
+        }
+        for item in task.working_context.get("steps", [])
+        if item.get("status") == "completed"
+    ]
+    content = json.dumps(
+        {
+            "objective": task.message[:1000],
+            "verified_outcome": task.verdict_summary[:2000] if task.verdict_summary else "PASS",
+            "completed_steps": completed_steps,
+        },
+        ensure_ascii=False,
+    )
+    return await memory_client.store(
+        task.chat_id or task.session_id,
+        content,
+        metadata={
+            "source": "task-runner",
+            "task_id": task.task_id,
+            "run_id": task.run_id,
+            "chat_id": task.chat_id,
+        },
+        subject_id=task.subject_id,
+        scope_type=scope_type,
+        scope_id=scope_id,
+        memory_type="task-summary",
+        source_uri=f"task:{task.task_id}",
+        confidence=1.0,
+        expires_at=expires_at.isoformat(),
+    )
+
 INSTRUCTIONS = (
     "You are a helpful, concise assistant powered by the Microsoft Agent Framework. "
     "Use the available MCP tools when they provide authoritative information or are "
@@ -226,11 +360,17 @@ INSTRUCTIONS = (
     "Read-only docker commands work for all containers; start/stop/restart/rm are blocked "
     "for protected core-stack containers by policy. To change a service's configuration, "
     "edit its compose file with write_file/update_file and restart the container. "
+    "execute_command runs one executable directly without a shell. Never use shell syntax "
+    "such as semicolons, &&, ||, pipes, redirects, globs, or command substitution; make "
+    "separate tool calls and pass working_dir instead of using cd. "
     "IMPORTANT: the execute_command sandbox itself only has python3, git, and the docker CLI "
     "installed -- it has NO node/npm/yarn/pnpm, even though those names may appear allowed. "
     "For any Node/JS or other project with its own container, do not try to run its toolchain "
-    "directly in the sandbox; instead run it inside that project's own container with "
-    "'docker exec <container_name> <command>' (find the container name via 'docker ps'). "
+    "directly in the sandbox. Read the project instructions first. If its running container "
+    "contains the development toolchain, use 'docker exec <container_name> <command>'. If the "
+    "runtime image is production-only (for example nginx with no node/npm), validate through "
+    "the project's documented Docker Compose build command instead; the build stage owns the "
+    "toolchain. Find container names with 'docker ps'. "
     "Project-specific operational details -- which compose file/profile to use, start/stop "
     "commands, whether the running container has dev tooling or only a production build -- are "
     "NOT hardcoded here; they go stale fast. Before acting on a project, read its own AGENTS.md/"
@@ -1307,6 +1447,7 @@ async def root() -> dict[str, Any]:
             "tasks_resume_durable": "POST /tasks/session/{session_id}/resume  {\"user_input\": str?}  (after a restart)",
             "tasks_cancel": "POST /tasks/{task_id}/cancel",
             "tasks_pause": "POST /tasks/{task_id}/pause",
+            "memory_purge": "POST /memory/purge  (dry_run defaults to true)",
             "memory": "See the agent-memory service on port 8003.",
         },
     }
@@ -1398,6 +1539,10 @@ class TaskStatusResponse(BaseModel):
     tokens_used: int
     tokens_budget: int
     user_interventions: list[dict[str, Any]]
+    project_scopes: list[str]
+    working_context: dict[str, Any]
+    memory_events: list[dict[str, Any]]
+    project_profiles: list[dict[str, Any]]
     active: bool
 
 
@@ -1407,6 +1552,18 @@ class TaskResumeRequest(BaseModel):
         default=None,
         description="Optional user input to inject into the task's next step.",
     )
+
+
+class MemoryPurgeRequest(BaseModel):
+    subject_id: str = Field(default="", max_length=128)
+    session_id: str = Field(default="", max_length=128)
+    scope_type: str = Field(default="", max_length=32)
+    scope_id: str = Field(default="", max_length=512)
+    source_revision: str = Field(default="", max_length=128)
+    older_than_days: int | None = Field(default=None, ge=1, le=3650)
+    expired_only: bool = False
+    superseded_only: bool = False
+    dry_run: bool = True
 
 
 class PlatformTaskSubmitRequest(BaseModel):
@@ -1577,6 +1734,8 @@ def _rebuild_runner(task_state: TaskState) -> TaskRunner:
         max_total_seconds=TASK_MAX_TOTAL_SECONDS,
         context_window_tokens=task_context_window,
         max_output_tokens=TASK_MAX_OUTPUT_TOKENS,
+        memory_query_fn=_query_task_memory,
+        memory_store_fn=_store_task_completion_memory,
     )
 
 
@@ -1726,6 +1885,11 @@ async def submit_task(
     )
 
     # Create the task state
+    resolved_profiles = resolve_project_profiles(req.message)
+    project_scopes = _project_scopes(req.message)
+    for profile in resolved_profiles:
+        if profile.root not in project_scopes:
+            project_scopes.append(profile.root)
     task_state = TaskState(
         task_id=task_id,
         session_id=session_id,
@@ -1738,6 +1902,8 @@ async def submit_task(
         created_at=datetime.now(timezone.utc).isoformat(),
         updated_at=datetime.now(timezone.utc).isoformat(),
         tokens_budget=task_context_window,
+        project_scopes=project_scopes,
+        project_profiles=[profile.to_dict() for profile in resolved_profiles],
     )
 
     try:
@@ -1770,6 +1936,8 @@ async def submit_task(
         max_total_seconds=TASK_MAX_TOTAL_SECONDS,
         context_window_tokens=task_context_window,
         max_output_tokens=TASK_MAX_OUTPUT_TOKENS,
+        memory_query_fn=_query_task_memory,
+        memory_store_fn=_store_task_completion_memory,
     )
     await task_registry.start(task_id, runner)
 
@@ -1789,6 +1957,27 @@ async def submit_task(
         session_id=session_id,
         status=PENDING,
     )
+
+
+@app.post("/memory/purge")
+async def purge_memory(req: MemoryPurgeRequest) -> dict[str, Any]:
+    """Preview or delete stale scoped memories; dry-run is the safe default."""
+    try:
+        result = await memory_client.purge(**req.model_dump())
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "memory_purge_unavailable", "message": str(exc)},
+        ) from exc
+    logger.info(
+        "memory.purge_requested",
+        extra={"fields": {
+            **req.model_dump(),
+            "matched_count": result.get("matched_count"),
+            "deleted_count": result.get("deleted_count"),
+        }},
+    )
+    return result
 
 
 @app.get("/tasks/{task_id}", response_model=TaskStatusResponse)
@@ -1841,6 +2030,10 @@ async def get_task_status(task_id: str) -> TaskStatusResponse:
         tokens_used=task_state.tokens_used,
         tokens_budget=task_state.tokens_budget,
         user_interventions=task_state.user_interventions,
+        project_scopes=task_state.project_scopes,
+        working_context=task_state.working_context,
+        memory_events=task_state.memory_events,
+        project_profiles=task_state.project_profiles,
         active=active,
     )
 
@@ -2039,6 +2232,15 @@ async def list_workflows() -> dict[str, Any]:
             for name, config in WORKFLOW_CONFIGS.items()
         ],
         "default": DEFAULT_WORKFLOW,
+    }
+
+
+@app.get("/project-profiles")
+async def list_project_profiles() -> dict[str, Any]:
+    """Return the deterministic project taxonomy used by durable tasks."""
+    return {
+        "profiles": [profile.to_dict() for profile in PROJECT_PROFILES],
+        "count": len(PROJECT_PROFILES),
     }
 
 

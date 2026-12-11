@@ -13,7 +13,9 @@ end.
 
 ```
 chatbot-web-1 :3000 (AI SDK UI tools + delegateToAgentFramework)
-  -> agent-framework :8000 (harness "brain"; POST /chat or /route; multi-step loop)
+  -> agent-framework :8000 (POST /platform/tasks for configured operators)
+    -> task-platform-gateway :8020 -> Hatchet -> task-platform-worker
+      -> agent-framework POST /tasks (deterministic inner session)
     -> MCP mesh (streamable-HTTP + JSON-RPC, bearer MCP_BRIDGE_API_KEY):
          ubuntu-mcp-server 127.0.0.1:8001  (filesystem + system tools)
          browser-mcp       127.0.0.1:8010  (headless Chromium tools)
@@ -39,15 +41,17 @@ every tool-bearing request to fail with
 | Service | Location | Persistence |
 | --- | --- | --- |
 | chatbot | `/opt/core-services/chatbot/logs/chatbot-current.log` (symlink) plus dated `chatbot-YYYY-MM-DD.log` | Bind-mounted `./logs`; entrypoint tees stdout there |
-| agent-framework | `docker logs agent-framework` | json-file driver, 10m x 3 rotation; durable sessions under `/opt/core-services/agent-framework-service/data/sessions` |
+| agent-framework | `docker logs agent-framework` | json-file driver, 10m x 3 rotation; durable task/session JSONB in `agent_sessions` through :8012 |
+| memory service | `docker logs agent-framework-memory` | scoped semantic memory and query/store/purge events; records in `agent_memories` |
+| task gateway/worker | `docker logs task-platform-gateway-1` / `task-platform-worker-1` | platform admission, Hatchet execution, and terminal projection |
 | browser-mcp | `docker logs browser-mcp` | json-file driver |
 | ubuntu-mcp-server | `docker logs ubuntu-mcp-server` | json-file driver |
 | LiteLLM | `docker logs litellm-litellm-1` | json-file driver |
 
 Chatbot events use `event`, `level`, `service`, `timestamp`. The harness uses
-the `message` field for the event name. Timestamps are UTC ISO-8601, so one
-delegated call can be correlated across services by time window plus session
-ID.
+the `message` field for the event name. Timestamps are UTC ISO-8601. Prefer
+`run_id`; retain `chat_id`, outer platform task ID, deterministic inner session
+ID, and inner MAF task ID as join keys.
 
 ## Event dictionary
 
@@ -98,6 +102,21 @@ Emitted by the harness; the event name is in the `message` field.
 | `model.resolved` | info | Model resolved for the run |
 | `dependency issue` | warn | A dependency (MCP server, model) is degraded |
 | `harness run exceeded alert threshold` | warn | Run is taking unusually long |
+| `task.memory_query_complete` | info | Scoped query completed; includes task/session/chat/run, phase, query ID, project scopes, selected memory IDs |
+| `task.memory_retrieved` | info | Runner injected selected memory for planner or one plan step |
+| `task.memory_retrieval_error` | warn | Retrieval failed non-fatally; task proceeds without hidden context |
+| `step_unrecovered_tool_error` | trace | Final tool result remained an error; the step is failed rather than completed |
+| `completion_memory_stored` / `_error` | trace | Verified task-summary memory write outcome |
+
+The memory service emits `memory.query`, `memory.store`, and `memory.purge` with
+query/memory IDs, scopes, revisions, selected IDs, durations, and purge matches.
+Task status exposes `project_profiles`, `project_scopes`, `working_context`, and
+`memory_events`, which remain inspectable after container logs rotate.
+
+`/health` model activity is sourced from LiteLLM&apos;s stored spend logs, not
+chatbot or Agent Framework counters. It shows the rows authorized for the
+chatbot virtual key (requests, prompt/completion tokens, spend, model). Use the
+LiteLLM or Vivswan dashboards for other virtual keys and all-proxy views.
 
 Run progress is queryable while a run is active via
 `GET /runs/{session_id}/progress`.
@@ -114,6 +133,9 @@ Run progress is queryable while a run is active via
 | LiteLLM `BadRequestError` | Malformed request or unsupported parameter for the target model |
 | LiteLLM `ContextWindowExceededError` | Prompt plus history exceeded the model's context window |
 | LiteLLM `Connection error` | Usually a down model deployment; check the corresponding provider or vLLM service |
+| MCP output contains `{"error":true,...}` | Transport succeeded but the tool failed. Read `error_type`, `message`, `retryable`, and `suggestion`; the generator retries once with corrected arguments |
+| Returned path starts `/host/opt` | Stale Ubuntu MCP deployment or persisted old evidence. Current tools accept and return `/opt/...`; rebuild/recreate `ubuntu-mcp-server` |
+| Node/npm missing | Inspect the project profile. Use `docker exec` only for development containers; use the documented Compose/start build for production-only runtime images |
 
 ## Health/verification commands
 
@@ -121,13 +143,15 @@ Run progress is queryable while a run is active via
 curl -fsS http://127.0.0.1:8000/ready
 curl -fsS http://127.0.0.1:8000/diagnostics
 docker logs --since=10m chatbot-web-1 agent-framework browser-mcp ubuntu-mcp-server litellm-litellm-1
+/opt/core-services/scripts/stack doctor
+/opt/core-services/scripts/stack projects
 ```
 
 An HTTP 200, a readiness pass, or a non-zero loaded-tool count is not proof a
 task completed. Never use model narration as evidence of host work. Validate
-with a synthetic delegated request and inspect the actual tool result in the
-saved harness session under
-`/opt/core-services/agent-framework-service/data/sessions`.
+with a synthetic delegated request and inspect the actual tool result through
+`GET /tasks/session/{inner_session_id}` or the session-store API. The local
+`data/sessions` directory contains legacy exports, not current task truth.
 
 ## Correlating one delegated call end to end
 
@@ -141,17 +165,26 @@ for the full schema and grep commands.
 2. `chat.post.model_ready` (chatbot) — confirm `supportsTools` is true.
 3. `chat.litellm.request` (chatbot) — model request dispatched.
 4. `agent_framework.delegate.start` (chatbot) — the model chose
-   `delegateToAgentFramework`; note the harness `session_id`.
-5. `agent run started` (agent-framework) — harness accepted the run. If you
-   see `agent_framework.delegate.busy` / HTTP 409 instead, another run owns
-   the session; wait and watch for `agent_framework.delegate.busy_watch_done`.
-6. `agent tool call started` -> `agent tool call finished` (agent-framework)
-   — one pair per host tool call. For MCP-level detail, correlate by time in
-   `docker logs browser-mcp` or `docker logs ubuntu-mcp-server`.
-7. `agent_framework.delegate.result` (chatbot) — harness returned; a
-   `status: "incomplete"` result means budget exhaustion, not success.
-8. `chat.stream.end`, `chat.response.end`, `chat.response.persisted`
-   (chatbot) — the assistant reply streamed and saved.
+  `delegateToAgentFramework`; retain the same `chatId` and `runId`.
+5. `POST /platform/tasks`, Gateway, and Hatchet events — note the outer
+  `platform_task_id` and deterministic inner MAF session.
+6. Inner `task_start`, profile resolution, and memory retrieval events — verify
+  project IDs/roots and selected memory IDs before execution.
+7. `step_start` and MCP tool results — structured error results are application
+  failures even when HTTP/MCP transport succeeded.
+8. Evaluator verdict and platform terminal projection — `FAIL` or `PARTIAL` is
+  not completion even when the Gateway task itself reached a terminal state.
+9. `agent_framework.delegate.result`, `chat.stream.end`,
+  `chat.response.end`, and `chat.response.persisted`.
+
+With a run ID, use the operator helper:
+
+```bash
+/opt/core-services/scripts/stack trace RUN_ID
+```
+
+Ubuntu and Browser MCP do not currently receive `run_id`; use the matching MAF
+tool event timestamp for those two container logs.
 
 If the chain stalls, the failure lies between the last event that fired and
 the next one that did not. For model-side failures between steps 3 and 4,

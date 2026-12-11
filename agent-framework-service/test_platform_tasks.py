@@ -7,7 +7,11 @@ from unittest.mock import AsyncMock, patch
 from agent_framework import AgentSession
 from starlette.requests import Request
 
-from platform_tasks import PlatformTaskCoordinator, agent_task_session_id
+from platform_tasks import (
+    PlatformTaskCoordinator,
+    _platform_failure_summary,
+    agent_task_session_id,
+)
 from pipeline import parse_verdict
 from context_manager import context_manager
 
@@ -169,6 +173,20 @@ class PlatformTaskCoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(state.status, "failed")
         self.assertEqual(self.evaluator.calls, 0)
+
+    def test_platform_failure_summary_extracts_actionable_marker(self):
+        summary = _platform_failure_summary(
+            "RuntimeError: wrapped\n"
+            'task_platform_failure={"category":"timeout",'
+            '"code":"agent_framework.planner_timeout","retryable":true,'
+            '"outcome_ambiguous":false,'
+            '"summary":"Planner timed out before host work started."}'
+        )
+
+        self.assertIn("Planner timed out before host work started.", summary)
+        self.assertIn("agent_framework.planner_timeout", summary)
+        self.assertIn("Safe to retry", summary)
+        self.assertNotIn("RuntimeError", summary)
 
     async def test_embedded_maf_partial_verdict_is_non_passing(self):
         await self.submit()

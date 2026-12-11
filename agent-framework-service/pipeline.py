@@ -147,8 +147,16 @@ GENERATOR_CONFIG = StageConfig(
         "Rules:\n"
         "- Follow the plan in order. Do not skip steps.\n"
         "- Use the tools you need to complete each step.\n"
-        "- If a step fails, note the failure and continue with the next step if "
-        "possible.\n"
+        "- If a tool fails or returns an error object, read its message and suggestion, "
+        "correct the path or arguments, and retry once with a different approach. Do not "
+        "mark the todo or step complete while its final tool result is still an error.\n"
+        "- File and command tools accept caller-facing /opt/... paths. Never copy a returned "
+        "container-internal /host/opt/... path into another call. For execute_command, pass "
+        "working_dir explicitly and run one executable per call without shell syntax.\n"
+        "- The command sandbox has no Node toolchain. For Node projects, read the project "
+        "instructions. Use docker exec only when the running container includes the development "
+        "toolchain. If it is a production-only runtime without Node, run the documented Docker "
+        "Compose build so its build stage performs validation.\n"
         "- Track your progress using the todo list.\n"
         "- When all steps are complete, provide a concise summary of what was done.\n"
         "- If the plan is incomplete or a step is ambiguous, make a reasonable "
@@ -168,7 +176,14 @@ GENERATOR_CONFIG = StageConfig(
     # would need. Overridable via env for tuning without a rebuild.
     max_iterations=int(os.environ.get("GENERATOR_MAX_ITERATIONS", "12")),
     max_seconds=1800,
-    max_output_tokens=2048,
+    # 2048 was too small for a genuinely detailed deliverable (a multi-
+    # section article summary, topics + concepts + takeaways) -- the model
+    # hit the limit mid-sentence with no explicit signal that it happened
+    # beyond a dangling sentence (see run_pipeline's finish_reason=="length"
+    # check, added alongside this increase as a backstop for requests that
+    # still exceed whatever budget is set). At ~11 tok/s local decode speed,
+    # 4096 tokens is ~370s, still well under max_seconds (1800s).
+    max_output_tokens=int(os.environ.get("GENERATOR_MAX_OUTPUT_TOKENS", "4096")),
     context_window_tokens=131072,
 )
 
@@ -681,6 +696,17 @@ async def run_pipeline(
                     generator_input, session=generator_session
                 )
             generator_text = _extract_text_and_tool_results(generator_result)
+            # See task_runner.py's identical check: finish_reason == "length"
+            # means the model was still writing when it hit max_output_tokens,
+            # not that it finished -- the text just stops mid-sentence. Flag
+            # it explicitly rather than leaving it to be silently discovered.
+            if getattr(generator_result, "finish_reason", None) == "length":
+                generator_text += (
+                    "\n\n[HARNESS NOTICE: this output was cut off by the output "
+                    "token limit before the model finished writing -- treat it "
+                    "as incomplete, not as the full intended content.]"
+                )
+                _trace("generator", "output_truncated")
     except Exception as exc:
         logger.error("generator stage failed: %s", exc)
         _trace("generator", "stage_error", error=str(exc)[:200])
@@ -906,6 +932,47 @@ def _extract_text_and_tool_results(result: AgentResponse | None) -> str:
     if not final_text:
         return tool_output
     return f"{final_text}\n\n## Raw tool output from this step\n{tool_output}"
+
+
+def _final_tool_error(result: AgentResponse | None) -> str | None:
+    """Return an actionable error when the final tool result was not recovered."""
+    if result is None:
+        return None
+    final_result: Any = None
+    for msg in result.messages:
+        if getattr(msg, "role", None) != "tool":
+            continue
+        for content in getattr(msg, "contents", None) or []:
+            is_function_result = (
+                isinstance(content, dict) and content.get("type") == "function_result"
+            ) or getattr(content, "type", None) == "function_result"
+            if is_function_result:
+                final_result = (
+                    content.get("result")
+                    if isinstance(content, dict)
+                    else getattr(content, "result", None)
+                )
+    if final_result is None:
+        return None
+    if isinstance(final_result, dict):
+        payload = final_result
+        text = json.dumps(final_result, default=str)
+    else:
+        text = str(final_result).strip()
+        try:
+            decoded = json.loads(text)
+            payload = decoded if isinstance(decoded, dict) else {}
+        except (TypeError, ValueError):
+            payload = {}
+    if payload.get("error") is True:
+        return str(payload.get("message") or payload.get("error_type") or "Tool failed")[:500]
+    return_code = payload.get("return_code")
+    if isinstance(return_code, int) and return_code != 0:
+        return str(payload.get("stderr") or f"Command exited with status {return_code}")[:500]
+    lowered = text.lower()
+    if "error: function failed" in lowered or "argument parsing failed" in lowered:
+        return text[:500]
+    return None
 
 
 def _compose_final_response(

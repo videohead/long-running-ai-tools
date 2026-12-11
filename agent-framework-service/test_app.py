@@ -44,6 +44,129 @@ class ScriptedClient(BaseChatClient):
 
 
 class HarnessCompletionTests(unittest.IsolatedAsyncioTestCase):
+    def test_project_scopes_extract_canonical_roots_without_trailing_text(self):
+        scopes = service._project_scopes(
+            "Work on /opt/dev-projects/videobrain and /opt/core-services/chatbot. "
+            "Do not treat this sentence as part of either path."
+        )
+
+        self.assertEqual(
+            scopes,
+            ["/opt/dev-projects/videobrain", "/opt/core-services/chatbot"],
+        )
+
+    def test_project_profile_alias_resolves_stable_identity_and_root(self):
+        profiles = service.resolve_project_profiles("Please work on AudioBrain today")
+
+        self.assertEqual(len(profiles), 1)
+        self.assertEqual(profiles[0].project_id, "audiobrain")
+        self.assertEqual(profiles[0].root, "/opt/dev-projects/audiobrain")
+        self.assertEqual(profiles[0].toolchain_strategy, "docker-compose-build")
+        self.assertIn("production-only nginx", profiles[0].runtime)
+
+    def test_unknown_explicit_project_path_gets_conservative_profile(self):
+        profiles = service.resolve_project_profiles(
+            "Inspect /opt/dev-projects/new-fast-project before changing it."
+        )
+
+        self.assertEqual(len(profiles), 1)
+        self.assertEqual(profiles[0].project_id, "new-fast-project")
+        self.assertEqual(profiles[0].root, "/opt/dev-projects/new-fast-project")
+        self.assertEqual(
+            profiles[0].toolchain_strategy,
+            "discover-from-project-instructions",
+        )
+        self.assertIn("verify", profiles[0].notes[0].lower())
+
+    async def test_task_memory_query_uses_subject_scopes_and_freshness(self):
+        task = service.TaskState(
+            task_id="task-a",
+            session_id="inner-session",
+            run_id="run-a",
+            message="work on project",
+            subject_id="user-a",
+            chat_id="chat-a",
+            project_scopes=["/opt/dev-projects/videobrain"],
+            project_profiles=[{"project_id": "videobrain"}],
+        )
+        response = {"query_id": "query-a", "memories": []}
+        with patch.object(
+            service.memory_client,
+            "query_with_metadata",
+            new=AsyncMock(return_value=response),
+        ) as query:
+            result = await service._query_task_memory(task, "find context", "planner")
+
+        self.assertEqual(result, response)
+        kwargs = query.await_args.kwargs
+        self.assertEqual(kwargs["subject_id"], "user-a")
+        self.assertIn(
+            {"type": "project", "id": "/opt/dev-projects/videobrain"},
+            kwargs["scopes"],
+        )
+        self.assertIn({"type": "project", "id": "videobrain"}, kwargs["scopes"])
+        self.assertIn({"type": "session", "id": "chat-a"}, kwargs["scopes"])
+        self.assertEqual(kwargs["max_age_days"], service.TASK_MEMORY_MAX_AGE_DAYS)
+        self.assertEqual(kwargs["min_similarity"], service.TASK_MEMORY_MIN_SIMILARITY)
+
+    async def test_completion_memory_requires_pass_and_expires(self):
+        task = service.TaskState(
+            task_id="task-a",
+            session_id="inner-session",
+            run_id="run-a",
+            message="work on project",
+            subject_id="user-a",
+            chat_id="chat-a",
+            project_scopes=["/opt/dev-projects/videobrain"],
+            project_profiles=[{"project_id": "videobrain"}],
+            verdict="FAIL",
+        )
+        with patch.object(service.memory_client, "store", new=AsyncMock()) as store:
+            result = await service._store_task_completion_memory(task)
+        self.assertIsNone(result)
+        store.assert_not_awaited()
+
+        task.verdict = "PASS"
+        task.verdict_summary = "Verified build and route."
+        task.working_context = {
+            "steps": [{"step": 1, "title": "Build", "status": "completed", "summary": "passed"}]
+        }
+        with patch.object(
+            service.memory_client,
+            "store",
+            new=AsyncMock(return_value={"memory_id": 9}),
+        ) as store:
+            result = await service._store_task_completion_memory(task)
+
+        self.assertEqual(result["memory_id"], 9)
+        kwargs = store.await_args.kwargs
+        self.assertEqual(kwargs["scope_type"], "project")
+        self.assertEqual(kwargs["scope_id"], "videobrain")
+        self.assertEqual(kwargs["memory_type"], "task-summary")
+        self.assertIsNotNone(kwargs["expires_at"])
+
+    async def test_purge_memory_forwards_dry_run_and_scope(self):
+        request = service.MemoryPurgeRequest(
+            subject_id="user-a",
+            scope_type="project",
+            scope_id="/opt/dev-projects/videobrain",
+            expired_only=True,
+        )
+        expected = {"dry_run": True, "matched_count": 2, "deleted_count": 0}
+        with patch.object(
+            service.memory_client,
+            "purge",
+            new=AsyncMock(return_value=expected),
+        ) as purge:
+            result = await service.purge_memory(request)
+
+        self.assertEqual(result, expected)
+        self.assertTrue(purge.await_args.kwargs["dry_run"])
+        self.assertEqual(
+            purge.await_args.kwargs["scope_id"],
+            "/opt/dev-projects/videobrain",
+        )
+
     async def test_readiness_does_not_wait_for_advisory_model_router_probe(self):
         healthy = {"status": "ok", "checked_at": "test", "latency_ms": 1, "detail": "ok"}
         with patch.object(service, "_probe", new=AsyncMock(return_value=healthy)), patch.object(

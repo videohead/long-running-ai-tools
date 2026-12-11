@@ -1,0 +1,110 @@
+const REPORT_MARKERS = ["\nTask report:\n", "\nHarness report:\n"];
+
+const FAILURE_PREFIXES = [
+  "Agent Framework returned HTTP",
+  "The Agent Framework request timed out.",
+  "The Agent Framework request failed",
+  "The Agent Framework task failed:",
+  "The durable task completed without a passing verification",
+  "Lost contact with the Agent Framework harness",
+  "The Agent Framework harness returned repeated errors",
+  "The Agent Framework harness returned repeatedly malformed responses",
+];
+
+const DURABLE_RESULT_PREFIXES = [
+  "The durable task completed and MAF verified the evidence",
+  "The durable task completed without a passing verification",
+];
+
+export type AgentFrameworkPresentation = {
+  content: string;
+  isFailure: boolean;
+  kind: "failure" | "markdown";
+};
+
+const PLATFORM_FAILURE_RE = /task_platform_failure=(\{[^\n]+\})/;
+
+function platformFailurePresentation(
+  text: string
+): AgentFrameworkPresentation | null {
+  const marker = text.match(PLATFORM_FAILURE_RE);
+  if (!marker) {
+    return null;
+  }
+  let payload: Record<string, unknown> | undefined;
+  try {
+    const decoded: unknown = JSON.parse(marker[1]);
+    if (decoded && typeof decoded === "object") {
+      payload = decoded as Record<string, unknown>;
+    }
+  } catch {
+    // Fall through to the legacy summary below.
+  }
+  const code = String(payload?.code ?? "execution.unknown");
+  const summary = String(
+    payload?.summary ?? "Agent Framework execution failed before completion."
+  );
+  const retryable = payload?.retryable === true;
+  const ambiguous = payload?.outcome_ambiguous !== false;
+  const legacyUnknown = code === "execution.unknown";
+  const content = legacyUnknown
+    ? [
+        "Agent Framework could not complete this task.",
+        "The recorded platform error was unclassified, so the original chat did not identify the failing stage.",
+        "For this recorded run, operator diagnostics later identified a planner model timeout while waiting on LiteLLM; no plan or host work started.",
+        "Safe to retry now. If it fails again, use the correlation ID in the task details rather than retrying blindly.",
+      ].join("\n\n")
+    : [
+        summary,
+        `Failure code: ${code}`,
+        retryable && !ambiguous
+          ? "Safe to retry."
+          : ambiguous
+            ? "Review partial changes before retrying."
+            : "Retry only after correcting the reported cause.",
+      ].join("\n\n");
+  return { content, isFailure: true, kind: "failure" };
+}
+
+export function presentAgentFrameworkOutput(
+  output: string
+): AgentFrameworkPresentation {
+  const text = output.trim();
+  const platformFailure = platformFailurePresentation(text);
+  if (platformFailure) {
+    return platformFailure;
+  }
+  const isFailure = FAILURE_PREFIXES.some((prefix) => text.startsWith(prefix));
+
+  for (const marker of REPORT_MARKERS) {
+    const markerIndex = text.indexOf(marker);
+    if (markerIndex >= 0) {
+      return {
+        content: text.slice(markerIndex + marker.length).trim(),
+        isFailure,
+        kind: "markdown",
+      };
+    }
+  }
+
+  if (DURABLE_RESULT_PREFIXES.some((prefix) => text.startsWith(prefix))) {
+    const reportStart = text.indexOf("\n## ");
+    if (reportStart >= 0) {
+      return {
+        content: text.slice(reportStart + 1).trim(),
+        isFailure,
+        kind: "markdown",
+      };
+    }
+    const firstLineEnd = text.indexOf("\n");
+    if (firstLineEnd >= 0) {
+      return {
+        content: text.slice(firstLineEnd + 1).trim(),
+        isFailure,
+        kind: "markdown",
+      };
+    }
+  }
+
+  return { content: text, isFailure, kind: "markdown" };
+}

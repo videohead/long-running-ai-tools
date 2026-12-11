@@ -46,3 +46,26 @@ inventory, the selector does not automatically choose a remote model.
 
 The Agent Framework harness uses the same LiteLLM endpoint and model inventory
 directly.
+
+Delegated task progress renders inline in the assistant message as a compact
+activity line and step timeline. Final Agent Framework output is not shown as a
+generic tool card: normal assistant prose wins, and the harness report is used
+as an inline Markdown fallback only when no prose was emitted. This avoids
+duplicate reports while keeping failed or unverified fallback output visibly
+distinct. Delegation prompts, tool inputs, correlation IDs, and full backend
+diagnostics remain in structured chatbot and Agent Framework logs rather than
+the end-user transcript.
+
+Each chat persists its own selected model in browser storage and assistant
+message attribution. New chats inherit the most recent selection as a default,
+but sending a message pins that selection to the new chat ID. Durable platform
+delegations forward the same model to Agent Framework. Overlap protection is
+per chat/session, so navigating to **New chat** leaves an existing durable run
+active and permits another chat to use a different model concurrently.
+
+The authenticated `/health` page reads model I/O and cost directly from
+LiteLLM&apos;s native `/spend/logs/v2` endpoint using the existing server-side
+`chatbot` virtual key. It does not maintain separate token counters or expose
+the key to the browser. LiteLLM scopes returned rows to that key, so the health
+view labels the section as this chatbot key&apos;s traffic. The key keeps
+`llm_api_routes` plus explicit read access to `/spend/logs/v2`.

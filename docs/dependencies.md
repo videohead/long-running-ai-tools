@@ -82,6 +82,14 @@ chatbot-web-1 (:3000, host network)
 
 No port conflicts remain.
 
+The chatbot `/health` model-activity section uses LiteLLM&apos;s native
+`/spend/logs/v2` API with the `chatbot` virtual key. That key is restricted to
+`llm_api_routes` and `/spend/logs/v2`. The active Vivswan VS Code extension key
+(`vscode-videohead-20261121`) has an empty `allowed_routes` list, which this
+LiteLLM release treats as unrestricted; its own dashboard can therefore query
+usage/cost endpoints directly. No separate usage database or sidecar owns these
+metrics.
+
 ## Startup order
 
 The whole stack is managed by one script, which starts projects in dependency
@@ -232,11 +240,13 @@ message:
    - `LiteLLM_SpendLogs` row in Postgres (durable)
 
 3. **Agent Framework** (`docker logs agent-framework`):
-   - `agent run started` / `agent run completed`
+   - platform/task admission, planner/generator/evaluator, memory query, and step events
    - Durable sessions are stored in Postgres (`agent_sessions`, db `agent_vectors`
      on `127.0.0.1:5435`) via the session-store service; the
      `/opt/core-services/agent-framework-service/data/sessions` directory holds
      legacy pre-session-store JSON exports only.
+   - Semantic records are stored in `agent_memories`; resolved project profiles,
+     working context, and memory selection events remain in task JSONB.
 
 4. **Postgres** (chat storage):
    - `Chat` table: one row per conversation

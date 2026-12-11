@@ -40,6 +40,19 @@ services:
     # Durable across restarts; do not auto-restart on container-level errors
     restart: unless-stopped
     read_only: true
+    # The security policy's allowed_paths explicitly includes /tmp and
+    # /var/tmp (create_secure_policy() in main.py), but with read_only:true
+    # and no tmpfs mount they were NOT actually writable -- any write_file/
+    # create_directory/execute_command call targeting /tmp failed with a
+    # real `OSError: [Errno 30] Read-only file system`, which the MCP SDK
+    # deliberately strips of detail before it reaches the model (by design,
+    # to avoid leaking internals on an unexpected crash), surfacing only as
+    # a generic, detail-less "Error executing tool write_file". Confirmed
+    # live via the container's own crash logs. These tmpfs mounts make the
+    # policy's allowlist and the container's actual filesystem agree.
+    tmpfs:
+      - /tmp
+      - /var/tmp
     security_opt:
       - no-new-privileges:true
     healthcheck:

@@ -9,9 +9,20 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from task_platform.contracts import SmokeTaskInput, SmokeTaskOutput
-from task_platform.observability import TimelineRecorder
+from task_platform.observability import FailureClassification, TimelineRecorder
 
 TERMINAL_STATUSES = {"cancelled", "completed", "failed", "paused", "timeout"}
+
+
+class AgentFrameworkTaskError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        classification: FailureClassification,
+    ) -> None:
+        super().__init__(message)
+        self.failure_classification = classification
 
 
 @dataclass
@@ -73,8 +84,50 @@ class AgentFrameworkClient:
             detail=status,
         )
         if status != "completed":
-            detail = state.get("error") or state.get("last_event") or status
-            raise RuntimeError(f"Agent Framework task {status}: {detail}")
+            detail = str(state.get("error") or "").strip()
+            finish_reason = str(state.get("finish_reason") or "").strip()
+            no_work_started = int(state.get("total_steps") or 0) == 0
+            detail_lower = detail.lower()
+            if "planner model call timed out" in detail_lower:
+                classification = FailureClassification(
+                    category="timeout",
+                    code="agent_framework.planner_timeout",
+                    retryable=True,
+                    outcome_ambiguous=not no_work_started,
+                    summary=(
+                        f"{detail} Safe to retry the request."
+                        if no_work_started
+                        else f"{detail} Review partial changes before retrying."
+                    ),
+                )
+            elif finish_reason == "timeout" or "timed out" in detail_lower:
+                classification = FailureClassification(
+                    category="timeout",
+                    code="agent_framework.timeout",
+                    retryable=True,
+                    outcome_ambiguous=True,
+                    summary=(
+                        detail
+                        or "Agent Framework exceeded its execution time budget. "
+                        "Host changes may already have been applied."
+                    ),
+                )
+            else:
+                classification = FailureClassification(
+                    category="execution_bug",
+                    code="agent_framework.task_failed",
+                    retryable=False,
+                    outcome_ambiguous=True,
+                    summary=(
+                        f"Agent Framework ended with status {status}: {detail}"
+                        if detail
+                        else f"Agent Framework ended with status {status} without an error detail."
+                    ),
+                )
+            raise AgentFrameworkTaskError(
+                classification.summary,
+                classification=classification,
+            )
         return SmokeTaskOutput(
             request_id=task.request_id,
             workflow="agent_v1",

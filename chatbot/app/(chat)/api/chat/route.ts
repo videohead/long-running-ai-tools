@@ -483,6 +483,7 @@ export async function POST(request: Request) {
             id,
             session.user.id,
             runId,
+            chatModel,
             (update) => {
               dataStream.write({
                 data: {
@@ -500,6 +501,10 @@ export async function POST(request: Request) {
               });
             }
           );
+          dataStream.write({
+            data: { model: chatModel, modelName },
+            type: "data-model-attribution",
+          });
           const textId = generateId();
           dataStream.write({ id: textId, type: "text-start" });
           dataStream.write({ delta: text, id: textId, type: "text-delta" });

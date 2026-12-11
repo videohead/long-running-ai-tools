@@ -39,6 +39,13 @@ direct/LangGraph smoke workflow. Other users remain on the legacy Agent
 Framework task path. Traefik, located outside this directory, terminates
 public TLS and forwards selected routes to loopback services.
 
+Deterministic project profiles provide stable IDs, canonical `/opt` roots,
+architecture, runtime shape, instruction files, and Docker validation strategy.
+Durable task JSONB is authoritative execution context. Scoped pgvector memory
+adds reusable facts and verified summaries with age, TTL, revision, confidence,
+deduplication, and purge controls; it does not identify projects or override
+profiles.
+
 The architecture is intentionally modular but is not a distributed cluster. It
 relies heavily on host loopback, `network_mode: host`, local Docker volumes, and
 a privileged host-control MCP container. Its principal design questions are
@@ -171,7 +178,8 @@ not the effective security boundary for host mutation.
 | Users, password hashes, and authorization state | Auth FastAPI | Dedicated auth PostgreSQL `:5434` | Also consumed by File Browser's custom authentication method; no refresh-token or API-key routes are implemented in the auth service |
 | Model configuration, routing, spend | LiteLLM | LiteLLM PostgreSQL `:5433` | Proxy and chatbot data share one PostgreSQL server failure domain |
 | Agent task/session checkpoints | Session API | Agent pgvector PostgreSQL `:5435` | Session API is intended to be the only direct session-database client |
-| Semantic memory | Memory API | Agent pgvector PostgreSQL `:5435` | Local FastEmbed model and DB readiness gate the service |
+| Project profiles | Agent Framework source + task JSONB | `project_profiles.py`, `TaskState.project_profiles` | Stable operational taxonomy; source change and harness rebuild required |
+| Semantic memory | Memory API | Agent pgvector PostgreSQL `:5435` | Scoped by user/project/session/task; TTL, revision, confidence, dedupe, and purge controls |
 | MCP bearer secret | Agent Framework secret initializer | Named Docker volume | Shared by Agent Framework MCP and Browser MCP; consumers must reload after rotation |
 | Browser artifacts and auth state | Browser MCP | `browser-mcp/data` bind mount | Stored browser state can contain authenticated sessions |
 | Host project files | Host and Ubuntu MCP/File Browser | `/opt` and host root | Mutations outlive containers and may be partially applied on task failure |

@@ -57,6 +57,9 @@ class ExecutionTrace(BaseModel):
 
 
 def classify_failure(error: BaseException) -> FailureClassification:
+    explicit = getattr(error, "failure_classification", None)
+    if isinstance(explicit, FailureClassification):
+        return explicit
     if isinstance(error, asyncio.CancelledError):
         return FailureClassification(
             category="cancelled",

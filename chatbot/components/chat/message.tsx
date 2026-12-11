@@ -1,8 +1,14 @@
 "use client";
 import type { UseChatHelpers } from "@ai-sdk/react";
 import type { DynamicToolUIPart } from "ai";
-import { CheckCircleIcon, CircleDashedIcon, ClockIcon, XCircleIcon } from "lucide-react";
+import {
+  CheckCircleIcon,
+  CircleDashedIcon,
+  ClockIcon,
+  XCircleIcon,
+} from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import { presentAgentFrameworkOutput } from "@/lib/ai/agent-framework-presentation";
 import type { Vote } from "@/lib/db/schema";
 import type { ChatMessage } from "@/lib/types";
 import { cn, sanitizeText } from "@/lib/utils";
@@ -80,7 +86,8 @@ function formatElapsedSeconds(totalSeconds: number): string {
 // last). Plain-chat/durable-task event lines (e.g. "[40s] step 1 completed")
 // don't match this shape and fall back to the previous position-based
 // treatment below.
-const STEP_STATUS_SUFFIX_RE = /\((completed|running|pending|failed|skipped)\)\s*$/i;
+const STEP_STATUS_SUFFIX_RE =
+  /\((completed|running|pending|failed|skipped)\)\s*$/i;
 
 function parseStepStatus(entry: string): string | undefined {
   return entry.match(STEP_STATUS_SUFFIX_RE)?.[1]?.toLowerCase();
@@ -186,20 +193,12 @@ const PurePreviewMessage = ({
       part.type.startsWith("tool-")
   );
   const isThinking = isAssistant && isLoading && !hasAnyContent;
-  // A running delegation makes hasAnyContent true (the tool part exists),
-  // which would otherwise unmount the root WaitingText and leave no visible
-  // progress anywhere while the harness runs. Keep the live status visible
-  // at the message level until the delegation resolves.
-  const isDelegationRunning = Boolean(
+  const hasAssistantText = Boolean(
     isAssistant &&
-      isLoading &&
       message.parts?.some(
-        (part) =>
-          part.type === "tool-delegateToAgentFramework" &&
-          part.state === "input-available"
+        (part) => part.type === "text" && part.text?.trim().length > 0
       )
   );
-
   const attachments = attachmentsFromMessage.length > 0 && (
     <div
       className="flex flex-row justify-end gap-2"
@@ -251,16 +250,34 @@ const PurePreviewMessage = ({
     }
 
     if (type === "text") {
+      const presentation = isAssistant
+        ? presentAgentFrameworkOutput(part.text)
+        : { content: part.text, isFailure: false, kind: "markdown" as const };
       return (
         <MessageContent
-          className={cn("text-[13px] leading-[1.65]", {
-            "w-fit max-w-[min(80%,56ch)] overflow-hidden break-words rounded-2xl rounded-br-lg border border-border/30 bg-gradient-to-br from-secondary to-muted px-3.5 py-2 shadow-[var(--shadow-card)]":
-              message.role === "user",
-          })}
+          className={cn(
+            "text-[13px] leading-[1.65]",
+            {
+              "w-fit max-w-[min(80%,56ch)] overflow-hidden break-words rounded-2xl rounded-br-lg border border-border/30 bg-gradient-to-br from-secondary to-muted px-3.5 py-2 shadow-[var(--shadow-card)]":
+                message.role === "user",
+            },
+            presentation.isFailure &&
+              "border-destructive/40 border-l-2 pl-3 text-destructive"
+          )}
           data-testid="message-content"
           key={key}
         >
-          <MessageResponse>{sanitizeText(part.text)}</MessageResponse>
+          {presentation.kind === "failure" ? (
+            <div className="flex flex-col gap-2 whitespace-pre-wrap break-words">
+              {presentation.content.split("\n\n").map((paragraph) => (
+                <p key={paragraph}>{paragraph}</p>
+              ))}
+            </div>
+          ) : (
+            <MessageResponse>
+              {sanitizeText(presentation.content)}
+            </MessageResponse>
+          )}
         </MessageContent>
       );
     }
@@ -364,37 +381,27 @@ const PurePreviewMessage = ({
         state === "output-available" && typeof part.output === "string"
           ? part.output
           : undefined;
-      const isFailure = Boolean(
-        outputText &&
-          (outputText.startsWith("Agent Framework returned HTTP") ||
-            outputText.startsWith("The Agent Framework request timed out.") ||
-            outputText.startsWith("The Agent Framework request failed"))
-      );
-      const displayState = isFailure ? "output-error" : state;
-
-      return (
-        <Tool
-          className="w-[min(100%,720px)]"
-          defaultOpen={state !== "output-available" || isFailure}
-          key={toolCallId}
-        >
-          <ToolHeader
-            state={displayState}
-            title="Agent Framework"
-            toolName="Agent Framework"
-            type="dynamic-tool"
-          />
-          {isRunning && (
-            // Rendered outside the collapsible ToolContent so live progress
-            // stays visible even when the card is collapsed; the header's
-            // static "Running" badge alone was indistinguishable from a hang.
-            <div className="border-t px-3 py-2">
-              {stepCaption ? (
-                <div className="mb-1.5 text-muted-foreground text-xs">
-                  {stepCaption}
-                </div>
-              ) : null}
-              {timelineEntries.length > 0 ? (
+      if (isRunning) {
+        return (
+          <div
+            aria-live="polite"
+            className="my-1 flex w-full max-w-[720px] flex-col gap-2 py-1"
+            data-testid="agent-framework-progress"
+            key={toolCallId}
+          >
+            <div className="flex min-w-0 items-center gap-2 text-[13px] leading-[1.65] text-muted-foreground">
+              <ClockIcon className="size-3.5 shrink-0 animate-pulse" />
+              <Shimmer as="span" className="min-w-0 font-medium" duration={1}>
+                {liveStatus?.message ?? "Working on the delegated task..."}
+              </Shimmer>
+            </div>
+            {timelineEntries.length > 0 && (
+              <div className="ml-5 border-border/60 border-l pl-3">
+                {stepCaption ? (
+                  <div className="mb-1.5 text-muted-foreground text-xs">
+                    {stepCaption}
+                  </div>
+                ) : null}
                 <ol className="flex flex-col gap-1">
                   {timelineEntries.map((entry, entryIndex) => {
                     const parsedStatus = parseStepStatus(entry);
@@ -449,34 +456,45 @@ const PurePreviewMessage = ({
                     );
                   })}
                 </ol>
-              ) : (
-                <Shimmer
-                  as="div"
-                  className="text-muted-foreground text-sm"
-                  duration={1}
-                >
-                  {liveStatus?.message ?? "Working on the delegated task..."}
-                </Shimmer>
-              )}
-            </div>
-          )}
-          <ToolContent>
-            {/* ToolInput intentionally not rendered here: the delegation
-                request is a large multi-step prompt, and dumping it as JSON
-                pushes live progress below the fold. Inputs are already
-                recorded in the structured chat.tool.call logs. */}
-            {state === "output-available" && isFailure && (
-              <ToolOutput errorText={outputText} output={undefined} />
+              </div>
             )}
-            {state === "output-available" && !isFailure && (
-              <ToolOutput errorText={undefined} output={part.output} />
-            )}
-            {state === "output-error" && (
-              <ToolOutput errorText={part.errorText} output={undefined} />
-            )}
-          </ToolContent>
-        </Tool>
-      );
+          </div>
+        );
+      }
+
+      if (state === "output-available" && outputText) {
+        if (hasAssistantText) {
+          return null;
+        }
+        const presentation = presentAgentFrameworkOutput(outputText);
+        return (
+          <MessageContent
+            className={cn("text-[13px] leading-[1.65]", {
+              "border-destructive/40 border-l-2 pl-3 text-destructive":
+                presentation.isFailure,
+            })}
+            data-testid="agent-framework-report"
+            key={toolCallId}
+          >
+            <MessageResponse>
+              {sanitizeText(presentation.content)}
+            </MessageResponse>
+          </MessageContent>
+        );
+      }
+
+      if (state === "output-error") {
+        return (
+          <p
+            className="border-destructive/40 border-l-2 pl-3 text-[13px] leading-[1.65] text-destructive"
+            key={toolCallId}
+          >
+            {part.errorText}
+          </p>
+        );
+      }
+
+      return null;
     }
 
     if (type === "dynamic-tool") {
@@ -624,7 +642,6 @@ const PurePreviewMessage = ({
     <>
       {attachments}
       {parts}
-      {isDelegationRunning && <WaitingText />}
       {isAssistant && (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
           <span

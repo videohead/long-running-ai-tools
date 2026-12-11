@@ -67,12 +67,18 @@ const CAPABILITY_OVERRIDES: Record<string, ModelCapabilities> = {
     tools: true,
     vision: false,
   },
+  "lan/spark-qwen4-35b-a3b-nvfp4": {
+    reasoning: false,
+    tools: true,
+    vision: false,
+  },
 };
 
 const MODEL_NAME_OVERRIDES: Record<string, string> = {
   "local/spark-qwen3.8-27b": "Qwen 3.8 27B (this Spark)",
   "local/spark-qwen4-35b-a3b-nvfp4-dflash2":
     "Qwen 4 35B A3B DFlash2 (this Spark)",
+  "lan/spark-qwen4-35b-a3b-nvfp4": "Qwen 4 35B A3B (LAN Spark)",
 };
 
 const DEFAULT_CAPABILITIES: ModelCapabilities = {

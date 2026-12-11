@@ -31,6 +31,34 @@ PLATFORM_TASK_STATE_KEY = "_platform_task"
 PLATFORM_TASK_HISTORY_KEY = "_platform_task_history"
 
 
+def _platform_failure_summary(error: object) -> str:
+    text = str(error or "").strip()
+    marker = "task_platform_failure="
+    marker_index = text.rfind(marker)
+    if marker_index >= 0:
+        encoded = text[marker_index + len(marker):].splitlines()[0]
+        try:
+            payload = json.loads(encoded)
+        except (TypeError, ValueError):
+            payload = None
+        if isinstance(payload, dict):
+            summary = str(payload.get("summary") or "").strip()
+            code = str(payload.get("code") or "").strip()
+            retryable = payload.get("retryable") is True
+            ambiguity = payload.get("outcome_ambiguous") is True
+            guidance = (
+                "Safe to retry."
+                if retryable and not ambiguity
+                else "Review partial changes before retrying."
+                if ambiguity
+                else "Retry only after correcting the reported cause."
+            )
+            details = " · ".join(value for value in (code, guidance) if value)
+            return f"{summary}{' (' + details + ')' if details else ''}".strip()
+    first_line = text.splitlines()[0] if text else "Platform execution failed."
+    return first_line[:1000]
+
+
 def agent_task_session_id(session_id: str, correlation_id: str) -> str:
     digest = hashlib.sha256(
         f"{session_id}\0{correlation_id}".encode("utf-8")
@@ -69,6 +97,8 @@ class PlatformTaskState:
     progress_pct: int = 0
     eta_seconds: float | None = None
     history: list[str] = field(default_factory=list)
+    token_usage: dict[str, int] = field(default_factory=dict)
+    model_calls: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -320,7 +350,9 @@ class PlatformTaskCoordinator:
                 await self._enrich_with_live_progress(state)
             elif state.gateway_status in {"failed", "cancelled"}:
                 state.status = "failed"
-                state.error = str(gateway_view.get("error") or state.gateway_status)
+                state.error = _platform_failure_summary(
+                    gateway_view.get("error") or state.gateway_status
+                )
             elif state.gateway_status == "completed":
                 output = gateway_view.get("output")
                 if not isinstance(output, dict) or output.get("workflow") != "agent_v1":
@@ -371,6 +403,8 @@ class PlatformTaskCoordinator:
         state.step_status = step_status
         state.progress_pct = inner.progress_pct
         state.history = inner.history[-20:]
+        state.token_usage = inner.token_usage
+        state.model_calls = inner.model_calls
         total_steps = step_status.get("total_steps") or 0
         # BUG FIXED: this previously used `current_step` (the step number the
         # runner is CURRENTLY executing, set the instant that step starts --

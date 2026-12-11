@@ -3,6 +3,7 @@ import unittest
 
 from task_platform.contracts import SmokeTaskInput
 from task_platform.engines.agent_framework import AgentFrameworkClient
+from task_platform.engines.agent_framework import AgentFrameworkTaskError
 
 
 class AgentFrameworkClientTests(unittest.IsolatedAsyncioTestCase):
@@ -74,6 +75,46 @@ class AgentFrameworkClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await execution
         self.assertTrue(cancelled.is_set())
+
+    async def test_execute_preserves_planner_timeout_classification(self) -> None:
+        client = AgentFrameworkClient(poll_interval_seconds=0)
+        responses = iter(
+            [
+                {"task_id": "maf-timeout"},
+                {
+                    "error": (
+                        "Planner model call timed out after 120 seconds on each of 3 attempts "
+                        "while waiting on LiteLLM. No plan was created and no host work started."
+                    ),
+                    "finish_reason": "error",
+                    "last_event": "task finished",
+                    "status": "failed",
+                    "total_steps": 0,
+                },
+            ]
+        )
+
+        async def request(method, path, payload=None, subject_id=None):
+            return next(responses)
+
+        client._request = request
+        with self.assertRaises(AgentFrameworkTaskError) as caught:
+            await client.execute(
+                SmokeTaskInput(
+                    request_id="run-timeout",
+                    message="Perform durable work",
+                    workflow="agent_v1",
+                    session_id="session-timeout",
+                    subject_id="user-1",
+                )
+            )
+
+        classification = caught.exception.failure_classification
+        self.assertEqual(classification.code, "agent_framework.planner_timeout")
+        self.assertEqual(classification.category, "timeout")
+        self.assertTrue(classification.retryable)
+        self.assertFalse(classification.outcome_ambiguous)
+        self.assertIn("No plan was created", classification.summary)
 
 
 if __name__ == "__main__":

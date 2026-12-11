@@ -22,7 +22,7 @@ RUN pip install --no-cache-dir --upgrade pip \
 COPY app.py mcp_bridge.py mcp_http_bridge.py mcp_secret_init.py \
     session_service.py session_store_client.py postgres_store.py \
     pipeline.py task_runner.py platform_tasks.py context_manager.py \
-    memory_service.py memory_client.py telemetry.py ./
+    memory_service.py memory_client.py project_profiles.py telemetry.py ./
 
 ENV PORT=8000
 

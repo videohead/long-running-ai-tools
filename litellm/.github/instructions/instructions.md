@@ -99,6 +99,18 @@ Configuration is managed through:
 2. Rebuild: `docker-compose build`
 3. Restart: `docker-compose up -d`
 
+### Qwen 4 routes
+
+The persistent LiteLLM model database contains two independent chat routes:
+
+| Model name | OpenAI-compatible backend |
+| --- | --- |
+| `local/spark-qwen4-35b-a3b-nvfp4-dflash2` | `http://host.docker.internal:8055/v1`, model `serve` |
+| `lan/spark-qwen4-35b-a3b-nvfp4` | `http://10.0.0.250:4000/v1`, model `qwen4-35b-a3b-nvfp4` |
+
+The chatbot explicitly allows these aliases in `chatbot/lib/ai/litellm.ts`;
+adding a proxy route alone does not make an unknown model selectable.
+
 ### Secrets & Credentials
 
 **Security rule**: Never commit secrets to git.

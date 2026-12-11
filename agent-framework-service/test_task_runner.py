@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from task_runner import (
     CANCELLED,
@@ -32,6 +32,13 @@ PLAN_TEXT = (
 def _assistant(text: str) -> SimpleNamespace:
     """Minimal assistant message that pipeline._extract_text understands."""
     return SimpleNamespace(role="assistant", text=text, contents=[])
+
+
+def _tool_result(result) -> SimpleNamespace:
+    return SimpleNamespace(
+        role="tool",
+        contents=[SimpleNamespace(type="function_result", result=result)],
+    )
 
 
 class FakeAgent:
@@ -81,6 +88,176 @@ def _make_runner(*, generator, max_total_seconds: float) -> tuple[TaskRunner, Ta
 
 
 class TaskRunnerTests(unittest.TestCase):
+    def test_planner_timeout_has_actionable_nonempty_message(self):
+        runner, _ = _make_runner(
+            generator=FakeAgent("did it"), max_total_seconds=3600
+        )
+
+        async def run():
+            with patch(
+                "task_runner.run_planner_stage",
+                new=AsyncMock(side_effect=TimeoutError()),
+            ):
+                await runner._run_planner()
+
+        with self.assertRaisesRegex(
+            TimeoutError,
+            "Planner model call timed out after 120 seconds.*No plan was created",
+        ):
+            asyncio.run(run())
+
+    def test_unrecovered_final_tool_error_fails_step(self):
+        class ErrorAgent:
+            calls = 0
+
+            async def run(self, prompt, session=None):
+                self.calls += 1
+                return SimpleNamespace(messages=[
+                    _tool_result({
+                        "error": True,
+                        "tool": "execute_command",
+                        "message": "working directory does not exist",
+                        "suggestion": "Use /opt paths and retry once.",
+                    }),
+                    _assistant("I could not run the command."),
+                ])
+
+        runner, task = _make_runner(generator=ErrorAgent(), max_total_seconds=3600)
+        asyncio.run(runner.run())
+
+        self.assertTrue(all(step["status"] == "failed" for step in task.step_results))
+        self.assertIn("Final tool call failed", task.step_results[0]["error"])
+
+    def test_successful_retry_after_tool_error_completes_step(self):
+        class RecoveredAgent:
+            calls = 0
+
+            async def run(self, prompt, session=None):
+                self.calls += 1
+                return SimpleNamespace(messages=[
+                    _tool_result({"error": True, "message": "bad path"}),
+                    _tool_result({"return_code": 0, "stdout": "ok", "stderr": ""}),
+                    _assistant("Corrected the path and completed the command."),
+                ])
+
+        runner, task = _make_runner(generator=RecoveredAgent(), max_total_seconds=3600)
+        asyncio.run(runner.run())
+
+        self.assertTrue(all(step["status"] == "completed" for step in task.step_results))
+
+    def test_scoped_memory_is_injected_and_recorded_per_phase(self):
+        captured_prompts: list[str] = []
+
+        class RecordingAgent(FakeAgent):
+            async def run(self, prompt, session=None):
+                captured_prompts.append(prompt)
+                return await super().run(prompt, session=session)
+
+        queries: list[tuple[str, str]] = []
+
+        async def query_memory(task, query, phase):
+            queries.append((query, phase))
+            return {
+                "query_id": f"query-{phase}",
+                "memories": [{
+                    "memory_id": 42,
+                    "content": "Use the project container for tests.",
+                    "memory_type": "project-fact",
+                    "scope_id": "/opt/project",
+                    "source_revision": "abc123",
+                }],
+            }
+
+        task = TaskState(
+            task_id="t-memory",
+            session_id="s-memory",
+            run_id="r-memory",
+            message="update /opt/project",
+            project_scopes=["/opt/project"],
+        )
+        store = AsyncMock()
+        store.get = AsyncMock(return_value=None)
+        store.set = AsyncMock()
+        runner = TaskRunner(
+            task,
+            planner_agent=RecordingAgent(PLAN_TEXT),
+            generator_agent=RecordingAgent("did it"),
+            evaluator_agent=FakeAgent("all good\nVERDICT: PASS"),
+            session_store=store,
+            memory_query_fn=query_memory,
+            max_step_seconds=10,
+            max_total_seconds=3600,
+        )
+
+        asyncio.run(runner.run())
+
+        self.assertEqual([phase for _, phase in queries], ["planner", "step:1", "step:2"])
+        self.assertTrue(all("Use the project container for tests." in prompt for prompt in captured_prompts))
+        self.assertEqual([event["memory_ids"] for event in task.memory_events], [[42], [42], [42]])
+        self.assertEqual(len(task.working_context["steps"]), 2)
+        self.assertEqual(task.working_context["project_scopes"], ["/opt/project"])
+
+    def test_project_profile_is_persisted_and_injected_into_stage_prompts(self):
+        captured_prompts: list[str] = []
+
+        class RecordingAgent(FakeAgent):
+            async def run(self, prompt, session=None):
+                captured_prompts.append(prompt)
+                return await super().run(prompt, session=session)
+
+        profile = {
+            "project_id": "audiobrain",
+            "root": "/opt/dev-projects/audiobrain",
+            "architecture": "React/Vite build served by nginx",
+            "runtime": "production-only nginx container",
+            "toolchain_strategy": "docker-compose-build",
+            "start_command": "/opt/dev-projects/audiobrain/start.sh",
+            "validation_command": "/opt/dev-projects/audiobrain/start.sh",
+            "instructions": ["/opt/dev-projects/audiobrain/AGENTS.md"],
+            "notes": ["Do not run npm in the nginx runtime container."],
+        }
+        task = TaskState(
+            task_id="t-profile",
+            session_id="s-profile",
+            run_id="r-profile",
+            message="work on AudioBrain",
+            project_scopes=["/opt/dev-projects/audiobrain"],
+            project_profiles=[profile],
+        )
+        store = AsyncMock()
+        store.get = AsyncMock(return_value=None)
+        store.set = AsyncMock()
+        runner = TaskRunner(
+            task,
+            planner_agent=RecordingAgent(PLAN_TEXT),
+            generator_agent=RecordingAgent("did it"),
+            evaluator_agent=FakeAgent("all good\nVERDICT: PASS"),
+            session_store=store,
+            max_step_seconds=10,
+            max_total_seconds=3600,
+        )
+
+        asyncio.run(runner.run())
+
+        self.assertTrue(all("Project profiles" in prompt for prompt in captured_prompts))
+        self.assertTrue(all("production-only nginx" in prompt for prompt in captured_prompts))
+        restored = TaskState.from_dict(task.to_dict())
+        self.assertEqual(restored.project_profiles[0]["project_id"], "audiobrain")
+
+    def test_memory_failure_is_recorded_but_does_not_fail_task(self):
+        async def query_memory(task, query, phase):
+            raise RuntimeError("memory offline")
+
+        runner, task = _make_runner(generator=FakeAgent("did it"), max_total_seconds=3600)
+        runner.memory_query_fn = query_memory
+
+        asyncio.run(runner.run())
+
+        self.assertEqual(task.status, COMPLETED)
+        self.assertEqual(len(task.memory_events), 3)
+        self.assertTrue(all(event["status"] == "error" for event in task.memory_events))
+        self.assertTrue(any("memory retrieval planner failed" in event for event in task.history))
+
     def test_verdict_parser_accepts_markdown_emphasis(self):
         runner, _ = _make_runner(
             generator=FakeAgent("did it"), max_total_seconds=3600
@@ -262,6 +439,51 @@ class TaskRunnerTests(unittest.TestCase):
         self.assertEqual(status["steps"][1]["step"], 2)
         self.assertEqual(status["steps"][1]["title"], "Second step")
         self.assertEqual(status["steps"][1]["status"], "running")
+
+    def test_step_flagged_truncated_when_generator_hits_output_limit(self):
+        # Regression: a generator completion that gets cut off by
+        # max_output_tokens (finish_reason == "length") previously left no
+        # trace anywhere -- the step was recorded "completed" with text that
+        # just stops mid-sentence, identical in shape to a normal finish.
+        # Observed live: a detailed multi-section article summary hit the
+        # output limit partway through its conclusion; nothing in the
+        # harness itself flagged this, only the outer chat model noticed by
+        # reading the dangling sentence and asked the user whether to
+        # re-fetch. The step result must now say so explicitly.
+        class TruncatedAgent:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def run(self, prompt, session=None):
+                self.calls += 1
+                return SimpleNamespace(
+                    messages=[_assistant("This summary covers the main po")],
+                    finish_reason="length",
+                )
+
+        generator = TruncatedAgent()
+        runner, task = _make_runner(generator=generator, max_total_seconds=3600)
+        asyncio.run(runner.run())
+
+        self.assertEqual(task.status, COMPLETED)
+        step_1 = task.step_results[0]
+        self.assertTrue(step_1["truncated"])
+        self.assertIn("HARNESS NOTICE", step_1["output"])
+        self.assertIn("This summary covers the main po", step_1["output"])
+        # step_status() must surface the flag too, not just the raw dict.
+        status = task.step_status()
+        self.assertTrue(status["steps"][0]["truncated"])
+
+    def test_step_not_flagged_truncated_on_normal_finish(self):
+        # Agents/fakes that don't set finish_reason at all (the common case
+        # in these tests and presumably some real client versions) must not
+        # be treated as truncated -- getattr(..., None) == "length" should
+        # be False, not raise or default to true.
+        runner, task = _make_runner(generator=FakeAgent("did it"), max_total_seconds=3600)
+        asyncio.run(runner.run())
+
+        for step_result in task.step_results:
+            self.assertFalse(step_result["truncated"])
 
 
 if __name__ == "__main__":

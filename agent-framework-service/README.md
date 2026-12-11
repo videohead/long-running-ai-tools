@@ -40,7 +40,7 @@ five Compose services:
 | `agent-framework` | `agent-framework` | `127.0.0.1:8000` | The harness API (`app:app`). |
 | `agent-framework-mcp` | `agent-framework-mcp` | `127.0.0.1:8642` | Streamable-HTTP MCP bridge for external MCP clients (VS Code Copilot Chat, etc.). |
 | `session-store` | `agent-framework-session-store` | `127.0.0.1:8012` | Durable session API (only component that talks to Postgres). |
-| `memory-service` | `agent-framework-memory` | `127.0.0.1:8003` | Session-scoped pgvector semantic memory + local FastEmbed embeddings. |
+| `memory-service` | `agent-framework-memory` | `127.0.0.1:8003` | Scoped pgvector semantic memory + local FastEmbed embeddings. |
 | `agent-framework-mcp-key` | one-shot | none | Provisions the MCP bridge bearer secret once into the `agent-framework-mcp-secrets` volume. |
 
 Both `session-store` and `memory-service` connect to the **separate**
@@ -194,10 +194,43 @@ context and the full messages are retained in the session's archived history.
 Use `POST /sessions/{session_id}/context/reset` to clear active context while
 preserving that archive.
 
-The `memory-service` exposes session-scoped `POST /memory`,
-`POST /memory/query`, `GET /memory?session_id=...`, and
-`DELETE /memory/{memory_id}?session_id=...` endpoints. `/chat` retrieves
-relevant memories for the same session and treats them as untrusted context.
+The `memory-service` supports `user`, `project`, `session`, and `task` scopes.
+Every record carries provenance, confidence, optional source revision and
+expiration, and an active-content hash used to deduplicate repeated writes.
+`POST /memory/query` excludes expired and superseded records. When a caller
+does not supply a current project revision, revision-tagged records are
+excluded; revisionless records remain eligible only within the configured age
+window. Retrieved memory is always labeled as untrusted context.
+
+Durable `/tasks` and `/platform/tasks` work retrieves memory before planning
+and before every plan step. `GET /tasks/{task_id}` exposes `project_scopes`,
+`working_context`, and `memory_events`, including each retrieval phase, query
+ID, selected memory IDs, duration, and errors. Logs use the same `run_id`,
+`session_id`, `chat_id`, and `task_id` fields for correlation. Only evaluator-
+verified `PASS` tasks write automatic task summaries; those summaries expire
+after `TASK_MEMORY_TTL_DAYS` (14 by default).
+
+Inspect a project scope directly:
+
+```bash
+curl -fsS 'http://127.0.0.1:8003/memory?subject_id=USER_ID&scope_type=project&scope_id=%2Fopt%2Fdev-projects%2Fvideobrain' | jq
+```
+
+Preview stale-memory deletion through the main service. Purge defaults to a
+dry run and returns IDs, provenance, expiration, and content previews:
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8000/memory/purge \
+  -H 'Content-Type: application/json' \
+  -d '{"subject_id":"USER_ID","scope_type":"project","scope_id":"/opt/dev-projects/videobrain","older_than_days":30}' | jq
+```
+
+Repeat with `"dry_run":false` only after reviewing `matches`. To remove only
+records whose TTL has elapsed, send `"expired_only":true`; to remove memories
+from an obsolete revision, provide `source_revision`. A purge without at least
+one filter is rejected, and operations matching more than 1,000 records must be
+narrowed first.
+
 For long prompts, memory search uses at most the first 4,000 characters; the
 full prompt is still passed unchanged to the agent pipeline.
 The service uses the existing pgvector database and runs

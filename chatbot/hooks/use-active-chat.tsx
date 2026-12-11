@@ -254,6 +254,14 @@ function ActiveChatSessionProvider({
       api: `${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/api/chat`,
       fetch: fetchWithErrorHandlers,
       prepareSendMessagesRequest(request) {
+        window.localStorage.setItem(
+          `chat-model:${chatId}`,
+          JSON.stringify({
+            id: currentModelIdRef.current,
+            selectedAt: Date.now(),
+          })
+        );
+        writeChatModelCookie(currentModelIdRef.current);
         const lastMessage = request.messages.at(-1);
         const isToolApprovalContinuation =
           lastMessage?.role !== "user" ||

@@ -192,9 +192,16 @@ test("operator delegation uses platform submit and poll until verified", async (
   const fetch = mock.method(
     globalThis,
     "fetch",
-    (url: string | URL | Request) => {
+    (url: string | URL | Request, init?: RequestInit) => {
       const target = String(url);
       if (target.endsWith("/platform/tasks")) {
+        assert.deepEqual(JSON.parse(String(init?.body)), {
+          message: "Normalize this",
+          model: "remote-test-model",
+          run_id: "platform-run",
+          session_id: "platform-session",
+          subject_id: "user-a",
+        });
         return Promise.resolve(
           Response.json({
             correlation_id: "platform-run",
@@ -228,7 +235,7 @@ test("operator delegation uses platform submit and poll until verified", async (
   try {
     const tool = createAgentFrameworkTool(
       "platform-session",
-      undefined,
+      "remote-test-model",
       { dataStream: { write() {} } as never, modelName: "test", runId: "platform-run" },
       { subjectId: "user-a" }
     );

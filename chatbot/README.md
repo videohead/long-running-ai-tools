@@ -156,3 +156,18 @@ docker compose exec -T chatbot node -e 'fetch("http://agent-framework:8000/ready
 curl -fsS http://127.0.0.1:8000/diagnostics | jq
 grep 'agent_framework.delegate' logs/chatbot-current.log
 ```
+
+Agent Framework execution is presented in the normal assistant message flow.
+While a task runs, the chat shows a compact inline activity line and step
+timeline rather than a generic tool card. When it finishes, the outer model's
+assistant prose is the primary response. If no prose is emitted, the verified
+harness report is rendered as normal Markdown in the same chat column; protocol
+wrapper text is removed and failed/unverified results receive a restrained
+error treatment. Tool inputs and full diagnostics remain in structured logs.
+
+Model selection is isolated per chat. The client pins the active model under
+`chat-model:<chatId>` on every send, including when the model was inherited as
+the new-chat default, and assistant messages persist model attribution. Clicking
+**New chat** does not cancel another chat's durable task. Separate chats may run
+concurrently with different models; `/platform/tasks` forwards each chat's
+selected model into its inner Agent Framework task.

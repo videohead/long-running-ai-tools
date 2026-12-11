@@ -45,6 +45,20 @@ Workflow classification remains in the Agent Framework `/route` endpoint.
 | Vector DB | `agent-vector-db` | 127.0.0.1:5435 | ✅ pgvector 0.8.6 — local memory service active (384 dimensions) |
 | LiteLLM (model broker) | `litellm-litellm-1` / `litellm-db-1` | :4200 / :5433 | ✅ separate model inventory |
 
+### Durable context and project identity
+
+The current chatbot delegation path uses `/platform/tasks` for configured
+operators, Task Gateway/Hatchet supervision, and an idempotent inner MAF
+`/tasks` run. The inner runner resolves deterministic project profiles before
+planning, retrieves scoped pgvector memory before planning and each step, and
+checkpoints structured working context in `agent_sessions` JSONB. Profiles own
+stable project IDs, canonical roots, architecture, runtime, and validation
+strategy; memory owns fresh reusable facts and verified expiring summaries.
+
+See [agent-task-routing.md](agent-task-routing.md),
+[project-context-memory.md](project-context-memory.md), and
+[tool-chain-logging.md](tool-chain-logging.md).
+
 ### Model Mesh (today)
 
 The local model inventory is exposed through LiteLLM alongside configured
@@ -136,8 +150,9 @@ stay MAF-only. This is the most granular but also the most to design and secure.
   response. Non-chat callers (an orchestrator, Copilot) need submit/poll or
   streaming — which MAF does not yet expose. This is the main *engineering* cost
   of opening MAF up.
-- **Session/state ownership.** MAF persists conversation state per `session_id`
-  (`FileSessionStore`) and rejects concurrent runs on the same session (409).
+- **Session/state ownership.** MAF persists task/session state as JSONB in
+  `agent_sessions` through the session-store API and rejects concurrent runs on
+  the same session (409). Semantic memory is separate in `agent_memories`.
   Multi-client access means deciding how sessions are named, shared, and cleaned
   up across callers.
 - **Auditing.** Routing everything through MAF keeps one place that logs tool
@@ -159,10 +174,10 @@ what* and which endpoints need hardening.
 
 Base URL `http://127.0.0.1:8000` on the host. Traefik also exposes
 `/agent-framework` publicly without authentication.
-All run endpoints are **synchronous** — they block until the run completes or
-hits `MAX_RUN_SECONDS` (~8 min). Conversation state is keyed by `session_id`;
-reusing a session id continues that conversation, and a session with an
-in-flight run returns `409` to a second concurrent request.
+`/chat` and `/route` are synchronous compatibility endpoints. `/tasks` and
+`/platform/tasks` are submit/poll durable APIs used by the active chatbot path.
+State is keyed by session/task IDs and overlapping ownership is rejected or
+idempotently re-adopted.
 
 | Endpoint | Method | Body / params | Returns | Notes |
 |---|---|---|---|---|

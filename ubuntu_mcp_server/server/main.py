@@ -210,6 +210,18 @@ class SecurityChecker:
                 variants.append(mapped)
         return variants
 
+    def display_path(self, path: Optional[str]) -> Optional[str]:
+        """Return a caller-facing path instead of the container bind-mount path."""
+        if path is None or not self.host_root:
+            return path
+        normalized = os.path.normpath(path)
+        host_root = os.path.normpath(self.host_root)
+        if normalized == host_root:
+            return "/"
+        if normalized.startswith(host_root + os.sep):
+            return normalized[len(host_root):]
+        return path
+
     def _get_cache_key(self, path: str) -> str:
         """Generate cache key for path resolution"""
         return hashlib.sha256(path.encode()).hexdigest()
@@ -442,13 +454,15 @@ class SecurityChecker:
         full_command_str = ' '.join(cmd_parts)
         for pattern, desc in dangerous_patterns.items():
             if pattern in full_command_str:
-                # Allow pipes for whitelisted commands known to use them (like grep, wc, etc.)
-                if pattern == '|' and command_basename in self.policy.allowed_commands:
-                    continue
                 self.logger.warning(
                     f"Potentially dangerous pattern '{pattern}' detected in command: {full_command_str}")
                 if self.policy.use_shell_exec:
                     raise SecurityViolation(f"Dangerous pattern detected in shell command: {desc}")
+                raise SecurityViolation(
+                    f"Shell syntax is not supported by execute_command: {desc}. "
+                    "Run one command per tool call and use the working_dir argument "
+                    "instead of cd, chaining, pipes, redirects, or shell conditionals."
+                )
 
         return cmd_parts
 
@@ -722,7 +736,7 @@ class SecureUbuntuController:
                 "stderr": stderr_str,
                 "command": command,
                 "executed_as": cmd_parts,
-                "working_dir": resolved_working_dir,
+                "working_dir": self.security_checker.display_path(resolved_working_dir),
                 "execution_method": "shell" if self.security_policy.use_shell_exec else "direct"
             }
 
@@ -759,7 +773,7 @@ class SecureUbuntuController:
                     stat_info = item.stat()
                     items.append({
                         "name": item.name,
-                        "path": str(item),
+                        "path": self.security_checker.display_path(str(item)),
                         "type": "directory" if item.is_dir() else "file",
                         "size": stat_info.st_size,
                         "permissions": stat.filemode(stat_info.st_mode),
@@ -911,7 +925,11 @@ class SecureUbuntuController:
         path_obj.mkdir(parents=parents, exist_ok=True)
         self._normalize_shared_path(path_obj, recursive=True)
         self.audit_logger.log_file_access("CREATE_DIRECTORY", canonical_path, self.current_user, True)
-        return {"success": True, "path": canonical_path, "created": True}
+        return {
+            "success": True,
+            "path": self.security_checker.display_path(canonical_path),
+            "created": True,
+        }
 
     def move_path(self, source: str, destination: str, overwrite: bool = False) -> Dict[str, Any]:
         """Move or rename one file or directory within allowed paths."""
@@ -1344,17 +1362,60 @@ def create_ubuntu_mcp_server(security_policy: SecurityPolicy) -> MCPServer:
     controller = SecureUbuntuController(security_policy)
     mcp = MCPServer("Secure Ubuntu Controller")
 
+    def tool_error(tool_name: str, error: Exception) -> str:
+        message = str(error)
+        host_root = controller.security_checker.host_root
+        if host_root:
+            message = message.replace(host_root, "")
+        return json.dumps(
+            {
+                "error": True,
+                "tool": tool_name,
+                "error_type": type(error).__name__,
+                "message": message,
+                "retryable": not isinstance(error, SecurityViolation),
+                "suggestion": (
+                    "Correct the command or path and retry once using one direct command per call. "
+                    "Use /opt/... paths and the working_dir argument; do not use /host/opt/... or shell syntax."
+                ),
+            },
+            indent=2,
+        )
+
     @mcp.tool("execute_command")
     async def execute_command(command: str, working_dir: str = None) -> str:
-        """Executes a shell command on the Ubuntu system.
+        """Executes one program directly on the Ubuntu system without a shell.
         Args:
-            command: The shell command to execute.
+            command: One executable and its arguments. Shell syntax such as pipes,
+                redirects, semicolons, &&, ||, globs, and substitutions is unsupported.
             working_dir: Optional working directory for the command.
         Returns:
             A JSON string with the command results, including stdout, stderr, and return code.
         """
-        result = await controller.execute_command(command, working_dir)
-        return json.dumps(result, indent=2)
+        try:
+            result = await controller.execute_command(command, working_dir)
+            if result.get("return_code") != 0:
+                return json.dumps(
+                    {
+                        **result,
+                        "error": True,
+                        "tool": "execute_command",
+                        "error_type": "CommandExitError",
+                        "message": (
+                            result.get("stderr", "").strip()
+                            or f"Command exited with status {result.get('return_code')}"
+                        )[:2000],
+                        "retryable": True,
+                        "suggestion": (
+                            "Correct the command, arguments, or working_dir and retry once. "
+                            "Use one executable per call without shell syntax."
+                        ),
+                    },
+                    indent=2,
+                )
+            return json.dumps(result, indent=2)
+        except Exception as error:
+            return tool_error("execute_command", error)
 
     @mcp.tool("list_directory")
     async def list_directory(path: str) -> str:
@@ -1364,8 +1425,11 @@ def create_ubuntu_mcp_server(security_policy: SecurityPolicy) -> MCPServer:
         Returns:
             A JSON string with the directory contents.
         """
-        items = controller.list_directory(path)
-        return json.dumps(items, indent=2)
+        try:
+            items = controller.list_directory(path)
+            return json.dumps(items, indent=2)
+        except Exception as error:
+            return tool_error("list_directory", error)
 
     @mcp.tool("read_file")
     async def read_file(file_path: str) -> str:
@@ -1375,7 +1439,10 @@ def create_ubuntu_mcp_server(security_policy: SecurityPolicy) -> MCPServer:
         Returns:
             The raw file contents as a string, or a JSON error object on failure.
         """
-        return controller.read_file(file_path)
+        try:
+            return controller.read_file(file_path)
+        except Exception as error:
+            return tool_error("read_file", error)
 
     @mcp.tool("write_file")
     async def write_file(file_path: str, content: str, create_dirs: bool = False) -> str:
@@ -1387,8 +1454,11 @@ def create_ubuntu_mcp_server(security_policy: SecurityPolicy) -> MCPServer:
         Returns:
             A success message or a JSON error object on failure.
         """
-        success = controller.write_file(file_path, content, create_dirs)
-        return json.dumps({"success": success, "path": file_path})
+        try:
+            success = controller.write_file(file_path, content, create_dirs)
+            return json.dumps({"success": success, "path": file_path})
+        except Exception as error:
+            return tool_error("write_file", error)
 
     @mcp.tool("update_file")
     async def update_file(file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
@@ -1400,12 +1470,18 @@ def create_ubuntu_mcp_server(security_policy: SecurityPolicy) -> MCPServer:
             new_string: Replacement text.
             replace_all: Replace every occurrence; otherwise exactly one match is required.
         """
-        return json.dumps(controller.update_file(file_path, old_string, new_string, replace_all), indent=2)
+        try:
+            return json.dumps(controller.update_file(file_path, old_string, new_string, replace_all), indent=2)
+        except Exception as error:
+            return tool_error("update_file", error)
 
     @mcp.tool("create_directory")
     async def create_directory(path: str, parents: bool = True) -> str:
         """Creates an allowed directory, optionally including missing parents."""
-        return json.dumps(controller.create_directory(path, parents), indent=2)
+        try:
+            return json.dumps(controller.create_directory(path, parents), indent=2)
+        except Exception as error:
+            return tool_error("create_directory", error)
 
     @mcp.tool("move_path")
     async def move_path(source: str, destination: str, overwrite: bool = False) -> str:
