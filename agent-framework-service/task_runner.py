@@ -43,11 +43,32 @@ from agent_framework import (
     TodoProvider,
 )
 
-from pipeline import Plan, PlanStep, parse_plan, run_planner_stage, _extract_text
+from pipeline import (
+    Plan,
+    PlanStep,
+    parse_plan,
+    run_planner_stage,
+    _extract_text,
+    _extract_text_and_tool_results,
+)
 from pipeline import parse_verdict
 from context_manager import context_manager
 
 logger = logging.getLogger(__name__)
+
+# How much of a completed step's output is carried forward into later steps'
+# prompts (_build_step_prompt) and into the evaluator's view of the task
+# (_run_evaluator). Previously 1000 and 2000 chars respectively -- far too
+# small once a step produces real condensed-but-substantive content (e.g. an
+# extraction step feeding a summary/analysis step): downstream steps saw only
+# the first ~15% of what the prior step actually produced, so a summary step
+# would report the extraction as truncated/insufficient even when the
+# extraction itself was fine. GENERATOR_CONFIG.max_output_tokens is 2048;
+# ~8000 chars (~4 chars/token) lets a step see nearly all of a typical
+# completed step's output while still bounding total context growth across
+# a multi-step task (a 6-step task stays well under 50k chars / ~12k tokens,
+# far below the 131072-262144 token context windows in use).
+STEP_OUTPUT_CONTEXT_CHARS = 8000
 
 # ---------------------------------------------------------------------------
 # Task state
@@ -225,15 +246,47 @@ class TaskState:
         self.updated_at = datetime.now(timezone.utc).isoformat()
 
     def step_status(self) -> dict[str, Any]:
-        """Return a summary of step statuses for the polling endpoint."""
+        """Return a summary of step statuses for the polling endpoint.
+
+        Builds one entry per step in ``self.plan`` -- not just completed
+        ones. Previously this only listed entries from ``self.step_results``,
+        which only gains an entry once ``_execute_step`` RETURNS. While a
+        step is actively running, ``current_step``/``total_steps`` already
+        point at and count it, but it had no entry here yet -- e.g. on step
+        2 of a 2-step plan, callers saw "current_step": 2, "total_steps": 2,
+        but a "steps" list containing only step 1 (the completed one). The
+        chatbot's progress UI surfaced this directly as "Step 2/2" captions
+        with only one step listed. Every plan step now gets an entry: from
+        step_results if it has run, "running" if it is the current step,
+        else "pending" -- so the list always has as many entries as
+        total_steps implies.
+        """
+        by_step = {sr.get("step_number"): sr for sr in self.step_results}
         results = []
-        for sr in self.step_results:
-            results.append({
-                "step": sr.get("step_number"),
-                "title": sr.get("title"),
-                "status": sr.get("status", "pending"),
-                "duration_s": sr.get("duration_s"),
-            })
+        for plan_step in self.plan:
+            step_number = plan_step.get("step")
+            sr = by_step.get(step_number)
+            if sr is not None:
+                results.append({
+                    "step": step_number,
+                    "title": sr.get("title", plan_step.get("title")),
+                    "status": sr.get("status", "pending"),
+                    "duration_s": sr.get("duration_s"),
+                })
+            elif step_number == self.current_step and self.status == RUNNING:
+                results.append({
+                    "step": step_number,
+                    "title": plan_step.get("title"),
+                    "status": "running",
+                    "duration_s": None,
+                })
+            else:
+                results.append({
+                    "step": step_number,
+                    "title": plan_step.get("title"),
+                    "status": "pending",
+                    "duration_s": None,
+                })
         return {
             "current_step": self.current_step,
             "total_steps": self.total_steps,
@@ -558,7 +611,7 @@ class TaskRunner:
                     ),
                     session=generator_session,
                 )
-            result.output = _extract_text(gen_result)
+            result.output = _extract_text_and_tool_results(gen_result)
             result.status = "completed"
         except asyncio.TimeoutError:
             result.status = "failed"
@@ -590,7 +643,7 @@ class TaskRunner:
         step_outputs = "\n\n".join(
             f"### Step {sr.get('step_number')}: {sr.get('title')}\n"
             f"Status: {sr.get('status')}\n"
-            f"Output: {sr.get('output', '(no output)')[:2000]}"
+            f"Output: {sr.get('output', '(no output)')[:STEP_OUTPUT_CONTEXT_CHARS]}"
             for sr in task.step_results
         )
         evaluator_input = (
@@ -659,7 +712,7 @@ class TaskRunner:
             for sr in task.step_results:
                 if sr.get("status") == "completed":
                     lines.append(f"### Step {sr.get('step_number')}: {sr.get('title')}")
-                    lines.append(sr.get("output", "")[:1000])
+                    lines.append(sr.get("output", "")[:STEP_OUTPUT_CONTEXT_CHARS])
                     lines.append("")
 
         # Include user intervention if present

@@ -1,5 +1,5 @@
 import { tool, type UIMessageStreamWriter } from "ai";
-import { Agent as UndiciAgent } from "undici";
+import { Agent as UndiciAgent, interceptors } from "undici";
 import { z } from "zod";
 import { context, propagation } from "@opentelemetry/api";
 import { classifyUpstreamErrorMessage } from "@/lib/ai/classify-upstream-error";
@@ -22,6 +22,39 @@ const agentFrameworkDispatcher = new UndiciAgent({
   headersTimeout: HARNESS_RUN_BUDGET_MS + 30_000,
   bodyTimeout: HARNESS_RUN_BUDGET_MS + 30_000,
 });
+
+// Durable/platform tasks can run for hours with nothing but repeated GET
+// polls to report progress. Those polls are idempotent reads, so a single
+// transient connection blip (idle keep-alive reset, a momentary restart of
+// the harness, a dropped packet) should not blow up the entire delegation --
+// but several poll call sites used the bare global `fetch`, and one of them
+// (the platform-task poll loop below) had no surrounding try/catch at all,
+// so a single failed poll threw past the loop and reported the whole
+// multi-hour task as "the harness is down" even though the real backend
+// work kept running unattended. Undici ships retry handling for exactly
+// this (undici.interceptors.retry / RetryAgent); reuse it instead of
+// hand-rolling backoff. Bounded to a handful of fast retries -- this rides
+// out a blip, it is not a substitute for the outer poll loop's own interval.
+const pollingDispatcher = new UndiciAgent().compose(
+  interceptors.retry({
+    maxRetries: 3,
+    minTimeout: 200,
+    maxTimeout: 2000,
+    timeoutFactor: 2,
+    methods: ["GET"],
+    statusCodes: [502, 503, 504],
+    errorCodes: [
+      "ECONNRESET",
+      "ECONNREFUSED",
+      "ENOTFOUND",
+      "ENETDOWN",
+      "ENETUNREACH",
+      "EHOSTDOWN",
+      "EHOSTUNREACH",
+      "UND_ERR_SOCKET",
+    ],
+  })
+);
 
 // How often to poll the harness's /runs/{session_id}/progress endpoint while
 // the main /chat request is still in flight. The harness loop can run for
@@ -124,6 +157,31 @@ const platformTaskSchema = z.object({
   verdict_summary: z.string().nullable().optional(),
   response: z.string().default(""),
   error: z.string().nullable().optional(),
+  // Live sub-step progress mirrored from the underlying task_runner task
+  // (see agent-framework-service's PlatformTaskCoordinator). Enrichment only
+  // happens once poll() has run at least once against a queued/running
+  // gateway status, so a fresh submission response (and some terminal ones)
+  // carry PlatformTaskState's literal dataclass default: an EMPTY object
+  // `{}`, not an absent/undefined field. Every inner field must therefore
+  // have its own `.default()` -- making the outer object `.optional()`
+  // alone is not enough, since Zod still validates `{}` against the full
+  // inner shape once the key is present. (This was the exact cause of a
+  // "schema validation error" on every platform-task delegation attempt.)
+  step_status: z.object({
+    current_step: z.number().default(0),
+    total_steps: z.number().default(0),
+    steps: z.array(z.object({
+      step: z.number(),
+      title: z.string(),
+      status: z.string(),
+      duration_s: z.number().nullable().optional(),
+    })).default([]),
+    completed: z.number().default(0),
+    failed: z.number().default(0),
+  }).optional(),
+  progress_pct: z.number().default(0),
+  eta_seconds: z.number().nullable().optional(),
+  history: z.array(z.string()).default([]),
 });
 
 // How often to poll the task status endpoint while a long-running task is in
@@ -185,7 +243,12 @@ async function fetchAgentFrameworkProgress(
   try {
     const response = await fetch(
       `${AGENT_FRAMEWORK_URL}/runs/${sessionId}/progress`,
-      { signal: AbortSignal.timeout(4000) }
+      {
+        signal: AbortSignal.timeout(4000),
+        // @ts-expect-error - `dispatcher` is a valid undici fetch option but
+        // is not present in the DOM/lib fetch RequestInit type.
+        dispatcher: pollingDispatcher,
+      }
     );
     if (!response.ok) {
       return null;
@@ -336,7 +399,12 @@ async function fetchAgentFrameworkTaskStatus(
   try {
     const response = await fetch(
       `${AGENT_FRAMEWORK_URL}/tasks/session/${sessionId}`,
-      { signal: AbortSignal.timeout(5000) }
+      {
+        signal: AbortSignal.timeout(5000),
+        // @ts-expect-error - `dispatcher` is a valid undici fetch option but
+        // is not present in the DOM/lib fetch RequestInit type.
+        dispatcher: pollingDispatcher,
+      }
     );
     if (!response.ok) {
       return null;
@@ -539,19 +607,43 @@ export async function callAgentFrameworkPlatformTask(
     throw new Error(`Platform task submission failed with HTTP ${submitResponse.status}`);
   }
   let state = platformTaskSchema.parse(await submitResponse.json());
-  const deadline = Date.now() + TASK_MAX_WAIT_MS;
-  let lastStatus = "";
+  const startedAt = Date.now();
+  const deadline = startedAt + TASK_MAX_WAIT_MS;
+  // A single transient poll failure must not end a delegation that may have
+  // hours of real backend progress behind it -- the retry dispatcher below
+  // rides out quick blips, but something longer-lived (a restart, a
+  // sustained network partition) still needs a bound so this doesn't spin
+  // silently forever. MAX_CONSECUTIVE_POLL_FAILURES caps that at roughly
+  // (cap * poll interval) of continuous failures before giving up.
+  const MAX_CONSECUTIVE_POLL_FAILURES = 20;
+  let consecutivePollFailures = 0;
   while (Date.now() < deadline) {
-    if (state.status !== lastStatus) {
-      onProgress?.({
-        elapsedS: 0,
-        history: state.plan.map((step) => `${step.step}. ${step.title}`),
-        iteration: state.status === "evaluating" ? 2 : 1,
-        maxIterations: 2,
-        message: `Durable task: ${state.status} (execution: ${state.gateway_status})`,
-      });
-      lastStatus = state.status;
-    }
+    // Emit a progress update on every poll tick, not only when the
+    // coarse admitted/executing/evaluating status string changes. The
+    // underlying durable work can run for many minutes within a single
+    // "executing" status, and only updating on status change left the UI
+    // showing a static "0s elapsed" line for the whole run, indistinguishable
+    // from a hang. Real sub-steps (when the harness reports step_status) and
+    // a rough time estimate are included so the user knows what is actually
+    // happening and roughly how much longer to expect.
+    const steps = state.step_status?.steps ?? [];
+    const stepLines = steps.length
+      ? steps.map((step) => `${step.step}. ${step.title} (${step.status})`)
+      : state.plan.map((step) => `${step.step}. ${step.title}`);
+    const etaMinutes =
+      typeof state.eta_seconds === "number" && state.eta_seconds > 0
+        ? Math.max(1, Math.round(state.eta_seconds / 60))
+        : null;
+    const etaSuffix = etaMinutes
+      ? ` \u2014 about ${etaMinutes}m remaining, check back soon`
+      : "";
+    onProgress?.({
+      elapsedS: (Date.now() - startedAt) / 1000,
+      history: stepLines,
+      iteration: state.step_status?.current_step ?? (state.status === "evaluating" ? 2 : 1),
+      maxIterations: state.step_status?.total_steps || 2,
+      message: `Durable task: ${state.status} (execution: ${state.gateway_status})${etaSuffix}`,
+    });
     if (["verified", "partial", "failed"].includes(state.status)) {
       if (state.status === "verified") {
         return `The durable task completed and MAF verified the evidence (verdict: ${state.verdict ?? "PASS"}).\n${state.response}`;
@@ -559,14 +651,70 @@ export async function callAgentFrameworkPlatformTask(
       return `The durable task completed without a passing verification (status: ${state.status}, verdict: ${state.verdict ?? "not reported"}).\n${state.response || state.error || "No verified result was produced."}`;
     }
     await new Promise((resolve) => setTimeout(resolve, platformPollIntervalMs()));
-    const pollResponse = await fetch(
-      `${AGENT_FRAMEWORK_URL}/platform/tasks/${encodeURIComponent(sessionId)}?subject_id=${encodeURIComponent(subjectId)}`,
-      { signal: AbortSignal.timeout(180_000) }
-    );
-    if (!pollResponse.ok) {
-      throw new Error(`Platform task poll failed with HTTP ${pollResponse.status}`);
+    // This fetch previously had NO try/catch: a single reset connection
+    // during a multi-hour poll loop threw past the entire function and
+    // reported "the harness is down" even though the durable task was still
+    // running server-side unattended. Retries (pollingDispatcher) absorb a
+    // quick blip; a bounded failure streak below absorbs anything longer
+    // without either hanging forever or losing a real outage silently.
+    let pollResponse: Response;
+    try {
+      pollResponse = await fetch(
+        `${AGENT_FRAMEWORK_URL}/platform/tasks/${encodeURIComponent(sessionId)}?subject_id=${encodeURIComponent(subjectId)}`,
+        {
+          signal: AbortSignal.timeout(180_000),
+          // @ts-expect-error - `dispatcher` is a valid undici fetch option
+          // but is not present in the DOM/lib fetch RequestInit type.
+          dispatcher: pollingDispatcher,
+        }
+      );
+    } catch (error) {
+      consecutivePollFailures += 1;
+      logger.warn("agent_framework.platform.poll_network_error", {
+        consecutivePollFailures,
+        error,
+        sessionId,
+      });
+      if (consecutivePollFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
+        return `Lost contact with the Agent Framework harness while polling a durable task (${consecutivePollFailures} consecutive failed polls). The task may still be running server-side; its session is persisted and can be re-checked later. No new work was started for this request.`;
+      }
+      if (consecutivePollFailures === 3) {
+        onProgress?.({
+          elapsedS: (Date.now() - startedAt) / 1000,
+          history: stepLines,
+          iteration: state.step_status?.current_step ?? 1,
+          maxIterations: state.step_status?.total_steps || 2,
+          message: `Durable task: ${state.status} \u2014 having trouble reaching the harness to check progress, retrying...`,
+        });
+      }
+      continue;
     }
-    state = platformTaskSchema.parse(await pollResponse.json());
+    if (!pollResponse.ok) {
+      consecutivePollFailures += 1;
+      logger.warn("agent_framework.platform.poll_bad_status", {
+        consecutivePollFailures,
+        httpStatus: pollResponse.status,
+        sessionId,
+      });
+      if (consecutivePollFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
+        return `The Agent Framework harness returned repeated errors (HTTP ${pollResponse.status}) while polling a durable task. The task may still be running server-side; its session is persisted and can be re-checked later. No new work was started for this request.`;
+      }
+      continue;
+    }
+    const parsed = platformTaskSchema.safeParse(await pollResponse.json());
+    if (!parsed.success) {
+      consecutivePollFailures += 1;
+      logger.warn("agent_framework.platform.poll_parse_error", {
+        consecutivePollFailures,
+        sessionId,
+      });
+      if (consecutivePollFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
+        return "The Agent Framework harness returned repeatedly malformed responses while polling a durable task. The task may still be running server-side; its session is persisted and can be re-checked later. No new work was started for this request.";
+      }
+      continue;
+    }
+    consecutivePollFailures = 0;
+    state = parsed.data;
   }
   return "The durable task is still running after the polling window. Its session remains persisted and can be checked later.";
 }

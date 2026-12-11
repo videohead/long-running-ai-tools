@@ -250,17 +250,23 @@ async def browser_navigate(url: str, wait_until: str = "load") -> str:
 
 @mcp.tool()
 async def browser_snapshot(max_chars: int = 12000) -> str:
-    """Return an accessibility-tree snapshot of the active page.
+    """Return an ARIA snapshot of the active page (roles/names/text as a tree).
 
     Best first step after navigating: gives element roles/names you can feed
     to browser_click / browser_type. Truncated to max_chars.
     """
     try:
         page = await MANAGER.page()
-        snap = await page.accessibility.snapshot()
-        import json
-        text = json.dumps(snap, indent=2) if snap else "(empty page)"
-        return text[:max_chars]
+        # Playwright's old accessibility-tree API (page.accessibility.snapshot)
+        # was REMOVED from the Python client entirely (confirmed: raises
+        # AttributeError on Page -- not deprecated-with-warning, just gone) by
+        # the version this image pins (playwright==1.65.2, see Dockerfile).
+        # That meant every single call to this tool failed, 100% of the time,
+        # for every page -- not a flaky/page-specific issue. The ARIA snapshot
+        # API (locator.aria_snapshot(), added ~1.42+) is the current
+        # equivalent: a readable role/name tree of the page or an element.
+        text = await page.locator("body").aria_snapshot()
+        return text[:max_chars] if text else "(empty page)"
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 

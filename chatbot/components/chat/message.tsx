@@ -1,7 +1,7 @@
 "use client";
 import type { UseChatHelpers } from "@ai-sdk/react";
 import type { DynamicToolUIPart } from "ai";
-import { CheckCircleIcon, ClockIcon } from "lucide-react";
+import { CheckCircleIcon, CircleDashedIcon, ClockIcon, XCircleIcon } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type { Vote } from "@/lib/db/schema";
 import type { ChatMessage } from "@/lib/types";
@@ -67,6 +67,23 @@ function formatElapsedSeconds(totalSeconds: number): string {
   const minutes = Math.floor(seconds / 60);
   const remainder = seconds % 60;
   return remainder ? `${minutes}m ${remainder}s` : `${minutes}m`;
+}
+
+// Durable/platform-task progress lines are formatted server-side as
+// "N. Title (status)" (see delegate-agent-framework.ts's stepLines), with
+// status one of the plan step's real states. Parsing it back out lets the
+// timeline show the actual per-step state (completed/running/pending/
+// failed) instead of guessing from array position -- position-based "the
+// last entry is always the current one" broke as soon as not-yet-started
+// steps started appearing in the list (a pending step would otherwise be
+// drawn as if it were actively running just because it happened to be
+// last). Plain-chat/durable-task event lines (e.g. "[40s] step 1 completed")
+// don't match this shape and fall back to the previous position-based
+// treatment below.
+const STEP_STATUS_SUFFIX_RE = /\((completed|running|pending|failed|skipped)\)\s*$/i;
+
+function parseStepStatus(entry: string): string | undefined {
+  return entry.match(STEP_STATUS_SUFFIX_RE)?.[1]?.toLowerCase();
 }
 
 function WaitingText() {
@@ -323,10 +340,12 @@ const PurePreviewMessage = ({
       // of leaving the tool card static and silent.
       const isRunning = state === "input-available";
       const liveStatus = isRunning ? waitingStatus : undefined;
-      // Only the last few distinct events, newest last; older ones render as
-      // settled history instead of being thrown away, but the list stays
-      // short so a 30-minute run doesn't turn into a wall of text.
-      const timelineEntries = (liveStatus?.history ?? []).slice(-5);
+      // Show every plan step (parse_plan caps plans at 12 steps, so this
+      // never turns into an unbounded wall of text) rather than only the
+      // last 5 -- with per-step status now parsed from each entry, trimming
+      // to a tail would hide completed early steps the user asked to see
+      // ("a summary of each step and witness the progression").
+      const timelineEntries = liveStatus?.history ?? [];
       const stepCaption =
         liveStatus?.maxIterations && liveStatus.maxIterations > 0
           ? `step ${liveStatus.iteration}/${liveStatus.maxIterations}${
@@ -378,7 +397,18 @@ const PurePreviewMessage = ({
               {timelineEntries.length > 0 ? (
                 <ol className="flex flex-col gap-1">
                   {timelineEntries.map((entry, entryIndex) => {
-                    const isCurrent = entryIndex === timelineEntries.length - 1;
+                    const parsedStatus = parseStepStatus(entry);
+                    // Fall back to the old position-based guess only for
+                    // entries with no explicit status word (plain-chat and
+                    // durable-task event lines, e.g. "[40s] executing step
+                    // 1..."), since those never report a pending step ahead
+                    // of the current one.
+                    const isCurrent =
+                      parsedStatus === undefined
+                        ? entryIndex === timelineEntries.length - 1
+                        : parsedStatus === "running";
+                    const isPending = parsedStatus === "pending";
+                    const isFailed = parsedStatus === "failed";
                     return (
                       <li
                         className="flex items-start gap-2 text-sm"
@@ -394,6 +424,18 @@ const PurePreviewMessage = ({
                             >
                               {entry}
                             </Shimmer>
+                          </>
+                        ) : isPending ? (
+                          <>
+                            <CircleDashedIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/40" />
+                            <span className="text-muted-foreground/60">
+                              {entry}
+                            </span>
+                          </>
+                        ) : isFailed ? (
+                          <>
+                            <XCircleIcon className="mt-0.5 size-3.5 shrink-0 text-destructive" />
+                            <span className="text-destructive">{entry}</span>
                           </>
                         ) : (
                           <>

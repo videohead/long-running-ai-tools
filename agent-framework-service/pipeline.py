@@ -32,6 +32,7 @@ import asyncio
 import copy
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -80,13 +81,50 @@ PLANNER_CONFIG = StageConfig(
         "and produce a clear, structured execution plan. You do NOT execute anything "
         "— you only plan.\n\n"
         "Rules:\n"
-        "- Break the request into 2-6 concrete, ordered steps.\n"
+        "- A simple request (a single question, a single file read/write, a lookup, "
+        "a one-command check) MUST be a single step. Do not invent extra steps for "
+        "it -- no separate existence/readability checks, no byte-for-byte fidelity "
+        "requirements, no self-check/verification step, no splitting 'do the thing' "
+        "from 'confirm the thing worked' -- unless the request itself genuinely "
+        "requires multiple distinct actions (e.g. read a file AND then also edit a "
+        "different file AND then run a build). Each step costs a full separate "
+        "model round trip, so an unnecessary step is wasted time, not added safety.\n"
+        "- For a genuinely multi-part request, break it into the smallest number of "
+        "concrete, ordered steps that cover it (commonly 2-6; more only if the "
+        "request truly has that many distinct parts).\n"
         "- Each step must be specific enough that an executor can follow it without "
         "ambiguity.\n"
         "- Identify which tools or capabilities each step will need.\n"
         "- Note any risks, dependencies, or assumptions.\n"
-        "- If the request is simple (a single question, a lookup), the plan can be "
-        "a single step.\n"
+        "- Wording in the request like 'verbatim', 'exact', or 'do not summarize' is "
+        "an instruction about the CONTENT of the step's output, not a signal to add "
+        "extra verification steps -- a single step can read a file and return its "
+        "exact contents in one pass.\n"
+        "- A step's \"tools\" field lists what that step is EXPECTED to need. If a "
+        "step genuinely needs no tools (pure writing/reasoning from content already "
+        "in context), set tools to an empty array or [\"none\"] explicitly -- do not "
+        "list a tool for a step that is really just prose output, and do not omit "
+        "tools for a step that must fetch/read/write something real.\n"
+        "- Each step's output is capped at a few thousand tokens (one model "
+        "completion). If a request requires fetching/reading substantial external "
+        "content (a web page, a large file, multiple files) AND THEN producing "
+        "written analysis, a summary, or a report derived from it, split that into "
+        "at least two steps: one step to fetch/extract the raw content, and a "
+        "separate step whose detail says to use that extracted content (already in "
+        "context from the prior step) to write the analysis/summary/report. Doing "
+        "both in one step risks the output being cut off before the analysis is "
+        "reached -- this is a real token-budget split, not the kind of invented "
+        "verification/self-check step forbidden above.\n"
+        "- The same per-step output cap applies to the extraction step itself: "
+        "do NOT write an extraction step's detail as 'preserve everything verbatim "
+        "(all text, lists, code snippets, alt text, exact formatting)' unless the "
+        "user explicitly asked for a verbatim/exact copy. If the end deliverable is "
+        "a summary or analysis, the extraction step's detail should ask for the "
+        "key structure and substance needed to write that summary (main thesis, "
+        "section headings, core points per section, any specific facts/figures the "
+        "user's request calls out) -- condensed enough to fit one step's output, "
+        "not an exhaustive verbatim dump that will itself get truncated and leave "
+        "nothing usable for the write-up step.\n"
         "- End your response with a line: PLAN: <json array of step objects>\n"
         "  Each step object: {\"step\": int, \"title\": str, \"detail\": str, "
         "\"tools\": [str]}\n"
@@ -122,7 +160,13 @@ GENERATOR_CONFIG = StageConfig(
         "is a better fit than free-form tool calls; preserve and report its returned child-task evidence."
     ),
     has_tools=True,
-    max_iterations=8,
+    # The sandbox execute_command environment has no node/npm/yarn (only
+    # python3 + the docker CLI) — projects under /opt/dev-projects run their
+    # own toolchain inside a container instead. Discovering that and pivoting
+    # (docker ps -> docker exec) can burn several iterations before any real
+    # work happens, so this is intentionally higher than a single-shot task
+    # would need. Overridable via env for tuning without a rebuild.
+    max_iterations=int(os.environ.get("GENERATOR_MAX_ITERATIONS", "12")),
     max_seconds=1800,
     max_output_tokens=2048,
     context_window_tokens=131072,
@@ -222,17 +266,67 @@ def _decode_plan_array(json_text: str) -> list[dict[str, Any]] | None:
     return items or None
 
 
+# Matches markdown step headings the planner sometimes emits instead of the
+# ``PLAN:`` JSON sentinel, e.g. "### Step 1 — Reconnaissance (structure &
+# manifests)" or "## Step 2: Build the HELP document". Requires the literal
+# word "Step" so prose headings like "## Objective" are not misread as steps.
+_MARKDOWN_STEP_HEADING_RE = re.compile(
+    r"^#{1,6}\s*Step\s+(\d+)\s*[:\u2014\-]\s*(.+?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _extract_markdown_steps(text: str) -> list[dict[str, Any]] | None:
+    """Recover a plan from markdown ``Step N`` headings.
+
+    Some planner responses lay out a genuinely well-structured, multi-step
+    plan in prose/markdown (headings, bullet lists) without ever emitting the
+    ``PLAN: [...]`` JSON sentinel ``parse_plan`` requires. Discarding that
+    real structure and collapsing to the single-step fallback throws away
+    exactly the task decomposition the plan already contains -- the
+    generator then receives one step that silently stands in for the whole
+    multi-part request, with no way to checkpoint, verify, or report partial
+    progress between parts. Recovering the headings preserves the model's
+    own decomposition instead. Each step's ``detail`` is the heading text
+    plus the following paragraph (first blank-line-delimited block) so the
+    generator still has concrete guidance, not just a title.
+    """
+    matches = list(_MARKDOWN_STEP_HEADING_RE.finditer(text))
+    if not matches:
+        return None
+    steps: list[dict[str, Any]] = []
+    for position, match in enumerate(matches):
+        step_number_text, title = match.groups()
+        body_start = match.end()
+        body_end = matches[position + 1].start() if position + 1 < len(matches) else len(text)
+        body = text[body_start:body_end].strip()
+        detail = body.split("\n\n", 1)[0].strip() if body else title
+        try:
+            step_number = int(step_number_text)
+        except ValueError:
+            continue
+        steps.append({"step": step_number, "title": title, "detail": detail, "tools": []})
+    return steps or None
+
+
 def parse_plan(text: str) -> Plan:
     """Extract a structured plan from the planner's output.
 
     Requires a ``PLAN: [...]`` line containing JSON step objects so the
-    generator never executes an unstructured planner response.
+    generator never executes an unstructured planner response. If that
+    sentinel is missing, falls back to recovering a plan from markdown
+    ``Step N`` headings (see :func:`_extract_markdown_steps`) before giving
+    up -- a model that wrote a real multi-step plan in prose should not lose
+    it to the degenerate single-step fallback just for skipping the exact
+    sentinel line.
     """
     # Decode the JSON array after PLAN:, allowing ordinary multiline formatting.
     plan_json: list[dict[str, Any]] | None = None
     marker = text.find("PLAN:")
     if marker >= 0:
         plan_json = _decode_plan_array(text[marker + len("PLAN:"):])
+    if not isinstance(plan_json, list) or not plan_json:
+        plan_json = _extract_markdown_steps(text)
     if not isinstance(plan_json, list) or not plan_json:
         raise ValueError("Planner response must include a non-empty PLAN JSON array.")
     if len(plan_json) > 12:
@@ -586,7 +680,7 @@ async def run_pipeline(
                 generator_result: AgentResponse = await generator_agent.run(
                     generator_input, session=generator_session
                 )
-            generator_text = _extract_text(generator_result)
+            generator_text = _extract_text_and_tool_results(generator_result)
     except Exception as exc:
         logger.error("generator stage failed: %s", exc)
         _trace("generator", "stage_error", error=str(exc)[:200])
@@ -747,6 +841,71 @@ def _extract_text(result: AgentResponse | None) -> str:
             if joined:
                 return joined
     return ""
+
+
+def _extract_tool_results(result: AgentResponse | None, *, max_chars: int = 6000) -> str:
+    """Concatenate raw tool/function-call results from a full agent turn.
+
+    ``_extract_text`` only returns the model's final assistant TEXT message.
+    When a step's actual work is fetching content via a tool (e.g.
+    ``browser_extract_text``, ``read_file``), that content arrives on a
+    separate ``role: "tool"`` message as a ``function_result`` -- it is NOT
+    part of the assistant's final text. If the model's closing message is a
+    short narration ("I have the complete article. Let me check the
+    figure/image details...") rather than a verbatim restatement of what the
+    tool actually returned, ``_extract_text`` alone captures only that
+    narration -- the real fetched content is silently discarded, even though
+    the tool call succeeded and the content did come back. Observed live: a
+    browser-extraction step reported "completed" with that exact narration
+    as its entire output; zero of the actual page content (headings,
+    concepts, text) survived into the next step or the evaluator.
+
+    This recovers the raw tool outputs from the same turn so they can be
+    appended to the step's recorded output, independent of whether the
+    model's own closing text happens to repeat them.
+    """
+    if result is None:
+        return ""
+    parts: list[str] = []
+    for msg in result.messages:
+        if getattr(msg, "role", None) != "tool":
+            continue
+        for content in getattr(msg, "contents", None) or []:
+            is_function_result = (
+                isinstance(content, dict) and content.get("type") == "function_result"
+            ) or getattr(content, "type", None) == "function_result"
+            if not is_function_result:
+                continue
+            raw = (
+                content.get("result")
+                if isinstance(content, dict)
+                else getattr(content, "result", None)
+            )
+            if raw is None:
+                continue
+            text = raw if isinstance(raw, str) else json.dumps(raw, default=str)
+            text = text.strip()
+            if text:
+                parts.append(text)
+    joined = "\n\n".join(parts)
+    return joined[:max_chars]
+
+
+def _extract_text_and_tool_results(result: AgentResponse | None) -> str:
+    """Combine the model's final text with the turn's raw tool outputs.
+
+    Use this instead of bare ``_extract_text`` anywhere a step/stage's
+    output is recorded for later use (next step's prompt, the evaluator,
+    the final user-facing response) -- see ``_extract_tool_results`` for why
+    the final text alone is not reliably the step's real content.
+    """
+    final_text = _extract_text(result)
+    tool_output = _extract_tool_results(result)
+    if not tool_output:
+        return final_text
+    if not final_text:
+        return tool_output
+    return f"{final_text}\n\n## Raw tool output from this step\n{tool_output}"
 
 
 def _compose_final_response(

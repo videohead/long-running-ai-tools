@@ -28,7 +28,8 @@ services:
       TASK_GATEWAY_URL: "http://127.0.0.1:8020"
       TASK_GATEWAY_TOKEN_FILE: "/run/task-gateway/token"
       OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
-      LOG_LEVEL: "INFO"
+      LOG_LEVEL: "DEBUG"
+      ENABLE_SENSITIVE_DATA: "true"
       # Alert when a harness run has been active this long, independent of
       # whether the originating chat is still open (e.g. browser closed,
       # user walked away, but the model is still spending tokens). Defaults

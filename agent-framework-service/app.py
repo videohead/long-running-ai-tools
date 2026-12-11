@@ -226,10 +226,28 @@ INSTRUCTIONS = (
     "Read-only docker commands work for all containers; start/stop/restart/rm are blocked "
     "for protected core-stack containers by policy. To change a service's configuration, "
     "edit its compose file with write_file/update_file and restart the container. "
+    "IMPORTANT: the execute_command sandbox itself only has python3, git, and the docker CLI "
+    "installed -- it has NO node/npm/yarn/pnpm, even though those names may appear allowed. "
+    "For any Node/JS or other project with its own container, do not try to run its toolchain "
+    "directly in the sandbox; instead run it inside that project's own container with "
+    "'docker exec <container_name> <command>' (find the container name via 'docker ps'). "
+    "Project-specific operational details -- which compose file/profile to use, start/stop "
+    "commands, whether the running container has dev tooling or only a production build -- are "
+    "NOT hardcoded here; they go stale fast. Before acting on a project, read its own AGENTS.md/"
+    "README, and for anything under /opt/dev-projects also read the shared "
+    "/opt/dev-projects/launch.md index, which is the maintained source of truth for how each "
+    "project is run. File-tool paths (list_directory, read_file, etc.) may be reported back "
+    "prefixed with /host (e.g. /host/opt/...) because the sandbox bind-mounts the host "
+    "filesystem there -- this is expected; keep passing normal /opt/... paths as arguments. "
     "A headless web browser is available via the browser_* MCP tools: browser_navigate to open a URL, "
-    "browser_snapshot or browser_extract_text to read page content, browser_click and browser_type to "
-    "interact, browser_take_screenshot and browser_pdf to capture output, and browser_save/load_storage_state "
-    "to keep authenticated sessions. Prefer browser_snapshot to discover elements before clicking or typing. "
+    "browser_extract_text to read a page's actual content/article text (prefer this when the goal is "
+    "reading, summarizing, or extracting information from a page), browser_snapshot to discover "
+    "interactive element roles/names before clicking or typing (prefer this only when you need to "
+    "click/type next, not for reading content), browser_click and browser_type to interact, "
+    "browser_take_screenshot and browser_pdf to capture output, and browser_save/load_storage_state "
+    "to keep authenticated sessions. If a browser tool call errors or returns no usable content, retry "
+    "once or try a different browser_* tool before giving up -- do not silently stop mid-task or report "
+    "completion without having actually extracted content. "
     "Answer clearly and directly. If you are unsure, say so."
 )
 
@@ -1410,6 +1428,14 @@ class PlatformTaskResponse(BaseModel):
     verdict_summary: str | None
     response: str
     error: str | None
+    # Live sub-step progress mirrored from the underlying task_runner task
+    # (see PlatformTaskCoordinator._enrich_with_live_progress); defaults keep
+    # this backward compatible with any persisted state from before these
+    # fields existed.
+    step_status: dict[str, Any] = Field(default_factory=dict)
+    progress_pct: int = 0
+    eta_seconds: float | None = None
+    history: list[str] = Field(default_factory=list)
     created_at: str
     updated_at: str
 
@@ -1445,6 +1471,8 @@ def _platform_coordinator(model: str | None = None) -> PlatformTaskCoordinator:
             planner_agent=agents["planner"],
             evaluator_agent=agents["evaluator"],
             trace_fn=trace_event,
+            task_state_lookup=_load_task_state_async,
+            default_step_seconds=TASK_MAX_STEP_SECONDS,
         )
     return _platform_coordinators[model_key]
 

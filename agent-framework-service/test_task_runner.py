@@ -194,6 +194,75 @@ class TaskRunnerTests(unittest.TestCase):
         self.assertEqual(len(task.step_results), 2)
         self.assertEqual(task.progress_pct, 100)
 
+    def test_step_prompt_carries_most_of_prior_step_output_forward(self):
+        # Regression: _build_step_prompt previously truncated a prior
+        # completed step's output to 1000 chars before including it in the
+        # next step's prompt. Observed live: a condensed-but-substantive
+        # extraction step's real output was ~3000+ chars; the write-up step
+        # only ever saw the first 1000, so it reported the extraction as
+        # truncated/insufficient and produced no usable deliverable even
+        # though the extraction itself was fine. STEP_OUTPUT_CONTEXT_CHARS
+        # must be large enough that a step like this survives intact.
+        long_output = "X" * 3000
+        captured_prompts: list[str] = []
+
+        class RecordingAgent:
+            def __init__(self, responses: list[str]) -> None:
+                self._responses = list(responses)
+                self.calls = 0
+
+            async def run(self, prompt, session=None):
+                captured_prompts.append(prompt)
+                text = self._responses[self.calls]
+                self.calls += 1
+                return SimpleNamespace(messages=[_assistant(text)])
+
+        generator = RecordingAgent([long_output, "wrote the summary"])
+        runner, task = _make_runner(generator=generator, max_total_seconds=3600)
+        asyncio.run(runner.run())
+
+        self.assertEqual(task.status, COMPLETED)
+        self.assertEqual(generator.calls, 2)
+        step_2_prompt = captured_prompts[1]
+        self.assertIn(long_output, step_2_prompt)
+
+    def test_step_status_lists_the_currently_running_step(self):
+        # Regression: TaskState.step_status()'s "steps" list previously only
+        # contained entries from step_results, which only gains an entry
+        # once a step FINISHES. While step 2 of a 2-step plan is actively
+        # running, current_step/total_steps already say "2 of 2", but the
+        # "steps" list had only 1 entry (step 1, completed) -- step 2 had no
+        # entry at all. The chatbot UI surfaced this directly as "Step 2/2"
+        # captions with only one step shown, which is confusing progress
+        # reporting (reported live). Every step in the plan must now appear:
+        # completed/failed from step_results, "running" for the current
+        # step, "pending" for the rest -- so mid-run polling always shows as
+        # many step entries as the task's total_steps.
+        task = TaskState(
+            task_id="t-mid",
+            session_id="s-mid",
+            run_id="r-mid",
+            message="do the work",
+            status="running",
+            plan=[
+                {"step": 1, "title": "First step", "detail": "first", "tools": []},
+                {"step": 2, "title": "Second step", "detail": "second", "tools": []},
+            ],
+            total_steps=2,
+            current_step=2,
+            step_results=[
+                {"step_number": 1, "title": "First step", "status": "completed", "duration_s": 5.0}
+            ],
+        )
+
+        status = task.step_status()
+
+        self.assertEqual(len(status["steps"]), 2)
+        self.assertEqual(status["steps"][0]["status"], "completed")
+        self.assertEqual(status["steps"][1]["step"], 2)
+        self.assertEqual(status["steps"][1]["title"], "Second step")
+        self.assertEqual(status["steps"][1]["status"], "running")
+
 
 if __name__ == "__main__":
     unittest.main()

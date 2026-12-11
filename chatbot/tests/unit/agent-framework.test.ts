@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import {
   callAgentFramework,
+  callAgentFrameworkPlatformTask,
   createAgentFrameworkTool,
 } from "../../lib/ai/tools/delegate-agent-framework";
 
@@ -238,6 +239,69 @@ test("operator delegation uses platform submit and poll until verified", async (
     );
     assert.match(String(result), /MAF verified the evidence/);
     assert.equal(fetch.mock.callCount(), 2);
+  } finally {
+    delete process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS;
+    fetch.mock.restore();
+  }
+});
+
+// Regression test: a fresh /platform/tasks submission (and some terminal
+// polls) carry PlatformTaskState's literal dataclass default for
+// step_status -- an EMPTY object `{}`, not an absent/undefined field.
+// Zod's `.optional()` on the outer object does not help once the key is
+// present; every inner field needs its own `.default()`. Without that,
+// platformTaskSchema.parse() throws on literally every platform-task
+// delegation, surfacing as a generic "harness is down" schema error.
+test("parses a platform response whose step_status is an empty object", async () => {
+  process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS = "0";
+  const fetch = mock.method(
+    globalThis,
+    "fetch",
+    (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.endsWith("/platform/tasks")) {
+        return Promise.resolve(
+          Response.json({
+            correlation_id: "platform-run",
+            eta_seconds: null,
+            gateway_status: "queued",
+            history: [],
+            plan: [{ step: 1, title: "Normalize", detail: "Normalize", tools: [] }],
+            platform_task_id: "platform-task",
+            progress_pct: 0,
+            response: "",
+            session_id: "platform-session",
+            status: "admitted",
+            step_status: {},
+            verdict: null,
+            verdict_summary: null,
+          })
+        );
+      }
+      return Promise.resolve(
+        Response.json({
+          correlation_id: "platform-run",
+          gateway_status: "completed",
+          plan: [{ step: 1, title: "Normalize", detail: "Normalize", tools: [] }],
+          platform_task_id: "platform-task",
+          response: "Evidence verified.",
+          session_id: "platform-session",
+          status: "verified",
+          step_status: {},
+          verdict: "PASS",
+          verdict_summary: "Evidence verified.",
+        })
+      );
+    }
+  );
+  try {
+    const result = await callAgentFrameworkPlatformTask(
+      "Normalize this",
+      "platform-session",
+      "user-a",
+      "platform-run"
+    );
+    assert.match(result, /MAF verified the evidence/);
   } finally {
     delete process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS;
     fetch.mock.restore();

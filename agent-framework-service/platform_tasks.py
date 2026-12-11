@@ -59,6 +59,16 @@ class PlatformTaskState:
     error: str | None = None
     created_at: str = field(default_factory=utc_now)
     updated_at: str = field(default_factory=utc_now)
+    # Live progress mirrored from the underlying task_runner TaskState while
+    # the gateway reports queued/running, so the user sees real sub-steps and
+    # a time estimate instead of only the gateway's flat admitted/executing
+    # status. Populated by PlatformTaskCoordinator.poll() when a
+    # task_state_lookup is configured; stays at its default otherwise
+    # (backward compatible with older persisted sessions and tests).
+    step_status: dict[str, Any] = field(default_factory=dict)
+    progress_pct: int = 0
+    eta_seconds: float | None = None
+    history: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -196,12 +206,21 @@ class PlatformTaskCoordinator:
         planner_agent: Agent,
         evaluator_agent: Agent,
         trace_fn: Callable[..., None] | None = None,
+        task_state_lookup: Callable[[str], Awaitable[Any]] | None = None,
+        default_step_seconds: float = 600.0,
     ) -> None:
         self.gateway = gateway
         self.session_store = session_store
         self.planner_agent = planner_agent
         self.evaluator_agent = evaluator_agent
         self.trace_fn = trace_fn
+        # Optional callback (injected by app.py) that looks up the live
+        # task_runner TaskState for a session_id -- kept as a plain callable
+        # rather than an import so this module stays decoupled from app.py's
+        # in-process task registry/session wiring. None disables enrichment
+        # (e.g. in unit tests that don't exercise the real task_runner).
+        self.task_state_lookup = task_state_lookup
+        self.default_step_seconds = default_step_seconds
         self._locks: dict[str, asyncio.Lock] = {}
 
     async def submit(
@@ -221,7 +240,25 @@ class PlatformTaskCoordinator:
         if isinstance(existing, dict):
             state = PlatformTaskState.from_dict(existing)
             if state.status not in {"failed", "partial", "verified"}:
-                return state
+                # Don't trust a cached non-terminal snapshot blindly: it was
+                # only ever updated by the chatbot's own polling loop, and
+                # that loop dies (connection reset, browser closed, harness
+                # restart) without ever persisting the gateway's real
+                # outcome. Re-check the gateway here so a session whose
+                # last-known state is a frozen "executing" snapshot
+                # self-heals on the next delegation attempt instead of
+                # silently returning that same stale state forever.
+                refreshed = await self.poll(session_id)
+                if refreshed.status not in {"failed", "partial", "verified"}:
+                    return refreshed
+                # The gateway has since resolved; re-fetch the session poll()
+                # just persisted so the history/replan logic below operates
+                # on current truth instead of the pre-poll local copy.
+                session = await self.session_store.get(session_id)
+                if session is None:
+                    session = AgentSession(session_id=session_id)
+                existing = session.state.get(PLATFORM_TASK_STATE_KEY)
+                state = PlatformTaskState.from_dict(existing) if isinstance(existing, dict) else refreshed
             history = session.state.setdefault(PLATFORM_TASK_HISTORY_KEY, [])
             if isinstance(history, list):
                 history.append(
@@ -280,6 +317,7 @@ class PlatformTaskCoordinator:
             state.gateway_status = str(gateway_view["status"])
             if state.gateway_status in {"queued", "running"}:
                 state.status = "executing"
+                await self._enrich_with_live_progress(state)
             elif state.gateway_status in {"failed", "cancelled"}:
                 state.status = "failed"
                 state.error = str(gateway_view.get("error") or state.gateway_status)
@@ -308,6 +346,57 @@ class PlatformTaskCoordinator:
             session.state[PLATFORM_TASK_STATE_KEY] = state.to_dict()
             await self.session_store.set(session_id, session)
             return state
+
+    async def _enrich_with_live_progress(self, state: PlatformTaskState) -> None:
+        """Copy real sub-step progress from the underlying task_runner task.
+
+        While the gateway reports only a flat queued/running status, the
+        actual work is a task_runner TaskState (see task_runner.py) keyed by
+        ``agent_task_session_id``. Surfacing its step_status/history/progress
+        lets the user see which concrete step is running and roughly how much
+        longer it should take, instead of a single static line for the whole
+        run. Best-effort: any lookup failure leaves the gateway-only status
+        in place rather than failing the poll.
+        """
+        if self.task_state_lookup is None:
+            return
+        inner_session_id = agent_task_session_id(state.session_id, state.correlation_id)
+        try:
+            inner = await self.task_state_lookup(inner_session_id)
+        except Exception:  # noqa: BLE001 - progress enrichment must not fail the poll
+            return
+        if inner is None:
+            return
+        step_status = inner.step_status()
+        state.step_status = step_status
+        state.progress_pct = inner.progress_pct
+        state.history = inner.history[-20:]
+        total_steps = step_status.get("total_steps") or 0
+        # BUG FIXED: this previously used `current_step` (the step number the
+        # runner is CURRENTLY executing, set the instant that step starts --
+        # see task_runner.py's `task.current_step = step.step` right before
+        # `_execute_step`). That undercounts remaining work by exactly one
+        # for whatever step is in flight: a single-step task's eta_seconds
+        # collapsed to 0.0 the moment step 1 started, well before it
+        # actually finished, and `completed` -- the count of steps the
+        # runner has verifiably finished (step_status()'s own tally) -- is
+        # the correct basis for "how much work is left".
+        completed = step_status.get("completed") or 0
+        remaining = max(total_steps - completed, 0)
+        completed_durations = [
+            s["duration_s"]
+            for s in step_status.get("steps", [])
+            if isinstance(s.get("duration_s"), (int, float))
+        ]
+        if not remaining:
+            state.eta_seconds = 0.0
+        else:
+            avg_step_seconds = (
+                sum(completed_durations) / len(completed_durations)
+                if completed_durations
+                else self.default_step_seconds
+            )
+            state.eta_seconds = round(avg_step_seconds * remaining, 1)
 
     async def _author_plan(
         self,

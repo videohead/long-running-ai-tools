@@ -22,6 +22,7 @@ from pipeline import (
     GENERATOR_CONFIG,
     PLANNER_CONFIG,
     PipelineResult,
+    _extract_text_and_tool_results,
     _get_stage_session,
     _save_stage_session,
     build_stage_agent,
@@ -192,6 +193,61 @@ class ContextManagerTests(unittest.TestCase):
     def test_evaluator_has_no_tool_access(self):
         self.assertFalse(EVALUATOR_CONFIG.has_tools)
 
+    def test_extract_text_and_tool_results_recovers_discarded_tool_output(self):
+        # Regression: a generator step that successfully calls a tool (e.g.
+        # browser_extract_text) but then writes only a short narration as
+        # its final message ("I have the complete article. Let me check the
+        # figure/image details...") previously lost the tool's actual
+        # content entirely -- _extract_text only reads the final assistant
+        # TEXT message, never the separate role="tool" function_result
+        # message carrying what the tool actually returned. Observed live:
+        # a Redis-cache-article extraction step reported "completed" with
+        # that exact narration as its ENTIRE output; zero real page content
+        # (headings, concepts, text) survived into the write-up step or the
+        # evaluator, so the whole task failed with nothing to summarize.
+        result = SimpleNamespace(
+            messages=[
+                SimpleNamespace(role="user", text="extract the page", contents=[]),
+                SimpleNamespace(
+                    role="tool",
+                    text=None,
+                    contents=[
+                        {
+                            "type": "function_result",
+                            "call_id": "call-1",
+                            "result": "# Redis Cache\n\nRedis is used as a cache "
+                            "for frequently accessed data...",
+                        }
+                    ],
+                ),
+                SimpleNamespace(
+                    role="assistant",
+                    text="I have the complete article. Let me check the "
+                    "figure/image details and save the raw extraction.",
+                    contents=[],
+                ),
+            ]
+        )
+
+        combined = _extract_text_and_tool_results(result)
+
+        self.assertIn("I have the complete article", combined)
+        self.assertIn("Redis is used as a cache", combined)
+
+    def test_extract_text_and_tool_results_falls_back_to_text_only(self):
+        # A tool-free turn (e.g. the evaluator, or a generator step that
+        # genuinely needed no tools) must still work exactly as plain
+        # _extract_text did -- no spurious "## Raw tool output" section.
+        result = SimpleNamespace(
+            messages=[
+                SimpleNamespace(role="assistant", text="no tools needed here", contents=[]),
+            ]
+        )
+
+        combined = _extract_text_and_tool_results(result)
+
+        self.assertEqual(combined, "no tools needed here")
+
     def test_planner_and_evaluator_do_not_send_harness_tools(self):
         class RecordingClient(BaseChatClient):
             def __init__(self):
@@ -295,6 +351,108 @@ class ContextManagerTests(unittest.TestCase):
     def test_parse_plan_still_rejects_missing_plan(self):
         with self.assertRaisesRegex(ValueError, "PLAN JSON array"):
             parse_plan("PLAN: no json here")
+
+    def test_parse_plan_recovers_markdown_step_headings_without_plan_sentinel(self):
+        # Regression: a planner response that writes a genuinely
+        # well-structured multi-step plan in markdown, but never emits the
+        # literal "PLAN: [...]" sentinel, previously lost that structure
+        # entirely and fell back to a single degenerate step standing in for
+        # the whole request (observed live: a 4-part task collapsed to one
+        # "Execute request" step that then burned its full step timeout and
+        # produced zero output). Recovery from the headings must preserve
+        # the model's own decomposition instead of discarding it.
+        text = (
+            "# Execution Plan \u2014 VideoBrain Help File + UI Integration\n"
+            "## Objective\n"
+            "Explore the project and write a help file.\n"
+            "## Step-by-step plan\n"
+            "### Step 1 \u2014 Reconnaissance (structure & manifests)\n"
+            "- git status, read package.json and README.\n"
+            "\n"
+            "### Step 2 \u2014 Determine UI delivery model\n"
+            "Check if it is a web app or CLI; inspect routing.\n"
+            "\n"
+            "### Step 3: Author HELP.md\n"
+            "Write the help document covering overview, setup, usage.\n"
+        )
+        plan = parse_plan(text)
+        self.assertEqual(
+            [s.title for s in plan.steps],
+            [
+                "Reconnaissance (structure & manifests)",
+                "Determine UI delivery model",
+                "Author HELP.md",
+            ],
+        )
+        self.assertIn("git status", plan.steps[0].detail)
+
+    def test_parse_plan_prefers_plan_sentinel_over_markdown_headings(self):
+        # If the planner emits BOTH a valid PLAN: sentinel and (coincidentally)
+        # text matching "Step N" headings elsewhere, the structured sentinel
+        # must win -- markdown recovery is a fallback, not a competing source.
+        text = (
+            "### Step 99 \u2014 This heading must be ignored\n"
+            'PLAN: [{"step": 1, "title": "Inspect", "detail": "Read", "tools": []}]'
+        )
+        plan = parse_plan(text)
+        self.assertEqual([s.title for s in plan.steps], ["Inspect"])
+
+    def test_planner_prompt_does_not_mandate_a_step_count_floor(self):
+        # Regression: the prompt previously led with "Break the request into
+        # 2-6 concrete, ordered steps" as its FIRST rule, with "a simple
+        # request can be a single step" only as a weaker secondary caveat.
+        # Observed live: a plain "read this file and summarize it" request
+        # got planned into 4 steps (existence check, byte-for-byte read,
+        # verbatim-fence emission, sha256 self-check-fidelity) -- each step
+        # a full separate model round trip, one of which alone took 58s.
+        # Guard against the "2-6 steps" mandate being reintroduced without
+        # the single-step carve-out stated at least as strongly.
+        prompt = PLANNER_CONFIG.system_prompt
+        self.assertNotRegex(
+            prompt,
+            r"[Bb]reak the request into\s+2-6",
+            "planner prompt must not unconditionally require 2+ steps",
+        )
+        self.assertRegex(
+            prompt,
+            r"single step",
+            "planner prompt must still instruct single-step plans for simple requests",
+        )
+
+    def test_planner_prompt_requires_splitting_fetch_from_analysis(self):
+        # A "fetch substantial external content THEN analyze/summarize it"
+        # request looks like a single simple ask, but the generator's output
+        # is capped per step (GENERATOR_CONFIG.max_output_tokens) -- doing
+        # the fetch and the analysis in one step risks the analysis being
+        # truncated before it's reached. Observed live: a "summarize this
+        # webpage, including implications for X" request got planned as one
+        # step, fetched the article successfully, then got cut off mid-word
+        # with the requested analysis section never written. The prompt
+        # must instruct splitting that combination into two steps without
+        # contradicting the "simple request = single step" rule above (this
+        # split is a token-budget necessity, not an invented verification
+        # step).
+        self.assertRegex(
+            PLANNER_CONFIG.system_prompt,
+            r"split that into\s+at least two steps",
+        )
+
+    def test_planner_prompt_discourages_exhaustive_verbatim_extraction_for_summaries(self):
+        # Follow-up to the split-into-two-steps fix above: splitting alone
+        # was NOT sufficient. Verified live: even with a 2-step plan, step 1
+        # (extraction) itself demanded exhaustive verbatim capture (full
+        # text, lists, code snippets, alt text) that exceeded ONE step's
+        # own output budget, so the extraction was truncated and step 2 had
+        # nothing complete to summarize from -- the task still failed
+        # verification despite the correct step count. The prompt must tell
+        # the planner that an extraction step feeding a summary/analysis
+        # deliverable should ask for condensed structure+substance, not an
+        # exhaustive verbatim dump, unless the user explicitly asked for a
+        # verbatim/exact copy.
+        self.assertRegex(
+            PLANNER_CONFIG.system_prompt,
+            r"condensed enough to fit one step",
+        )
 
     def test_run_planner_stage_retries_until_parse_succeeds(self):
         calls = 0
