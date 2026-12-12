@@ -21,6 +21,9 @@ read_secret LITELLM_API_KEY "${LITELLM_API_KEY_FILE:-/run/secrets/litellm-client
 read_secret CHATBOT_POSTGRES_PASSWORD \
   "${CHATBOT_POSTGRES_PASSWORD_FILE:-/run/secrets/chatbot-postgres-password}"
 
+CHATBOT_DEFAULT_CHAT_MODEL="$(node /app/deploy/production/resolve-default-model.mjs)"
+export CHATBOT_DEFAULT_CHAT_MODEL
+
 POSTGRES_URL="$(node -e '
   const user = encodeURIComponent(process.env.CHATBOT_POSTGRES_USER || "chatbot_app");
   const password = encodeURIComponent(process.env.CHATBOT_POSTGRES_PASSWORD);

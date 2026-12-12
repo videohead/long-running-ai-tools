@@ -105,7 +105,8 @@ The persistent LiteLLM model database contains two independent chat routes:
 
 | Model name | OpenAI-compatible backend |
 | --- | --- |
-| `local/spark-qwen4-35b-a3b-nvfp4-dflash2` | `http://host.docker.internal:8055/v1`, model `serve` |
+| `local/spark-qwen4-35b-a3b-basalt` | `http://host.docker.internal:8055/v1`, model `qwen4-35b-a3b` |
+| `local/spark-qwen4-35b-a3b-nvfp4-dflash2` | `http://host.docker.internal:8056/v1`, model `serve` |
 | `lan/spark-qwen4-35b-a3b-nvfp4` | `http://10.0.0.250:4000/v1`, model `qwen4-35b-a3b-nvfp4` |
 
 The chatbot explicitly allows these aliases in `chatbot/lib/ai/litellm.ts`;

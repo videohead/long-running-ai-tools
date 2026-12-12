@@ -57,12 +57,21 @@ type LitellmState = {
 
 let cache: LitellmState | null = null;
 
+export function getDefaultChatModel(): string {
+  return process.env.CHATBOT_DEFAULT_CHAT_MODEL ?? DEFAULT_CHAT_MODEL;
+}
+
 // Capability overrides for models that LiteLLM serves but the catalog does not
 // list (the local vLLM models).
 const CAPABILITY_OVERRIDES: Record<string, ModelCapabilities> = {
   "gpt-4o": { reasoning: false, tools: true, vision: true },
   "local/spark-qwen3.8-27b": { reasoning: true, tools: true, vision: false },
   "local/spark-qwen4-35b-a3b-nvfp4-dflash2": {
+    reasoning: true,
+    tools: true,
+    vision: false,
+  },
+  "local/spark-qwen4-35b-a3b-basalt": {
     reasoning: true,
     tools: true,
     vision: false,
@@ -78,6 +87,8 @@ const MODEL_NAME_OVERRIDES: Record<string, string> = {
   "local/spark-qwen3.8-27b": "Qwen 3.8 27B (this Spark)",
   "local/spark-qwen4-35b-a3b-nvfp4-dflash2":
     "Qwen 4 35B A3B DFlash2 (this Spark)",
+  "local/spark-qwen4-35b-a3b-basalt":
+    "Qwen 4 35B A3B Basalt (this Spark)",
   "lan/spark-qwen4-35b-a3b-nvfp4": "Qwen 4 35B A3B (LAN Spark)",
 };
 
@@ -287,7 +298,7 @@ async function getLitellmState(): Promise<LitellmState> {
       });
       return cache;
     }
-    const fallbackIds = [DEFAULT_CHAT_MODEL];
+    const fallbackIds = [getDefaultChatModel()];
     logger.error("litellm.state.using_fallback_after_error", {
       error,
       fallbackIds,
@@ -349,5 +360,20 @@ export async function getFirstHealthyModelId(): Promise<string> {
   } catch {
     // Fall through to default
   }
-  return DEFAULT_CHAT_MODEL;
+  return getDefaultChatModel();
+}
+
+/** Keep a tool-capable picker model, otherwise choose an available tool model. */
+export async function getToolOrchestrationModelId(
+  selectedModelId: string
+): Promise<string | undefined> {
+  const state = await getLitellmState();
+  if (state.capabilities[selectedModelId]?.tools) {
+    return selectedModelId;
+  }
+  const defaultModel = getDefaultChatModel();
+  if (state.capabilities[defaultModel]?.tools) {
+    return defaultModel;
+  }
+  return state.models.find((model) => state.capabilities[model.id]?.tools)?.id;
 }

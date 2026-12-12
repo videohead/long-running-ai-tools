@@ -37,9 +37,17 @@ against this database.
 ## Model routing
 
 The chatbot uses LiteLLM directly at `127.0.0.1:4200`, with
-`local/spark-qwen4-35b-a3b-nvfp4-dflash2` as the configured default. Remote
-models in the selector require an explicit selection, which is remembered in
-the browser until changed.
+`local/spark-qwen4-35b-a3b-basalt` as the configured default. At startup, the
+web container compares that exact model ID with LiteLLM's advertised model
+list. If it is absent, the container selects the advertised chat model with
+the lowest combined input and output token cost. Models without price metadata
+sort after priced models. This is a catalog check, not an inference audit. The
+resolved default is returned to the browser so stale model cookies are corrected.
+Tool-capable picker selections remain the conversational and orchestration
+model. If a selected model is marked tool-disabled, the turn uses the resolved
+default when it supports tools, or another advertised tool-capable model. Agent
+Framework tasks do not inherit the picker model; the harness resolves its own
+healthy tool-capable executor.
 Title generation always uses the configured default and falls back to a
 local text title if that request fails. If the default is absent from the
 inventory, the selector does not automatically choose a remote model.

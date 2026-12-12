@@ -36,6 +36,27 @@ def test_delay_is_bounded() -> None:
         )
 
 
+def test_agent_task_message_supports_detailed_delegations() -> None:
+    request = SmokeTaskInput(
+        request_id="detailed-delegation",
+        message="x" * 20_000,
+        workflow="agent_v1",
+        session_id="session-a",
+        subject_id="user-a",
+    )
+
+    assert len(request.message) == 20_000
+
+    with pytest.raises(ValidationError):
+        SmokeTaskInput(
+            request_id="oversized-delegation",
+            message="x" * 20_001,
+            workflow="agent_v1",
+            session_id="session-a",
+            subject_id="user-a",
+        )
+
+
 def test_langgraph_v1_requires_allowlisted_graph_and_subject(monkeypatch) -> None:
     with pytest.raises(ValidationError):
         SmokeTaskInput(

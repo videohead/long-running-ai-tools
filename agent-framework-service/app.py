@@ -1662,14 +1662,15 @@ async def submit_platform_task(
 ) -> PlatformTaskResponse:
     session_id = req.session_id or f"platform-{uuid.uuid4().hex[:12]}"
     correlation_id = req.run_id or uuid.uuid4().hex
-    coordinator = _platform_coordinator(req.model)
+    selected_model = req.model or await resolve_model()
+    coordinator = _platform_coordinator(selected_model)
     try:
         with start_span(
             "agent.platform.submit",
             attributes={
                 "chat.id": session_id,
                 "enduser.id": req.subject_id,
-                "gen_ai.request.model": req.model or "default",
+                "gen_ai.request.model": selected_model,
                 "run.id": correlation_id,
                 "workflow": "agent_v1",
             },
@@ -1680,7 +1681,7 @@ async def submit_platform_task(
                 subject_id=req.subject_id,
                 session_id=session_id,
                 correlation_id=correlation_id,
-                model=req.model,
+                model=selected_model,
             )
     except SessionStoreError as exc:
         raise HTTPException(

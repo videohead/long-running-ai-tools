@@ -1,5 +1,9 @@
 import { auth } from "@/app/(auth)/auth";
-import { getCapabilities, getLitellmModels } from "@/lib/ai/litellm";
+import {
+  getCapabilities,
+  getDefaultChatModel,
+  getLitellmModels,
+} from "@/lib/ai/litellm";
 import { ChatbotError } from "@/lib/errors";
 import { logger } from "@/lib/logger";
 
@@ -31,5 +35,8 @@ export async function GET() {
     userId: session.user.id,
   });
 
-  return Response.json({ capabilities, models }, { headers });
+  return Response.json(
+    { capabilities, defaultModel: getDefaultChatModel(), models },
+    { headers }
+  );
 }

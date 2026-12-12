@@ -16,7 +16,7 @@ services:
       AUTH_TRUST_HOST: "true"
       AUTH_URL: https://videohead.duckdns.org
       CHATBOT_DEPLOYMENT_LABEL: production
-      NEXT_PUBLIC_DEFAULT_CHAT_MODEL: "local/spark-qwen4-35b-a3b-nvfp4-dflash2"
+      NEXT_PUBLIC_DEFAULT_CHAT_MODEL: "local/spark-qwen4-35b-a3b-basalt"
       CHATBOT_MEMORY_ENABLED: "true"
       CHATBOT_MEMORY_MIN_CONTENT_CHARS: "500"
       CHATBOT_LOG_BODIES: "false"

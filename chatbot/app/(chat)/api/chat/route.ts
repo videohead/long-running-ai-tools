@@ -20,8 +20,10 @@ import { entitlementsByUserType } from "@/lib/ai/entitlements";
 import {
   getAllowedModelIds,
   getCapabilities,
+  getDefaultChatModel,
   getModelAvailability,
   getModelConfig,
+  getToolOrchestrationModelId,
 } from "@/lib/ai/litellm";
 import { resolveAvailableModelId } from "@/lib/ai/models";
 import { type RequestHints, systemPrompt } from "@/lib/ai/prompts";
@@ -187,9 +189,10 @@ export async function POST(request: Request) {
     }
 
     const allowedModelIds = await getAllowedModelIds();
-    const chatModel = resolveAvailableModelId(
+    let chatModel = resolveAvailableModelId(
       selectedChatModel,
-      Array.from(allowedModelIds)
+      Array.from(allowedModelIds),
+      getDefaultChatModel()
     );
 
     await checkIpRateLimit(ipAddress(request));
@@ -302,9 +305,18 @@ export async function POST(request: Request) {
       });
     }
 
-    const modelConfig = await getModelConfig(chatModel as string);
+    let modelConfig = await getModelConfig(chatModel as string);
     const modelCapabilities = await getCapabilities();
-    const capabilities = modelCapabilities[chatModel as string];
+    let capabilities = modelCapabilities[chatModel as string];
+    const selectedTurnModel = chatModel;
+    if (capabilities?.tools !== true) {
+      const orchestrationModel = await getToolOrchestrationModelId(chatModel);
+      if (orchestrationModel) {
+        chatModel = orchestrationModel;
+        modelConfig = await getModelConfig(chatModel);
+        capabilities = modelCapabilities[chatModel];
+      }
+    }
     const isReasoningModel = capabilities?.reasoning === true;
     const supportsTools = capabilities?.tools === true;
     const platformOperator = new Set(
@@ -331,6 +343,7 @@ export async function POST(request: Request) {
       modelMessageCount: modelMessages.length,
       requestedModel: selectedChatModel,
       resolvedModel: chatModel,
+      selectedTurnModel,
       supportsTools,
       userId: session.user.id,
     });
@@ -483,7 +496,7 @@ export async function POST(request: Request) {
             id,
             session.user.id,
             runId,
-            chatModel,
+            undefined,
             (update) => {
               dataStream.write({
                 data: {

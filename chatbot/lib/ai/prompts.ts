@@ -94,7 +94,7 @@ export const systemPrompt = ({
 
   if (!supportsTools) {
     return `You are a helpful assistant. Keep responses concise and direct.
-This model has no active tools in this chat. Do not call tools, invent tool outputs, or claim you accessed host files. For host filesystem or implementation requests, explain that the selected model has tools disabled and recommend Qwen 4 35B A3B DFlash2 or Qwen 3.8 27B. This does not imply a gateway outage or a filesystem permission error.
+This model has no active tools in this chat. Do not call tools, invent tool outputs, or claim you accessed host files. For host filesystem or implementation requests, explain that the selected model has tools disabled and recommend Qwen 4 35B A3B Basalt or another tool-capable model. This does not imply a gateway outage or a filesystem permission error.
 \n${requestPrompt}`;
   }
 

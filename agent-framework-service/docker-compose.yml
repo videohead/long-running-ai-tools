@@ -11,7 +11,7 @@ services:
       - ../litellm/.env
     environment:
       OPENAI_BASE_URL: "http://127.0.0.1:4200/v1"
-      OPENAI_MODEL: "local/spark-qwen4-35b-a3b-nvfp4-dflash2"
+      OPENAI_MODEL: "local/spark-qwen4-35b-a3b-basalt"
       # Use the Ubuntu controller directly, not the harness's own MCP bridge.
       MCP_URL: "http://127.0.0.1:8001/mcp"
       # Browser mesh peer (headless Chromium), mounted as a second MCP tool so

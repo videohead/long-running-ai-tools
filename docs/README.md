@@ -13,6 +13,7 @@ not owned by any single service directory.
 | [project-context-memory.md](project-context-memory.md) | Deterministic project profiles, durable task context, scoped pgvector memory, freshness/purge policy, and trace fields |
 | [dependencies.md](dependencies.md) | Service dependency graph, startup order, and container states across the stack |
 | [model-probe.md](model-probe.md) | Model capability probing (the chatbot's `/api/models/probe` route + `lib/ai/model-probe.ts`) |
+| [harness-invocation-budget.md](harness-invocation-budget.md) | **Open issue.** Unconfigured inner function-invocation budget, its silent fallback answer, and progress-log poisoning in the MAF harness loop |
 
 Service-scoped docs stay with their service: chatbot keeps `README.md`,
 `DEPLOYMENT.md`, `docs/operations.md`; agent-framework keeps `README.md` /

@@ -131,6 +131,17 @@ If port conflicts occur:
 3. If it's a host process: **this is a misconfiguration** — the service should be in Docker
 4. Update port in `.env` if needed: `PORT=XXXXX`
 
+### Run stops with "Function invocation limit reached before a final answer could be produced"
+
+**Known open issue** — the service does not configure the inner per-run
+function-invocation budget, so it defaults to 40 model roundtrips. Exhausting it
+produces no log line and no exception: the library substitutes a fixed sentence
+as the answer, which the harness loop then replays as its progress context.
+Raising `MAX_RUN_ITERATIONS` does not help, since that tunes the outer loop.
+
+Full diagnosis, evidence, and follow-up actions:
+[→ `docs/harness-invocation-budget.md`](../../../docs/harness-invocation-budget.md)
+
 ## Logs
 
 View real-time logs:

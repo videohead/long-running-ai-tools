@@ -158,7 +158,15 @@ class TaskGatewayClient:
                 headers=self._headers(subject_id),
                 json=payload,
             )
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            detail = response.text.strip()[:1000]
+            raise httpx.HTTPStatusError(
+                f"Task gateway returned HTTP {response.status_code}: {detail}",
+                request=exc.request,
+                response=exc.response,
+            ) from exc
         return response.json()
 
     async def get(self, *, subject_id: str, platform_task_id: str) -> dict[str, Any]:

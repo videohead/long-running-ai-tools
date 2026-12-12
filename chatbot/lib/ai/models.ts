@@ -7,9 +7,10 @@
 
 export const DEFAULT_CHAT_MODEL =
   process.env.NEXT_PUBLIC_DEFAULT_CHAT_MODEL ??
-  "local/spark-qwen4-35b-a3b-nvfp4-dflash2";
+  "local/spark-qwen4-35b-a3b-basalt";
 
 const RETIRED_MODEL_ALIASES = new Set([
+  "local/spark-qwen4-35b-a3b-nvfp4-dflash2",
   "local/spark-qwen3.8-flash-next",
   "local/spark-qwen3.8-27b",
   "local/qwen3.8-27b-nvfp4",
@@ -28,7 +29,7 @@ export const titleModel = {
   description: "Fast model for title generation",
   gatewayOrder: [] as string[],
   id: DEFAULT_CHAT_MODEL,
-  name: "Qwen 4 35B DFlash2",
+  name: "Qwen 4 35B Basalt",
   provider: getModelProvider(DEFAULT_CHAT_MODEL),
 };
 
@@ -49,16 +50,17 @@ export type ChatModel = {
 
 export function resolveAvailableModelId(
   selectedModelId: string,
-  availableModelIds: string[]
+  availableModelIds: string[],
+  defaultModelId = DEFAULT_CHAT_MODEL
 ): string {
   if (RETIRED_MODEL_ALIASES.has(selectedModelId)) {
-    return DEFAULT_CHAT_MODEL;
+    return defaultModelId;
   }
   if (availableModelIds.includes(selectedModelId)) {
     return selectedModelId;
   }
-  return availableModelIds.includes(DEFAULT_CHAT_MODEL)
-    ? DEFAULT_CHAT_MODEL
+  return availableModelIds.includes(defaultModelId)
+    ? defaultModelId
     : selectedModelId;
 }
 
@@ -67,9 +69,9 @@ export function resolveAvailableModelId(
 // always comes from LiteLLM at runtime.
 export const chatModels: ChatModel[] = [
   {
-    description: "Qwen 4 35B A3B NVFP4 with DFlash2 served through LiteLLM",
+    description: "Qwen 4 35B A3B served by Basalt through LiteLLM",
     id: DEFAULT_CHAT_MODEL,
-    name: "Qwen 4 35B A3B DFlash2",
+    name: "Qwen 4 35B A3B Basalt",
     provider: getModelProvider(DEFAULT_CHAT_MODEL),
   },
 ];

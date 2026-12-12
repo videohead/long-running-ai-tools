@@ -606,7 +606,12 @@ export async function callAgentFrameworkPlatformTask(
     signal: AbortSignal.timeout(180_000),
   });
   if (!submitResponse.ok) {
-    throw new Error(`Platform task submission failed with HTTP ${submitResponse.status}`);
+    const responseText = (await submitResponse.text()).trim().slice(0, 1000);
+    throw new Error(
+      `Platform task submission failed with HTTP ${submitResponse.status}${
+        responseText ? `: ${responseText}` : ""
+      }`
+    );
   }
   let state = platformTaskSchema.parse(await submitResponse.json());
   const startedAt = Date.now();

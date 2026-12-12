@@ -315,6 +315,35 @@ test("parses a platform response whose step_status is an empty object", async ()
   }
 });
 
+test("platform submission errors retain the upstream detail", async () => {
+  const fetch = mock.method(globalThis, "fetch", () =>
+    Promise.resolve(
+      Response.json(
+        {
+          detail: {
+            error: "task_gateway_unavailable",
+            message: "Task gateway returned HTTP 422: message too long",
+          },
+        },
+        { status: 503 }
+      )
+    )
+  );
+  try {
+    await assert.rejects(
+      callAgentFrameworkPlatformTask(
+        "Implement",
+        "platform-session",
+        "user-a",
+        "platform-run"
+      ),
+      /HTTP 503.*HTTP 422.*message too long/
+    );
+  } finally {
+    fetch.mock.restore();
+  }
+});
+
 test("reports an active conversation as busy, not an outage", async () => {
   process.env.CHATBOT_BUSY_SESSION_WATCH_TIMEOUT_MS = "0";
   const fetch = mock.method(globalThis, "fetch", () =>

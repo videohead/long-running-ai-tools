@@ -1,7 +1,7 @@
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { customProvider } from "ai";
 import { isTestEnvironment } from "../constants";
-import { DEFAULT_CHAT_MODEL } from "./models";
+import { getDefaultChatModel } from "./litellm";
 
 const LITELLM_BASE_URL =
   process.env.LITELLM_BASE_URL ?? "http://litellm:4000/v1";
@@ -97,5 +97,5 @@ export function getTitleModel() {
   if (isTestEnvironment && myProvider) {
     return myProvider.languageModel("title-model");
   }
-  return litellm.chatModel(DEFAULT_CHAT_MODEL);
+  return litellm.chatModel(getDefaultChatModel());
 }

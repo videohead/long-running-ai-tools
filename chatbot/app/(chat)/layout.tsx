@@ -7,7 +7,7 @@ import { DataStreamProvider } from "@/components/chat/data-stream-provider";
 import { ChatShell } from "@/components/chat/shell";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
 import { ActiveChatProvider } from "@/hooks/use-active-chat";
-import { DEFAULT_CHAT_MODEL } from "@/lib/ai/models";
+import { getDefaultChatModel } from "@/lib/ai/litellm";
 import { auth } from "../(auth)/auth";
 
 export default function Layout({ children }: { children: React.ReactNode }) {
@@ -30,7 +30,7 @@ async function SidebarShell({ children }: { children: React.ReactNode }) {
   const [session, cookieStore] = await Promise.all([auth(), cookies()]);
   const isCollapsed = cookieStore.get("sidebar_state")?.value !== "true";
   const storedChatModel = cookieStore.get("chat-model")?.value;
-  let initialChatModel = DEFAULT_CHAT_MODEL;
+  let initialChatModel = getDefaultChatModel();
   if (storedChatModel) {
     try {
       initialChatModel = decodeURIComponent(storedChatModel);

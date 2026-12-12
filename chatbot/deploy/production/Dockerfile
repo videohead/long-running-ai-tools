@@ -39,6 +39,7 @@ COPY --from=builder --chown=node:node /app/.next/standalone ./
 COPY --from=builder --chown=node:node /app/.next/static ./.next/static
 COPY --from=builder --chown=node:node /app/public ./public
 COPY --from=builder --chown=node:node /app/model-catalog.json ./model-catalog.json
+COPY --chown=root:root deploy/production/resolve-default-model.mjs /app/deploy/production/resolve-default-model.mjs
 COPY --chown=root:root deploy/production/entrypoint.sh /usr/local/bin/chatbot-entrypoint
 RUN chmod 0755 /usr/local/bin/chatbot-entrypoint
 

@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
-import { getCapabilities, getLitellmModels } from "../../lib/ai/litellm";
+import {
+  getCapabilities,
+  getLitellmModels,
+  getToolOrchestrationModelId,
+} from "../../lib/ai/litellm";
 import { systemPrompt } from "../../lib/ai/prompts";
 
 test("enables verified local Qwen 4 function calls", async () => {
@@ -81,4 +85,11 @@ test("tool-disabled models are not instructed to use unavailable tools", () => {
   assert.match(prompt, /no active tools/);
   assert.match(prompt, /Do not call tools/);
   assert.doesNotMatch(prompt, /delegateToAgentFramework|call execute_command/);
+});
+
+test("tool-disabled selections use an available tool-capable model", async () => {
+  assert.equal(
+    await getToolOrchestrationModelId("unknown/tool-disabled-model"),
+    "nvidia/qwen/qwen3.8-flash-next"
+  );
 });

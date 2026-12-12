@@ -31,7 +31,7 @@ class RetrievalEvidence(BaseModel):
 
 class SmokeTaskInput(BaseModel):
     request_id: str = Field(min_length=1, max_length=128)
-    message: str = Field(min_length=1, max_length=4096)
+    message: str = Field(min_length=1, max_length=20_000)
     workflow: Literal["agent_v1", "langgraph_v1", "normalize_v1"] = "normalize_v1"
     graph_name: GraphName | None = None
     session_id: str | None = Field(default=None, min_length=1, max_length=128)

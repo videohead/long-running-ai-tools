@@ -788,7 +788,8 @@ function PureModelSelectorCompact({
   const resolvedModelId = dynamicModels
     ? resolveAvailableModelId(
         selectedModelId,
-        dynamicModels.map((model) => model.id)
+        dynamicModels.map((model) => model.id),
+        modelsData?.defaultModel
       )
     : selectedModelId;
   const selectedModel = activeModels.find(
