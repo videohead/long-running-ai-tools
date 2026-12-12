@@ -58,7 +58,9 @@ services:
       - .env.local
     environment:
       GATEWAY_DATABASE_URL: postgresql://task_gateway_app:${GATEWAY_POSTGRES_PASSWORD}@127.0.0.1:15437/task_gateway?sslmode=disable
-      TASK_GATEWAY_FAULT_INJECTION: "true"
+      # Caller-supplied admission stalls stay off by default. The failure
+      # matrix layers compose.fault-injection.yaml when it needs them.
+      TASK_GATEWAY_FAULT_INJECTION: "false"
       TASK_PLATFORM_LOG_LEVEL: INFO
     depends_on:
       gateway-postgres:

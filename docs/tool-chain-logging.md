@@ -134,7 +134,7 @@ Run progress is queryable while a run is active via
 | `AI_NoSuchToolError`, empty available-tools list | The resolved model's `supportsTools` is false or `activeTools` is empty. The chatbot only exposes UI tools plus `delegateToAgentFramework`; check `chat.post.model_ready` |
 | HTTP 409 from the harness | That session already has an active run (`agent run already active` / `agent_framework.delegate.busy`). Wait for it; do not retry |
 | HTTP 200 with `status: "incomplete"` | The run hit its iteration/time budget. Inspect `pending_tasks` and the embedded status report; do not claim success. Re-POST `/chat` with the same `session_id` to resume |
-| 401 from an MCP server (browser-mcp :8010, agent-framework-mcp :8642) | Bearer key missing or stale. The MCP mesh shares `MCP_BRIDGE_API_KEY` from the `agent-framework-service_agent-framework-mcp-secrets` volume; check it is mounted and current |
+| 401 from an MCP server (ubuntu-mcp :8001, browser-mcp :8010, agent-framework-mcp :8642) | Bearer key missing or stale. The MCP mesh shares `MCP_BRIDGE_API_KEY` from `agent-framework-service/.env.mcp-bridge`; check it is bind-mounted at `/run/secrets/mcp-bridge-env` and current |
 | MCP `Session not found` | The streamable-HTTP session expired; the client must reinitialize |
 | LiteLLM `BadRequestError` | Malformed request or unsupported parameter for the target model |
 | LiteLLM `ContextWindowExceededError` | Prompt plus history exceeded the model's context window |

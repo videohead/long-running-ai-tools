@@ -208,9 +208,10 @@ This is the existing bridge relevant to Options B/C above.
 
 - **Auth postgres rename** to `agent-state-db` (broader role) — pending, needs
   coordinated compose/config edits + sudo.
-- **ubuntu-mcp-server auth** — sets `MCP_BRIDGE_API_KEY_FILE` but does not mount
-  the shared secret volume, so it currently runs without enforcing bearer auth.
-  Mount `agent-framework-service_agent-framework-mcp-secrets` into it to gate it.
+- ~~**ubuntu-mcp-server auth**~~ — resolved 2026-12-12. The server now loads the
+  shared key via `MCP_BRIDGE_ENV_FILE` and enforces `BearerAuthMiddleware` on
+  `/mcp`, failing closed when the key file is absent. `/health` and `/policy`
+  stay public so `scripts/stack doctor` can probe liveness without the key.
 
 ## Completed milestones
 
@@ -239,23 +240,46 @@ This is the existing bridge relevant to Options B/C above.
 
 ## MCP bridge key (shared secret)
 
-The MCP mesh authenticates with a single bearer key, `MCP_BRIDGE_API_KEY`, generated once by `agent-framework-service/mcp_secret_init.py` (`secrets.token_hex(32)`) and stored in the shared Docker volume `agent-framework-service_agent-framework-mcp-secrets` at `/run/mcp-bridge/.env` (mode 600, uid 1001:1005).
+The MCP mesh authenticates with a single bearer key, `MCP_BRIDGE_API_KEY`,
+generated on the host by `agent-framework-service/scripts/init-env.sh`
+(`openssl rand -hex 32`) and stored at
+`agent-framework-service/.env.mcp-bridge` (mode 600). `scripts/stack start`
+runs the script, which preserves any existing key so restarts never invalidate
+configured MCP clients.
 
-Consumers that mount that volume and read the key: `agent-framework` (harness), `agent-framework-mcp` (bridge), `browser-mcp`. NOTE: `ubuntu-mcp-server` sets `MCP_BRIDGE_API_KEY_FILE=/run/mcp-bridge/.env` but does NOT mount the volume — its key is effectively unset; mount the volume if it should enforce auth.
+Every consumer bind-mounts that file read-only at `/run/secrets/mcp-bridge-env`
+and reads it through `MCP_BRIDGE_ENV_FILE`: `agent-framework` (harness),
+`agent-framework-mcp` (bridge), `browser-mcp`, and `ubuntu-mcp-server`. All
+three MCP servers fail closed if the key is missing or malformed.
+
+This replaced an earlier design that kept the key in a Docker volume
+provisioned by a root one-shot container. The host file removes the privileged
+container, removes a cross-project volume dependency, and makes the key
+readable without entering a container.
 
 ### Why rotate
 The previous key (prefix `d9f5339b78e…`) was hard-coded in `chatbot/compose.yaml` (now removed) and is therefore compromised. Rotate it.
 
 ### How to rotate (all consumers read the same file, so write once + restart)
 ```bash
-# 1. Write a fresh key into the shared volume (one command):
-docker run --rm -v agent-framework-service_agent-framework-mcp-secrets:/run/mcp-bridge \
-  alpine sh -c 'umask 077 && echo "MCP_BRIDGE_API_KEY=$(head -c32 /dev/urandom | od -An -tx1 | tr -d " \n")" > /run/mcp-bridge/.env'
+cd /opt/core-services/agent-framework-service
+
+# 1. Discard the current key and generate a fresh one.
+rm -f .env.mcp-bridge
+./scripts/init-env.sh
 
 # 2. Restart every consumer so they reload the key:
-docker restart agent-framework agent-framework-mcp browser-mcp
+docker restart agent-framework agent-framework-mcp browser-mcp ubuntu-mcp-server
 
-# 3. Verify auth still works (initialize should return a session, not 401):
-#    get the new key, then POST /mcp initialize against browser-mcp :8010 and agent-framework-mcp :8642.
+# 3. Verify auth (initialize should return 200 with the key, 401 without):
+KEY=$(sed -n 's/^MCP_BRIDGE_API_KEY=//p' .env.mcp-bridge)
+for port in 8001 8010 8642; do
+  curl -s -o /dev/null -w "$port auth=%{http_code}\n" \
+    -X POST "http://127.0.0.1:$port/mcp" \
+    -H "Authorization: Bearer $KEY" \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"rotate-check","version":"1"}}}'
+done
 ```
 Any MCP client that authenticates to these servers with the old key (e.g. VS Code Copilot Chat MCP config) must be updated to the new key.

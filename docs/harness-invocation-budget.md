@@ -1,206 +1,280 @@
-# Harness function-invocation budget: unconfigured, unlogged, and self-poisoning
+# Harness tool-call budget: the "function invocation limit" failure
 
-**Status:** open, needs follow-up. Diagnosed 2026-12-12 from a live report; no
-code or service changes made (the harness was in use at the time).
-
-**Symptom reported by the caller:**
+**Status:** fixed in code 2026-12-12. Requires a rebuild to take effect (see
+[Deploying](#deploying)). Diagnosed from a live report:
 
 > Reason stopped: The harness reached its function invocation limit; one deep-read step also timed out.
 
-**Severity:** medium-high. Runs burn their full wall-clock budget (up to 30 min)
-and return a status stub instead of the requested work. There is no log line or
-trace event for the triggering condition, so this fails silently from an
-operator's point of view.
+If you are seeing that message **now**, jump to [Runbook](#runbook).
 
-## Summary
+## What this is
 
-Three separate defects compound here:
+`agent-framework-core` (1.17.0) enforces **two independent budgets**, and they
+are easy to confuse. Almost every wasted hour on this issue came from tuning the
+wrong one.
 
-1. We configure the *outer* harness loop budget but never the *inner* per-run
-   function-invocation budget, so the inner budget sits at the library default
-   of 40 model roundtrips.
-2. When that inner budget is exhausted, Agent Framework does not raise — it
-   substitutes a fixed fallback sentence as the assistant's answer.
-3. The harness loop then records that fallback sentence as its progress entry
-   and injects it as the next iteration's context, so every remaining outer
-   iteration restarts with no carried-forward progress.
+| | Outer loop | Inner tool-call loop |
+|---|---|---|
+| Bounds | How many times the agent is **re-run** while todos remain | How many **model roundtrips** one run may make |
+| Our setting | `MAX_RUN_ITERATIONS` (8), `GENERATOR_MAX_ITERATIONS` (12) | `HARNESS_MAX_FUNCTION_ITERATIONS` (40) |
+| Library knob | `loop_max_iterations` | `function_invocation_configuration["max_iterations"]` |
+| Enforced in | `agent_framework/_harness/_loop.py` | `agent_framework/_tools.py` |
+| On exhaustion | Loop stops; todos may remain | One final no-tools call; if empty, a **fixed sentence becomes the answer** |
 
-None of the three emits a log line or trace event.
+**Raising `MAX_RUN_ITERATIONS` does not help with an inner-budget stall.** It was
+in fact raised from 3 to 8 for exactly this symptom, which only increased the
+number of wasted iterations.
 
-## Evidence
+## Root cause
 
-### 1. Two budgets, only one configured
+Three defects compounded. All three are addressed below.
 
-The service sets `loop_max_iterations` in both the chat harness and the
-pipeline generator stage:
+**1. The inner budget was never configured.** Nothing in `/opt/core-services`
+populated `function_invocation_configuration`, so the ceiling came from
+`agent_framework/_tools.py:107` — `DEFAULT_MAX_ITERATIONS = 40` — a library
+constant that can move on a version bump without any change on our side.
 
-- [app.py](core-services/agent-framework-service/app.py#L782) —
-  `loop_max_iterations=MAX_RUN_ITERATIONS` (`MAX_RUN_ITERATIONS` default `8`,
-  [app.py](core-services/agent-framework-service/app.py#L168))
-- [pipeline.py](core-services/agent-framework-service/pipeline.py#L500) —
-  `loop_max_iterations=config.max_iterations` (`GENERATOR_MAX_ITERATIONS`
-  default `12`, [pipeline.py](core-services/agent-framework-service/pipeline.py#L177))
-
-Inside the library, that value reaches only the harness loop, which caps the
-number of *agent runs*:
+**2. Exhaustion produced a convincing fake answer.** Exhausting the budget does
+not raise. The library asks for one final response with tools disabled, and if
+that comes back empty it substitutes a fixed sentence
+(`_tools.py:109`, injected at `_tools.py:2023-2043`):
 
 ```
-agent_framework/_harness/_agent.py:348   loop_max_iterations: int | None = DEFAULT_MAX_ITERATIONS
-agent_framework/_harness/_agent.py:666       max_iterations=loop_max_iterations   # -> _harness/_loop.py
-agent_framework/_harness/_loop.py:756        if self.max_iterations is not None and work_iterations >= self.max_iterations
+Function invocation limit reached before a final answer could be produced.
 ```
 
-The function-invocation budget is a *different* knob, read from the chat
-client's `function_invocation_configuration` and defaulting to 40:
+It arrives with **`finish_reason == "stop"`** and non-empty text, so it
+satisfied every completion test the service had. A run that did no work could be
+reported as `completed` with that apology as its entire output.
 
-```
-agent_framework/_tools.py:107            DEFAULT_MAX_ITERATIONS: Final[int] = 40
-agent_framework/_tools.py:1346           - ``max_iterations``: Limits the number of **LLM roundtrips** (iterations).
-agent_framework/_tools.py:1370           ``max_iterations`` caps the number of model round-trips regardless of how ...
-agent_framework/_tools.py:3263           max_iterations = self.function_invocation_configuration.get("max_iterations", DEFAULT_MAX_ITERATIONS)
-```
-
-A repo-wide search confirms we never set it:
-
-```bash
-rg -n -g '*.py' "function_invocation_configuration|max_function_calls" /opt/core-services
-# (no matches)
-```
-
-So the effective per-run ceiling is 40 roundtrips, chosen by the library, not
-by us — and it is invisible in our config surface.
-
-### 2. Exhaustion is silent and produces a fake answer
-
-When the budget runs out the library injects fixed text instead of raising:
-
-```
-agent_framework/_tools.py:109    _FUNCTION_INVOCATION_LIMIT_FALLBACK_TEXT: Final[str] = (
-                                     "Function invocation limit reached before a final answer could be produced."
-                                 )
-agent_framework/_tools.py:2030   fallback_content = Content.from_text(_FUNCTION_INVOCATION_LIMIT_FALLBACK_TEXT)
-agent_framework/_tools.py:2043   contents=[Content.from_text(_FUNCTION_INVOCATION_LIMIT_FALLBACK_TEXT)]
-```
-
-That sentence then flows through
-[`run_outcome`](core-services/agent-framework-service/app.py#L1329) as if it
-were a real assistant answer. Because it is non-empty and todos remain,
-`stop_reason` becomes "stopped with N of M tracked tasks unfinished" and the
-sentence is printed under "Last agent note" by
-[`_build_status_report`](core-services/agent-framework-service/app.py#L1295).
-The caller's quoted message is this path.
-
-Container logs confirm the silence — filtering 32k log lines for the condition
-returns nothing:
-
-```bash
-docker logs --tail 400 agent-framework 2>&1 \
-  | grep -iE "timeout|timed out|iteration|limit|error|exceed|finish_reason|incomplete"
-# (no output)
-```
-
-### 3. The fallback text poisons the loop's progress log
-
-The loop's default `record_feedback` records the iteration's response text, and
-that log is injected into the next iteration as a user message:
-
-```
-agent_framework/_harness/_loop.py:304    ... the iteration's response text (``last_result.text``) is recorded instead.
-agent_framework/_harness/_loop.py:309    the next iteration's input as a single ``user`` message ("Progress so far: ...")
-agent_framework/_harness/_loop.py:803    return Message(role="user", contents=[f"Progress so far:\n{body}"])
-```
-
-Since the response text *is* the fallback sentence, the next iteration receives:
+**3. The fallback poisoned the loop's context.** The loop's default feedback
+recorder captures the response text (`_loop.py:304`) and injects the progress log
+as the next iteration's input (`_loop.py:309`, rendered at `_loop.py:803`), so
+each remaining iteration restarted from:
 
 ```
 Progress so far:
 - Function invocation limit reached before a final answer could be produced.
 ```
 
-Observed in stored sessions under
-`/opt/core-services/agent-framework-service/data/sessions/`:
+Observed in `data/sessions/55c7bd1e-480d-4e93-8626-2131ef0aa538.json`: 6 fallback
+occurrences, 5 replayed as progress context, 79 tool-call groups, no verifiable
+progress. Also present in `0b1d0b90-6f3c-41cb-a68c-12087eade694.json` (4).
 
-| Session | Fallback occurrences | Injected as "Progress so far" | Tool-call groups |
-|---|---|---|---|
-| `55c7bd1e-480d-4e93-8626-2131ef0aa538` | 6 | 5 | 79 groups, max index 96 |
-| `0b1d0b90-6f3c-41cb-a68c-12087eade694` | 4 | — | — |
+**The deep-read timeout is the same wound.** The primary MCP tool allows
+`request_timeout=300` (app.py), and the library retries up to
+`DEFAULT_MAX_CONSECUTIVE_ERRORS_PER_REQUEST = 3` (`_tools.py:106`). Each retry
+spends roundtrips from the same 40, so one slow read can absorb a large share of
+the budget before real work starts — which is why both failures were reported
+together.
 
-The 55c7bd1e session shows the loop re-entering five times with the fallback
-sentence as its only carried context, accumulating 79 tool-call groups while
-making no verifiable progress. Both sessions are pre-existing (2026-11-30 and
-2026-12-01), so this is reproducible rather than a one-off.
+### Correction to the first diagnosis
 
-### 4. The deep-read timeout feeds the same budget
-
-The primary MCP tool allows a 300s per-request timeout:
-
-- [app.py](core-services/agent-framework-service/app.py#L873) —
-  `request_timeout=300` (agent-framework-mcp)
-- [app.py](core-services/agent-framework-service/app.py#L886) —
-  `request_timeout=120` (browser-mcp)
-
-A read that exceeds 300s surfaces as a tool exception, and the library retries
-up to its consecutive-error ceiling:
+An earlier version of this document claimed the condition produced **no log
+line**. That was wrong, and the error is worth recording: the first check used
+`docker logs --tail 400`, which only covered recent health polls. The library
+*does* log it at INFO on the `agent_framework` logger:
 
 ```
-agent_framework/_tools.py:106    DEFAULT_MAX_CONSECUTIVE_ERRORS_PER_REQUEST: Final[int] = 3
+Maximum iterations reached (40). Requesting final response without tools.
 ```
 
-Each retry consumes roundtrips from the same 40-roundtrip budget, and the
-generator's `max_seconds=1800`
-([pipeline.py](core-services/agent-framework-service/pipeline.py#L178)) leaves
-room for several 300s stalls. So one slow deep read can plausibly consume a
-large share of the budget before the real work starts — which matches the
-caller's report of both failures appearing together.
+A full-history search found **12 occurrences on 2026-12-12 alone**, including a
+cluster of 5 between 16:44 and 16:57 — all reporting `(40)`, confirming the
+library default was the ceiling in force. The real problem was never total
+silence; it was that the line sits among ~25k `httpx` lines, says nothing about
+our configuration, and never reached the trace stream or the user-facing report.
+**Search the full log, not the tail, before concluding something is unlogged.**
 
-## Why this was not caught
+## The fix
 
-`MAX_RUN_ITERATIONS` carries a comment explaining it was raised from 3 to 8
-precisely because runs were "stopping with pending todos and returning a
-partial status stub." That change tuned the outer loop, but the inner
-40-roundtrip ceiling was never the knob being adjusted, so raising the outer
-budget increased the number of poisoned iterations rather than fixing the stall.
-`test_app.py` asserts the outer call count
-([test_app.py](core-services/agent-framework-service/test_app.py#L219)) and has
-no coverage for inner-budget exhaustion.
+**Behavior-neutral by default.** `HARNESS_MAX_FUNCTION_ITERATIONS` defaults to
+the same 40 the library would have used. The point is to make the ceiling
+explicit, tunable, and *reportable* — not to silently change throughput.
 
-## Follow-up actions
+1. **Explicit budget**, defined in [pipeline.py](core-services/agent-framework-service/pipeline.py)
+   and applied by `apply_function_invocation_budget` at the single
+   client-construction chokepoint `build_client` in [app.py](core-services/agent-framework-service/app.py),
+   so the harness, all three pipeline stages, and the task runner share one
+   configured ceiling. Optional `HARNESS_MAX_FUNCTION_CALLS` caps total tool
+   executions for cost control.
+2. **Classified, not echoed.** `is_invocation_limit_text` matches the library's
+   own constant (imported, with a literal fallback so a rename cannot break
+   startup). `run_outcome` now reports `finish_reason="invocation_limit"`,
+   refuses to mark such a run `completed`, emits an `invocation_limit` trace
+   event plus a `WARNING`, and **drops the apology sentence** instead of printing
+   it as the agent's note.
+3. **Loop stops instead of replaying.** `stop_on_invocation_limit` wraps the
+   `should_continue` predicate in both the harness and the pipeline stages. The
+   loop breaks before building the next iteration's input, which is precisely
+   what prevents the "Progress so far" poisoning.
+4. **Generator stage flags it.** The live path is the three-stage pipeline, so
+   the generator replaces the apology with a `[HARNESS NOTICE: ...]` marker,
+   following the existing `finish_reason == "length"` precedent, while keeping
+   any real tool output collected before the stall.
+5. **Budget shown in the report.** `_build_status_report` now prints
+   `tool-call budget: N roundtrips per iteration` alongside the loop budget.
 
-Ordered by value. None of these have been applied.
+### Tests
 
-1. **Make the inner budget explicit and observable.** Set
-   `function_invocation_configuration["max_iterations"]` (and consider
-   `max_function_calls`) from a named env var alongside `MAX_RUN_ITERATIONS`, so
-   the ceiling is a host policy decision rather than a library default. Include
-   it in the `loop budget:` line of `_build_status_report`.
-2. **Detect the fallback sentence and classify it.** `run_outcome` should treat
-   `_FUNCTION_INVOCATION_LIMIT_FALLBACK_TEXT` as a distinct non-answer, set a
-   dedicated `stop_reason` and `finish_reason` (e.g. `invocation_limit`), and
-   emit a `trace_event` so the condition is greppable in logs. Match on the
-   library constant, not a hand-copied string.
-3. **Stop the progress-log poisoning.** Supply an explicit `record_feedback`
-   that returns a terse summary (the library docs recommend this for production
-   loops) and skips recording when the run produced only the fallback text. If
-   the fallback is detected, the loop should break rather than spend remaining
-   iterations.
-4. **Bound deep reads below the budget.** Reconsider the 300s MCP
-   `request_timeout` relative to the roundtrip budget, or give read-type tools a
-   shorter timeout so a single stall cannot absorb a large share of the run.
-5. **Add regression coverage** for inner-budget exhaustion: assert the stop
-   reason, the trace event, and that the fallback text never reaches the
-   progress log.
+Added to [test_app.py](core-services/agent-framework-service/test_app.py) and
+[test_redesign.py](core-services/agent-framework-service/test_redesign.py):
 
-## Verification commands (read-only)
+- the fallback is not a completed run, and its text never reaches the response
+- `is_invocation_limit_text` matches the sentence (and whitespace variants) only
+- the loop stops on exhaustion and delegates otherwise
+- `build_client` actually pins the budget
+- `run_pipeline` emits the generator notice and does not report `completed`
+
+Run them (no running service required):
 
 ```bash
-# Confirm the inner budget is still unconfigured
-rg -n -g '*.py' "function_invocation_configuration|max_function_calls" /opt/core-services
-
-# Library defaults in the running container
-docker exec agent-framework sh -lc \
-  'grep -n "DEFAULT_MAX_ITERATIONS\|invocation limit" /usr/local/lib/python3.12/site-packages/agent_framework/_tools.py'
-
-# Affected sessions
-grep -lc "Function invocation limit reached" \
-  /opt/core-services/agent-framework-service/data/sessions/*.json
+cd /opt/core-services/agent-framework-service
+docker run --rm --network none -v "$PWD":/src -w /src \
+  -e OPENAI_MODEL=test-model -e OPENAI_API_KEY=test-key -e MCP_BRIDGE_API_KEY=test \
+  agent-framework-service:latest \
+  python -m unittest test_app test_redesign test_task_runner
 ```
+
+Known unrelated failures in that suite: five `test_app` errors from stale
+`chat()` call sites (the route takes `(req, request)`; the tests pass one
+argument), and `test_platform_tasks` subject-isolation asserting 404 but getting
+503 when run with `--network none`.
+
+## Deploying
+
+The service image **bakes the code in** — only `/run/mcp-bridge` and the gateway
+token are mounted — so editing host files changes nothing until a rebuild:
+
+```bash
+cd /opt/core-services/agent-framework-service
+docker-compose build && docker-compose up -d
+docker-compose logs -f   # expect no "Maximum iterations reached" during a healthy run
+```
+
+Confirm the budget is live:
+
+```bash
+docker exec agent-framework sh -lc 'env | grep HARNESS_MAX_FUNCTION'   # only if overridden
+docker logs agent-framework 2>&1 | grep -c "Maximum iterations reached"
+```
+
+## Runbook
+
+When a run reports `invocation_limit` (or you see the apology sentence):
+
+**1. Confirm it is the inner budget.**
+
+```bash
+docker logs agent-framework 2>&1 | grep "Maximum iterations reached" | tail -5
+docker logs agent-framework 2>&1 | grep '"event": "invocation_limit"' | tail -5
+```
+
+The number in `Maximum iterations reached (N)` is the ceiling actually in force.
+If it is not your configured `HARNESS_MAX_FUNCTION_ITERATIONS`, the container is
+running a stale image — rebuild.
+
+**2. Decide which of the two real causes applies.**
+
+*The task genuinely needs more roundtrips* (large investigation, many files).
+Raise the budget in `docker-compose.yml`, rebuild, restart:
+
+```yaml
+HARNESS_MAX_FUNCTION_ITERATIONS: "60"
+```
+
+Mind the interaction with wall clock: roundtrips are bounded by
+`MAX_RUN_SECONDS` (1800s) and `GENERATOR_CONFIG.max_seconds` (1800s) too. Budget
+with **prefill**, not decode — see [Runner throughput](#runner-throughput). At
+the measured ~8.2s average prefill per request, 40 roundtrips is roughly 5.5
+minutes of model time, so 1800s leaves genuine room: raising this to 60-80 is
+reasonable when a task really needs the depth.
+
+*Roundtrips are being wasted on retries* (the more common case). Look for a slow
+or failing tool before the stall:
+
+```bash
+docker logs agent-framework 2>&1 | grep -E '"event": "(tool_|stage_error|invocation_limit)' | tail -20
+```
+
+A tool stalling at the 300s `request_timeout` and retrying 3 times burns ~15
+minutes and a chunk of the budget. Fix the slow read or narrow the request
+instead of raising the budget; splitting one broad "read everything" step into
+targeted steps is usually the real fix.
+
+**3. If tool executions (not roundtrips) are the cost concern**, cap them
+directly — this is best-effort and checked *after* each parallel batch:
+
+```yaml
+HARNESS_MAX_FUNCTION_CALLS: "120"
+```
+
+## Runner throughput
+
+Budget decisions in this service used to cite "~11 tok/s local decode speed."
+**That figure was wrong by roughly 5x** and has been corrected in
+[app.py](core-services/agent-framework-service/app.py) and
+[pipeline.py](core-services/agent-framework-service/pipeline.py). It had been
+copied between comments without ever being measured — including into the first
+version of this document.
+
+Measured from the Basalt runner's own estimator, which serves a web UI and a
+JSON `/metrics` endpoint on port **8055** (1604 requests, 2026-12-12):
+
+```bash
+curl -s http://127.0.0.1:8055/metrics | python3 -m json.tool | head -40
+```
+
+| Metric | Measured |
+|---|---|
+| Decode, lifetime | **51.6 tok/s** |
+| Decode, median per request | 52.3 tok/s |
+| Decode, best (least contended) | **81.7 tok/s** |
+| Prefill | ~1771 tok/s (best 1859) |
+| Prefill share of model wall-clock | **76.4%** |
+| Prefill cost per request | ~8.2s avg |
+| Avg prompt size | 14,494 tokens |
+| Prompt cache reuse | **1.30%** |
+| Slots | **1** (observed queue waits of 44s) |
+
+**Decode was never the constraint.** Three things actually govern latency:
+
+1. **Prefill dominates** — 76.4% of model wall-clock. With ~14.5k prompt tokens
+   per request and almost no cache reuse, every roundtrip re-reads a large
+   prompt. A 177k-token prefill was observed taking 103s.
+2. **There is one slot.** `slots.total: 1`, so concurrent harness requests
+   serialize. Queue waits of 44s were observed with depth 2. Parallel stages or
+   overlapping chats do not get parallel inference.
+3. **Context size is the lever**, not output size. Trimming prompt/context pays
+   off roughly 34x more than trimming `max_output_tokens`, given the
+   1771 tok/s prefill vs 52 tok/s decode ratio.
+
+Two caveats on these numbers:
+
+- They were captured while the runner was **actively serving a chat**, so the
+  decode figures are **floors, not ceilings**. The 81.7 tok/s best-case sample
+  is the closest thing here to an uncontended reading.
+- The request log is dominated by short probe traffic: 1355 of 1604 completions
+  are `tg=16` ending at `end=length`, which is capability probing rather than
+  harness work. Per-request averages are skewed by it; prefer the lifetime
+  totals and the best-case samples above.
+
+Separately worth noting while reading those logs: 1272 `max tokens reached while
+thinking, no answer` warnings. Reasoning-budget exhaustion on this model is its
+own distinct failure mode (`thinking budget 24576, output cap 32768`) and is not
+the same thing as the tool-call budget this document covers.
+
+## Watch items
+
+- `INVOCATION_LIMIT_FALLBACK_TEXT` imports a **private** library symbol
+  (`agent_framework._tools._FUNCTION_INVOCATION_LIMIT_FALLBACK_TEXT`) with a
+  literal fallback. On an `agent-framework-core` upgrade, confirm the constant
+  still exists and the sentence is unchanged; if it is renamed, detection
+  degrades to the stale literal and an exhausted run would again read as a
+  normal finish.
+- `DEFAULT_MAX_ITERATIONS` (40) is only a *default* we now mirror. If a future
+  version changes it, our explicit setting keeps behavior stable — that is the
+  point — but the comments quoting "40 in 1.17.0" should be refreshed.
+- The 300s MCP `request_timeout` is still generous relative to the budget. It was
+  left alone deliberately (some legitimate reads are slow), but if retry storms
+  recur, a shorter timeout for read-type tools is the next lever.

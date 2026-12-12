@@ -41,7 +41,7 @@ five Compose services:
 | `agent-framework-mcp` | `agent-framework-mcp` | `127.0.0.1:8642` | Streamable-HTTP MCP bridge for external MCP clients (VS Code Copilot Chat, etc.). |
 | `session-store` | `agent-framework-session-store` | `127.0.0.1:8012` | Durable session API (only component that talks to Postgres). |
 | `memory-service` | `agent-framework-memory` | `127.0.0.1:8003` | Scoped pgvector semantic memory + local FastEmbed embeddings. |
-| `agent-framework-mcp-key` | one-shot | none | Provisions the MCP bridge bearer secret once into the `agent-framework-mcp-secrets` volume. |
+| `scripts/init-env.sh` | host script | none | Provisions the MCP bridge bearer key into `.env.mcp-bridge` (mode 0600), preserving any existing key. Run by `scripts/stack start`. |
 
 Both `session-store` and `memory-service` connect to the **separate**
 `agent-vector-db` compose project (`docker-compose.vector.yml`, pgvector on

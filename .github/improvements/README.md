@@ -5,46 +5,82 @@ describe deployed behavior unless current source and manifests independently
 confirm it.
 
 Use [the architecture baseline](../architecture-summary.md) for current-state
-orientation and verify material claims against implementation.
+orientation and verify material claims against implementation. Where this index
+and the baseline disagree, the baseline is the more reliable document.
+
+Statuses below were last verified against source on 2026-12-12.
 
 | Document | Status | Purpose |
 | --- | --- | --- |
-| [Hatchet adoption plan](hatchet-adoption-plan.md) | **Partial — operator cutover** | Hatchet, LangGraph, Gateway, authorization, idempotency, mapping, projection, stack lifecycle, and a nine-boundary failure matrix exist; a configured operator is routed to a constrained workflow, while general host/browser work and stale-worker gates remain |
-| [Hatchet implementation roadmap](hatchet-implementation-roadmap.md) | **Partial — operator cutover** | Control plane, Gateway, worker, checkpointing, chatbot/MAF adapter, and stack lifecycle are live; full-capability migration, canary, recovery gates, and broad cutover remain |
+| [Hatchet adoption plan](hatchet-adoption-plan.md) | **Partial — operator cutover** | Hatchet, LangGraph, Gateway, authorization, idempotency, mapping, projection, stack lifecycle, and a nine-boundary failure matrix exist. The document's own claim that the worker executes only `normalize_v1` is stale; see the corrections below |
+| [Hatchet implementation roadmap](hatchet-implementation-roadmap.md) | **Partial — operator cutover** | Control plane, Gateway, worker, checkpointing, chatbot/MAF adapter, and stack lifecycle are live. Its host/browser-workflow gap is stale; see the corrections below |
 | [Existing Task Service projects](existing-task-service-projects.md) | **Completed — decision** | Hatchet was selected over the compared alternatives for the POC; this status records the decision, not production adoption |
 | [Task Service with independent LangGraph runtime](task-service-langgraph-runtime.md) | **Superseded — reference** | Retains the custom control-plane acceptance contract if Hatchet fails a required gate |
-| [Task Service authz, fencing, and queue options](task-service-authz-fencing-and-queues.md) | **Reference — partial proof** | Gateway authorization is implemented, but mutating-effect fencing and stale-worker rejection remain to be proven |
+| [Task Service authz, fencing, and queue options](task-service-authz-fencing-and-queues.md) | **Reference — partial proof** | Gateway object authorization is implemented. Mutating-effect fencing remains unproven, and the reassignment harness observes stale-worker behavior rather than fencing it |
 | [LangChain as an Agent Framework subtool](langchain-agent-framework-subtool.md) | **Superseded — rejected** | Historical nested-child design; must not be deployed alongside the selected Hatchet direction |
 | [LangChain subtool proof-of-concept checklist](langchain-subtool-poc-checklist.md) | **Superseded — historical gate** | Checklist is retained for decision history; unchecked items are not an active backlog |
 | [Original redesign](redesign.md) | **Partial — major components implemented** | Session API/client, staged pipeline, context management, memory service, and host-policy loading exist; phase-level completion and acceptance verification remain |
 
-## Completed implementation summary
+## Corrections to earlier versions of this index
 
-Verified source evidence now includes:
+Two claims in previous revisions no longer match the code.
+
+The MAF adapter is no longer limited to the constrained `normalize_v1` POC. It
+submits `agent_v1` and `langgraph_v1` from `platform_tasks.py`. `normalize_v1`
+survives only as the default discriminator value in `task_platform/contracts.py`
+and as the smoke and failure-injection path.
+
+The host/browser Agent Framework workflow is no longer missing from the durable
+path. `AgentFrameworkClient` in `task_platform/engines/agent_framework.py`
+submits the full MAF `/tasks` contract, polls to a terminal state, and
+propagates cancellation.
+
+## Current implementation state
+
+Verified source evidence includes:
 
 - the original Agent Framework redesign's separate session store, three-stage
   planner/generator/evaluator pipeline, context manager, and pgvector-backed
   memory service;
 - Ubuntu MCP policy-file loading and a read-only effective-policy endpoint;
 - isolated Hatchet Lite control, PostgreSQL queue/history, a scoped-token Task
-  Gateway, durable idempotent admission, direct and LangGraph workers, a
+  Gateway, durable idempotent admission under PostgreSQL advisory locks, a
   dedicated checkpoint database, status/event/trace projection, cancellation
   auditing, and recovery scripts;
-- an Agent Framework `platform/tasks` adapter that can submit and poll the
-  constrained `normalize_v1` POC workflow.
+- a worker that dispatches three contract discriminators: `agent_v1` to the
+  host/browser-capable MAF runner, `normalize_v1` to the direct and LangGraph
+  smoke path, and `langgraph_v1` to an allowlisted graph registry containing
+  `normalize_text` and `retrieval_answer`;
 - root-stack lifecycle management for Hatchet and Task Platform;
-- a live chatbot route for configured platform-operator user IDs. Runtime
-  evidence confirms this route persisted and evaluated Gateway tasks.
+- a chatbot route that sends configured platform-operator user IDs to the
+  Gateway.
+
+A naming caveat worth carrying into further work: `agent_v1`, `normalize_v1`,
+and `langgraph_v1` are discriminators on `SmokeTaskInput`, not separately
+registered Hatchet workflows. The worker registers exactly two Hatchet tasks,
+`core-services-smoke-v1` and `core-services-reassignment-probe-v1`.
 
 Not yet complete:
 
-- a full-capability chatbot/MAF-to-Hatchet cutover;
-- capability-aware routing so platform-operator host/browser requests do not
-  enter the normalization-only workflow;
-- the existing host/browser Agent Framework workflow on Hatchet;
-- user-level identity binding for caller-supplied subjects;
-- stale-worker and external-effect fencing;
+- cutover scope beyond configured operators; non-operator traffic still takes
+  the legacy direct path;
+- capability-aware routing. Operator routing is a user-ID membership test, not
+  an inspection of what a request needs. This no longer costs capability, since
+  the single destination is host/browser-capable, so it is now a routing-design
+  item rather than a correctness gap;
+- user-level identity binding. The Gateway authenticates one shared service
+  token and then trusts `X-Actor-ID` and `X-Subject-ID` verbatim. Stored-subject
+  comparison prevents cross-subject reads but not subject assertion at
+  admission;
+- stale-worker and external-effect fencing. `scripts/reassignment-proof.sh`
+  demonstrates that Hatchet's authoritative result stays bound to the recovering
+  worker, and deliberately asserts that the stale worker still runs to
+  completion. No lease, epoch, or fencing token exists in the worker path;
 - canary deployment, promotion gates, operational SLOs, and rollback rehearsal.
+
+Claims about runtime evidence have been removed from this index. Execution
+results belong in `task-platform/evidence/`, which is regenerated per run,
+rather than in a document that is not re-validated when the system changes.
 
 ## Proposal lifecycle
 
@@ -56,3 +92,10 @@ Not yet complete:
 5. Record evidence and an explicit adopt, revise, defer, or reject decision.
 6. If adopted, move operational truth into service and cross-cutting docs; keep
    this proposal as decision history.
+
+## Keeping this index honest
+
+This index drifts because it restates implementation detail that lives
+elsewhere. When a proposal's status changes, prefer linking to the baseline or
+the owning service README over copying claims here, and record the verification
+date whenever a status is reaffirmed.

@@ -99,7 +99,7 @@ lifecycle-managed by `/opt/core-services/scripts/stack`.
 | --- | --- | --- | --- | --- |
 | `chatbot` | Next.js web, auth FastAPI, auth PostgreSQL | User sessions, chat UI, model interaction, delegation, application-owned tools | Chat data on the PostgreSQL server at `:5433`; auth data at `:5434`; bind-mounted logs | LiteLLM, Agent Framework, Traefik |
 | `litellm` | LiteLLM proxy, PostgreSQL | OpenAI-compatible model inventory, routing, provider credentials, spend/usage data | `litellm_postgres_data` | Model providers and deployments |
-| `agent-framework-service` | Harness API, MAF MCP bridge, session API, memory API, secret initializer | Plan, execute, evaluate, checkpoint, expose long-running tasks and external MCP access | Sessions and memory in agent pgvector DB; MCP key and model cache in volumes | LiteLLM, Ubuntu MCP, Browser MCP, agent vector DB |
+| `agent-framework-service` | Harness API, MAF MCP bridge, session API, memory API | Plan, execute, evaluate, checkpoint, expose long-running tasks and external MCP access | Sessions and memory in agent pgvector DB; embedding-model cache in a volume; MCP key in a host file | LiteLLM, Ubuntu MCP, Browser MCP, agent vector DB |
 | `agent-vector-db` | pgvector PostgreSQL | Durable Agent Framework session state and semantic memory | `agent_vector_postgres_data` | None beyond local secret file |
 | `ubuntu_mcp_server` | Streamable HTTP MCP server | Policy-controlled filesystem mutation, command execution, package/system inspection, Docker CLI, skills, and background jobs | Named MCP data volume; independent host filesystem and Docker mutations | Host filesystem and Docker daemon |
 | `browser-mcp` | FastMCP and Playwright/Chromium | Stateful web navigation, extraction, interaction, screenshots, PDFs, browser storage | Bind-mounted browser artifacts under `data/` | Shared MCP bearer-key volume |
@@ -221,10 +221,11 @@ not the effective security boundary for host mutation.
    complete authorization boundary.
 3. **Model access:** Chatbot and Agent Framework authenticate to LiteLLM; provider
    keys are mounted into LiteLLM from host-managed files.
-4. **MCP access:** Browser MCP and the external Agent Framework MCP bridge use a
-   shared bearer secret. The Ubuntu MCP manifest references a secret file but
-   does not mount the shared secret volume, so effective authentication must be
-   verified and should not be assumed from environment configuration alone.
+4. **MCP access:** All three MCP servers — Ubuntu MCP, Browser MCP, and the
+   external Agent Framework MCP bridge — enforce the same shared bearer secret
+   and fail closed when it is absent. The key is a host file bind-mounted
+   read-only into each consumer. Ubuntu MCP keeps `/health` and `/policy`
+   readable without the key so stack health checks do not need it.
 5. **Host control:** Ubuntu MCP policy is the principal control over a read-write
    host mount and Docker socket. Treat a policy bypass as host compromise.
 6. **Task admission:** The Task Platform Gateway authenticates service clients
@@ -292,9 +293,9 @@ Assessors should prioritize these rather than proposing cosmetic reorganizations
 
 1. **Agent Framework API authorization:** determine which HTTP and MCP clients
    may submit mutating work and where authorization is enforced.
-2. **Ubuntu MCP authentication and privilege:** verify the bearer secret mount,
-   policy enforcement, audit completeness, and whether Docker socket/root mount
-   exposure can be narrowed.
+2. **Ubuntu MCP privilege:** bearer authentication is now enforced, so the open
+   questions are policy enforcement, audit completeness, and whether the Docker
+   socket and read-write host-root mount can be narrowed.
 3. **Durable execution semantics:** define restart recovery, idempotency,
    side-effect recording, retries, and ownership of abandoned tasks.
 4. **Session and concurrency isolation:** define identities and collision rules

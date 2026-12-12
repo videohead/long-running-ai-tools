@@ -17,7 +17,7 @@ services:
       # Browser mesh peer (headless Chromium), mounted as a second MCP tool so
       # the harness drives the browser directly. Loopback-only service.
       BROWSER_MCP_URL: "http://127.0.0.1:8010/mcp"
-      MCP_BRIDGE_ENV_FILE: /run/mcp-bridge/.env
+      MCP_BRIDGE_ENV_FILE: /run/secrets/mcp-bridge-env
       # Health-check the browser-mcp mesh peer. The primary MCP controller
       # (MCP_URL) exposes no HTTP health route, so its reachability is gated by
       # the loaded-tool count in mcp_runtime instead. This key is advisory.
@@ -47,8 +47,20 @@ services:
       # "elapsed_s": ..., "last_tool": ...}). Unset = alert is logged only,
       # never sent. Set to a Slack/Discord/ntfy/custom endpoint to enable.
       # ALERT_WEBHOOK_URL: ""
+      # Inner tool-calling budget: model roundtrips allowed within a SINGLE
+      # agent run, as opposed to MAX_RUN_ITERATIONS which bounds how many
+      # times the agent is re-run while todos remain. Defaults to 40, the
+      # same value agent-framework-core would apply on its own. Raise it for
+      # genuinely deep multi-tool investigations; a run that exhausts it is
+      # reported as finish_reason "invocation_limit" and emits an
+      # "invocation_limit" trace event.
+      # See ../docs/harness-invocation-budget.md
+      # HARNESS_MAX_FUNCTION_ITERATIONS: "40"
+      # Optional cap on TOTAL tool executions per run (cost control),
+      # independent of roundtrips. Unset = unlimited.
+      # HARNESS_MAX_FUNCTION_CALLS: ""
     volumes:
-      - agent-framework-mcp-secrets:/run/mcp-bridge:ro
+      - ./.env.mcp-bridge:/run/secrets/mcp-bridge-env:ro
       - ../task-platform/.gateway-token:/run/task-gateway/token:ro
     depends_on:
       memory-service:
@@ -68,21 +80,9 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # Provision once, and preserve the existing .env when the stack restarts.
-  agent-framework-mcp-key:
-    image: agent-framework-service:latest
-    user: "0:0"
-    command: ["python", "mcp_secret_init.py"]
-    environment:
-      MCP_BRIDGE_ENV_FILE: /run/mcp-bridge/.env
-      PYTHONDONTWRITEBYTECODE: "1"
-    volumes:
-      - agent-framework-mcp-secrets:/run/mcp-bridge
-    network_mode: none
-    read_only: true
-    security_opt:
-      - no-new-privileges:true
-    restart: "no"
+  # The MCP bridge key is provisioned on the host by scripts/init-env.sh and
+  # bind-mounted read-only, matching the task-platform gateway-token pattern.
+  # No privileged one-shot container is involved.
 
   # Streamable-HTTP MCP bridge for VS Code Copilot Chat and other MCP clients.
   agent-framework-mcp:
@@ -95,14 +95,12 @@ services:
     environment:
       AF_BASE_URL: "http://127.0.0.1:8000"
       MCP_BRIDGE_HOST: "127.0.0.1"
-      MCP_BRIDGE_ENV_FILE: /run/mcp-bridge/.env
+      MCP_BRIDGE_ENV_FILE: /run/secrets/mcp-bridge-env
       PYTHONDONTWRITEBYTECODE: "1"
       LOG_LEVEL: "INFO"
     volumes:
-      - agent-framework-mcp-secrets:/run/mcp-bridge:ro
+      - ./.env.mcp-bridge:/run/secrets/mcp-bridge-env:ro
     depends_on:
-      agent-framework-mcp-key:
-        condition: service_completed_successfully
       agent-framework:
         condition: service_started
     restart: unless-stopped
@@ -195,5 +193,4 @@ services:
           max-file: "3"
 
 volumes:
-  agent-framework-mcp-secrets:
   agent-memory-model-cache:

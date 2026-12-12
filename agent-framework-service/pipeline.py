@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import json
 import logging
 import os
@@ -53,6 +54,102 @@ from telemetry import start_span
 
 logger = logging.getLogger(__name__)
 STAGE_CONTEXTS_KEY = "_pipeline_stage_contexts"
+
+
+# ---------------------------------------------------------------------------
+# Inner function-invocation budget
+# ---------------------------------------------------------------------------
+# Each stage's ``max_iterations`` (below) bounds the *outer* harness loop: how
+# many times the stage agent is re-run while todos remain. agent-framework-core
+# enforces a second, independent budget *inside* a single run -- the number of
+# model roundtrips its tool-calling loop will make before giving up -- read from
+# the chat client's ``function_invocation_configuration`` and silently defaulting
+# to ``agent_framework._tools.DEFAULT_MAX_ITERATIONS`` (40 in 1.17.0).
+#
+# Leaving it unset was a real incident source. Exhausting the inner budget does
+# not raise: the library requests one final no-tools response and, if that comes
+# back empty, substitutes a fixed sentence as the answer. That sentence arrives
+# with ``finish_reason == "stop"``, so it looks like a real answer, and the outer
+# loop then records it as the iteration's progress entry and replays it as the
+# next iteration's context -- so every remaining iteration restarts with no real
+# progress while the wall-clock budget drains.
+#
+# The default below is deliberately the same 40 the library would have used, so
+# this is behavior-neutral: it makes the ceiling explicit, tunable, and
+# reportable rather than inherited from a library constant that can move on a
+# version bump. See docs/harness-invocation-budget.md for the runbook.
+HARNESS_MAX_FUNCTION_ITERATIONS = int(os.environ.get("HARNESS_MAX_FUNCTION_ITERATIONS", "40"))
+_max_function_calls_raw = os.environ.get("HARNESS_MAX_FUNCTION_CALLS", "").strip()
+HARNESS_MAX_FUNCTION_CALLS = int(_max_function_calls_raw) if _max_function_calls_raw else None
+
+# Fixed text agent-framework-core substitutes when the inner budget is exhausted
+# and the final no-tools response produced nothing visible. It is a private
+# library constant, so import it when available and fall back to the literal: a
+# version bump that renames it must not break startup, and a stale literal only
+# costs the nicer classification, never correctness.
+try:  # pragma: no cover - exercised implicitly by the running service
+    from agent_framework._tools import (  # type: ignore[attr-defined]
+        _FUNCTION_INVOCATION_LIMIT_FALLBACK_TEXT as INVOCATION_LIMIT_FALLBACK_TEXT,
+    )
+except (ImportError, AttributeError):  # pragma: no cover - defensive
+    INVOCATION_LIMIT_FALLBACK_TEXT = (
+        "Function invocation limit reached before a final answer could be produced."
+    )
+
+
+def is_invocation_limit_text(text: str | None) -> bool:
+    """True when ``text`` is the library's inner-budget fallback sentence.
+
+    Exhausting the inner function-invocation budget yields this sentence with
+    ``finish_reason == "stop"``, which is indistinguishable from a real answer
+    by status alone -- without this check a run that did no work can be reported
+    as completed. Compared on a normalized prefix so trailing whitespace or a
+    wrapping newline from the transport does not defeat the match.
+    """
+    if not text:
+        return False
+    return text.strip().startswith(INVOCATION_LIMIT_FALLBACK_TEXT.strip())
+
+
+def apply_function_invocation_budget(client: OpenAIChatCompletionClient) -> OpenAIChatCompletionClient:
+    """Pin the inner tool-calling budget on ``client`` and return it.
+
+    Applied at the single client-construction chokepoint so every agent in the
+    service (harness, all three pipeline stages, task runner) shares one
+    explicitly configured ceiling.
+    """
+    client.function_invocation_configuration["max_iterations"] = HARNESS_MAX_FUNCTION_ITERATIONS
+    if HARNESS_MAX_FUNCTION_CALLS is not None:
+        client.function_invocation_configuration["max_function_calls"] = HARNESS_MAX_FUNCTION_CALLS
+    return client
+
+
+def stop_on_invocation_limit(inner: Any) -> Any:
+    """Wrap a ``should_continue`` predicate so it stops on inner-budget exhaustion.
+
+    Without this, the outer loop keeps going while todos remain -- but the only
+    thing it carries forward is the fallback sentence, which the loop records as
+    its progress entry and injects as the next iteration's input ("Progress so
+    far: - Function invocation limit reached..."). Each remaining iteration then
+    restarts with no real progress, draining the wall-clock budget. Stopping here
+    also prevents that injection, because the loop breaks before it builds the
+    next iteration's input.
+    """
+
+    async def _should_continue(**kwargs: Any) -> bool:
+        last_result = kwargs.get("last_result")
+        if is_invocation_limit_text(getattr(last_result, "text", None)):
+            logger.warning(
+                "stopping harness loop: inner function-invocation budget exhausted (%d roundtrips)",
+                HARNESS_MAX_FUNCTION_ITERATIONS,
+            )
+            return False
+        verdict = inner(**kwargs)
+        if inspect.isawaitable(verdict):
+            verdict = await verdict
+        return bool(verdict)
+
+    return _should_continue
 
 
 # ---------------------------------------------------------------------------
@@ -181,8 +278,9 @@ GENERATOR_CONFIG = StageConfig(
     # hit the limit mid-sentence with no explicit signal that it happened
     # beyond a dangling sentence (see run_pipeline's finish_reason=="length"
     # check, added alongside this increase as a backstop for requests that
-    # still exceed whatever budget is set). At ~11 tok/s local decode speed,
-    # 4096 tokens is ~370s, still well under max_seconds (1800s).
+    # still exceed whatever budget is set). At the measured ~52 tok/s decode
+    # speed 4096 tokens is ~80s -- an earlier comment here claimed ~370s from
+    # a bogus "11 tok/s" figure -- so this is nowhere near max_seconds (1800s).
     max_output_tokens=int(os.environ.get("GENERATOR_MAX_OUTPUT_TOKENS", "4096")),
     context_window_tokens=131072,
 )
@@ -495,7 +593,7 @@ def build_stage_agent(
     )
 
     kwargs.update(
-        loop_should_continue=todos_remaining(),
+        loop_should_continue=stop_on_invocation_limit(todos_remaining()),
         loop_next_message=todos_remaining_message,
         loop_max_iterations=config.max_iterations,
     )
@@ -696,6 +794,31 @@ async def run_pipeline(
                     generator_input, session=generator_session
                 )
             generator_text = _extract_text_and_tool_results(generator_result)
+            # The inner tool-calling budget was exhausted and the library
+            # substituted its fallback sentence as the "answer" (with
+            # finish_reason == "stop", so nothing else here would flag it).
+            # Replace it with an explicit notice: the raw tool output collected
+            # above is still real evidence and worth keeping, but the sentence
+            # itself must not be mistaken for the executor's conclusion.
+            if is_invocation_limit_text(_extract_text(generator_result)):
+                generator_text = generator_text.replace(
+                    INVOCATION_LIMIT_FALLBACK_TEXT, ""
+                ).strip()
+                generator_text += (
+                    "\n\n[HARNESS NOTICE: this step exhausted its "
+                    f"{HARNESS_MAX_FUNCTION_ITERATIONS}-roundtrip tool-call budget before the "
+                    "model produced an answer -- treat any work above as incomplete. Raise "
+                    "HARNESS_MAX_FUNCTION_ITERATIONS or narrow the step.]"
+                )
+                _trace(
+                    "generator",
+                    "invocation_limit",
+                    max_function_iterations=HARNESS_MAX_FUNCTION_ITERATIONS,
+                )
+                logger.warning(
+                    "generator stage exhausted inner function-invocation budget (%d roundtrips)",
+                    HARNESS_MAX_FUNCTION_ITERATIONS,
+                )
             # See task_runner.py's identical check: finish_reason == "length"
             # means the model was still writing when it hit max_output_tokens,
             # not that it finished -- the text just stops mid-sentence. Flag

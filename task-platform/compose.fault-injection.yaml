@@ -1,0 +1,10 @@
+# Enables caller-supplied `admission_pause_seconds` in the Gateway.
+#
+# This is a test-only affordance: with it on, any authenticated caller can
+# stall admission for up to 30 seconds per request. It is required only by
+# scripts/failure-matrix.sh, which layers this overlay explicitly. It must
+# never be part of the default stack composition.
+services:
+  gateway:
+    environment:
+      TASK_GATEWAY_FAULT_INJECTION: "true"

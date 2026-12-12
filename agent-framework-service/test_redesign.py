@@ -20,6 +20,7 @@ from memory_service import (
 from pipeline import (
     EVALUATOR_CONFIG,
     GENERATOR_CONFIG,
+    INVOCATION_LIMIT_FALLBACK_TEXT,
     PLANNER_CONFIG,
     PipelineResult,
     _extract_text_and_tool_results,
@@ -312,6 +313,73 @@ class ContextManagerTests(unittest.TestCase):
         self.assertIn("HARNESS NOTICE", result.generator_text)
         self.assertIn("This summary covers the main po", result.generator_text)
         self.assertIn("HARNESS NOTICE", result.response)
+
+    def test_run_pipeline_flags_generator_invocation_limit(self):
+        # Regression: when the generator exhausted its inner tool-call budget,
+        # agent-framework-core substituted a fixed apology sentence as the
+        # "answer" with finish_reason == "stop". Nothing in the pipeline
+        # distinguished that from a real result, so a run that did no work read
+        # as a normal finish. The notice must replace the sentence, and real
+        # tool evidence collected before the stall must survive.
+        class PlannerAgent:
+            async def run(self, prompt, *, session):
+                return SimpleNamespace(
+                    messages=[
+                        SimpleNamespace(
+                            role="assistant",
+                            text='PLAN: [{"step": 1, "title": "Investigate", '
+                            '"detail": "look it up", "tools": []}]',
+                            contents=[],
+                        )
+                    ]
+                )
+
+        class ExhaustedGeneratorAgent:
+            async def run(self, prompt, *, session):
+                return SimpleNamespace(
+                    messages=[
+                        SimpleNamespace(
+                            role="assistant",
+                            text=INVOCATION_LIMIT_FALLBACK_TEXT,
+                            contents=[],
+                        )
+                    ],
+                    finish_reason="stop",
+                )
+
+        class EvaluatorAgent:
+            async def run(self, prompt, *, session):
+                return SimpleNamespace(
+                    messages=[
+                        SimpleNamespace(
+                            role="assistant",
+                            text="No evidence of completion.\nVERDICT: FAIL",
+                            contents=[],
+                        )
+                    ]
+                )
+
+        async def run():
+            parent = AgentSession(session_id="generator-invocation-limit")
+            return await run_pipeline(
+                "Investigate the incident",
+                parent,
+                planner_agent=PlannerAgent(),
+                generator_agent=ExhaustedGeneratorAgent(),
+                evaluator_agent=EvaluatorAgent(),
+                session_id="generator-invocation-limit",
+                run_id="run-invocation-limit",
+            )
+
+        result = asyncio.run(run())
+
+        self.assertIn("HARNESS NOTICE", result.generator_text)
+        self.assertIn("roundtrip tool-call budget", result.generator_text)
+        # The apology sentence itself must not survive as the step's content.
+        self.assertNotIn(
+            "Function invocation limit reached", result.generator_text
+        )
+        self.assertNotEqual(result.status, "completed")
 
     def test_planner_and_evaluator_do_not_send_harness_tools(self):
         class RecordingClient(BaseChatClient):

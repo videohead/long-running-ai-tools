@@ -19,7 +19,7 @@ RUN pip install --no-cache-dir --upgrade pip \
 # context lifecycle, and memory API/client modules. Every module that app.py
 # imports at load time MUST be listed here -- a missing file is an
 # ImportError at container start, not a build error.
-COPY app.py mcp_bridge.py mcp_http_bridge.py mcp_secret_init.py \
+COPY app.py mcp_bridge.py mcp_http_bridge.py \
     session_service.py session_store_client.py postgres_store.py \
     pipeline.py task_runner.py platform_tasks.py context_manager.py \
     memory_service.py memory_client.py project_profiles.py telemetry.py ./

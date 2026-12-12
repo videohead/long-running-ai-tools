@@ -20,14 +20,15 @@ services:
       BROWSER_HEADLESS: "true"
       # Bearer key for all non-health requests. Sourced from the same
       # mcp-bridge secret convention as agent-framework-mcp.
-      MCP_BRIDGE_ENV_FILE: /run/mcp-bridge/.env
+      MCP_BRIDGE_ENV_FILE: /run/secrets/mcp-bridge-env
       PYTHONDONTWRITEBYTECODE: "1"
       LOG_LEVEL: "INFO"
     volumes:
       # Screenshots, PDFs, and saved storage state (authenticated sessions).
       - ./data:/data
-      # Shared bearer-key secret (same volume the agent-framework stack uses).
-      - agent-framework-service_agent-framework-mcp-secrets:/run/mcp-bridge:ro
+      # Shared bearer key, provisioned on the host by
+      # agent-framework-service/scripts/init-env.sh.
+      - ../agent-framework-service/.env.mcp-bridge:/run/secrets/mcp-bridge-env:ro
     restart: unless-stopped
     read_only: true
     security_opt:
@@ -41,9 +42,3 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-
-volumes:
-  # Reuse the existing shared bearer-key secret volume (created by
-  # agent-framework-service's compose stack).
-  agent-framework-service_agent-framework-mcp-secrets:
-    external: true

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -60,8 +61,14 @@ from pipeline import (
     PLANNER_CONFIG,
     GENERATOR_CONFIG,
     EVALUATOR_CONFIG,
+    HARNESS_MAX_FUNCTION_CALLS,
+    HARNESS_MAX_FUNCTION_ITERATIONS,
+    INVOCATION_LIMIT_FALLBACK_TEXT,
+    apply_function_invocation_budget,
     build_stage_agent,
+    is_invocation_limit_text,
     run_pipeline,
+    stop_on_invocation_limit,
     PipelineResult,
 )
 from task_runner import (
@@ -166,13 +173,26 @@ HARNESS_AGENTS = ["Assistant", "model-broker-specialist", "mcp-operations-specia
 # runs to stop with pending todos and return a partial "status stub" instead of
 # completing the changes. Overridable via env for tuning without a rebuild.
 MAX_RUN_ITERATIONS = int(os.environ.get("MAX_RUN_ITERATIONS", "8"))
-# 480s (8 min) was not enough headroom for multi-step host work: at the local
-# Qwen runner's ~11 tok/s decode speed, 8 iterations x a 2048-token output
-# budget alone can approach 25 minutes before any tool-execution time is
-# counted, so real runs were being cut off mid-task. 1800s (30 min) gives a
-# full loop budget room to actually finish. Keep chatbot's
-# HARNESS_RUN_BUDGET_MS/BUSY_SESSION_WATCH_TIMEOUT_MS and the chat route's
-# maxDuration in sync with this value if it changes again.
+
+# The *inner* tool-calling budget (model roundtrips within a single run) is a
+# separate ceiling owned by agent-framework-core and is configured in
+# pipeline.py, where the rest of the stage/loop budgets live. MAX_RUN_ITERATIONS
+# above only bounds the outer harness loop. Exhausting the inner budget is a
+# distinct, previously silent failure mode -- see
+# docs/harness-invocation-budget.md.
+
+# 480s (8 min) was not enough headroom for multi-step host work, so this is
+# 1800s (30 min). Note the original rationale here cited "~11 tok/s decode" --
+# that figure was wrong by roughly 5x and has been corrected everywhere it
+# appeared. Measured on the live Qwen4-35B-A3B basalt runner (2026-12-12,
+# 1604 requests via its /metrics endpoint on port 8055): decode is ~52 tok/s
+# (81.7 tok/s best case), so 8 iterations x 2048 output tokens is ~5 min of
+# decode, not ~25 min. The headroom is still justified, but by PREFILL rather
+# than decode: prefill is 76.4% of model wall-clock at ~8.2s per request
+# (avg 14.5k prompt tokens, only 1.3% cache reuse), and the runner has a
+# SINGLE slot, so concurrent harness requests queue head-of-line (44s waits
+# observed). Keep chatbot's HARNESS_RUN_BUDGET_MS/BUSY_SESSION_WATCH_TIMEOUT_MS
+# and the chat route's maxDuration in sync with this value if it changes again.
 MAX_RUN_SECONDS = float(os.environ.get("MAX_RUN_SECONDS", "1800"))
 
 # Output/context budgeting for the harness model. Without an explicit
@@ -183,10 +203,11 @@ MAX_RUN_SECONDS = float(os.environ.get("MAX_RUN_SECONDS", "1800"))
 # fixed output budget + declaring the context window lets the framework
 # compact history instead of erroring. These are host-policy ceilings; the
 # broker's per-model context metadata narrows them for each request.
-# Keep the default per-completion output budget modest: the local Qwen runner
-# decodes at ~11 tok/s, so an 8192-token budget can block a single completion
-# for 10+ minutes. 2048 tokens is still ample for plans/tool calls and bounds
-# one completion near ~3 minutes; raise via env when running a faster model.
+# 2048 tokens is ample for plans/tool calls. At the measured ~52 tok/s decode
+# that is ~40s per completion (the earlier "~3 minutes" estimate came from the
+# bogus 11 tok/s figure); even 8192 tokens would be ~2.5 min, not "10+".
+# Output size is therefore NOT the latency constraint here -- prompt size is,
+# because prefill dominates. Prefer trimming context over trimming this.
 HARNESS_MAX_OUTPUT_TOKENS = int(os.environ.get("HARNESS_MAX_OUTPUT_TOKENS", "2048"))
 HARNESS_CONTEXT_WINDOW_TOKENS = int(os.environ.get("HARNESS_CONTEXT_WINDOW_TOKENS", "262144"))
 
@@ -202,9 +223,11 @@ HARNESS_CONTEXT_WINDOW_TOKENS = int(os.environ.get("HARNESS_CONTEXT_WINDOW_TOKEN
 #   mid-sentence, and the harness had no explicit signal that it happened --
 #   see task_runner.py's StepResult.truncated / finish_reason=="length" check,
 #   added alongside this increase so a budget that's still too small for some
-#   future request is at least flagged rather than silently cut. At the local
-#   runner's ~11 tok/s decode speed, 4096 tokens is ~370s, still comfortably
-#   under TASK_MAX_STEP_SECONDS (600s).
+#   future request is at least flagged rather than silently cut. At the
+#   measured ~52 tok/s decode speed 4096 tokens is ~80s (not the ~370s an
+#   earlier comment claimed from a bogus 11 tok/s figure), so it sits far
+#   under TASK_MAX_STEP_SECONDS (600s) and there is room to raise it if a
+#   deliverable needs more.
 TASK_MAX_STEP_SECONDS = float(os.environ.get("TASK_MAX_STEP_SECONDS", "600"))
 TASK_MAX_TOTAL_SECONDS = float(os.environ.get("TASK_MAX_TOTAL_SECONDS", str(86400 * 7)))
 TASK_CONTEXT_WINDOW_TOKENS = int(os.environ.get("TASK_CONTEXT_WINDOW_TOKENS", "262144"))
@@ -734,7 +757,12 @@ _agent_model: str | None = None
 
 def build_client(model: str | None = None) -> OpenAIChatCompletionClient:
     m = model or resolve_model_sync()
-    return OpenAIChatCompletionClient(model=m, api_key=API_KEY, base_url=BASE_URL)
+    client = OpenAIChatCompletionClient(model=m, api_key=API_KEY, base_url=BASE_URL)
+    # Single client-construction chokepoint for every agent in this service
+    # (harness, all three pipeline stages, task runner), so the inner
+    # tool-calling budget is pinned exactly once instead of inherited from a
+    # library default. See docs/harness-invocation-budget.md.
+    return apply_function_invocation_budget(client)
 
 
 def build_agent(
@@ -777,7 +805,7 @@ def build_agent(
             "before answering. Use tools directly when execution is required."
         ),
         disable_file_memory=True,
-        loop_should_continue=todos_remaining(),
+        loop_should_continue=stop_on_invocation_limit(todos_remaining()),
         loop_next_message=todos_remaining_message,
         loop_max_iterations=MAX_RUN_ITERATIONS,
         max_output_tokens=HARNESS_MAX_OUTPUT_TOKENS,
@@ -1321,6 +1349,7 @@ def _build_status_report(
     if finish_reason:
         meta.append(f"finish reason: {finish_reason}")
     meta.append(f"loop budget: {MAX_RUN_ITERATIONS} iterations / {int(MAX_RUN_SECONDS)}s")
+    meta.append(f"tool-call budget: {HARNESS_MAX_FUNCTION_ITERATIONS} roundtrips per iteration")
     lines.append(f"*({'; '.join(meta)})*")
     if final_text:
         lines.extend(["", "### Last agent note", final_text])
@@ -1333,6 +1362,8 @@ async def run_outcome(
     run_agent: Agent,
     *,
     timed_out: bool = False,
+    run_id: str = "",
+    session_id: str = "",
 ) -> dict[str, Any]:
     todo_provider = next(
         provider for provider in run_agent.context_providers if isinstance(provider, TodoProvider)
@@ -1346,10 +1377,49 @@ async def run_outcome(
     ) if result is not None else None
     final_text = _message_text(final_message) if final_message is not None else ""
     finish_reason = str(result.finish_reason) if result is not None and result.finish_reason else None
-    completed = not timed_out and not pending_tasks and bool(final_text) and finish_reason == "stop"
+    # The inner-budget fallback arrives as non-empty text with
+    # finish_reason == "stop", so it would otherwise satisfy every condition
+    # below and be reported as a completed run containing a single apology.
+    # Classify it first and never treat it as an answer.
+    hit_invocation_limit = is_invocation_limit_text(final_text)
+    completed = (
+        not timed_out
+        and not hit_invocation_limit
+        and not pending_tasks
+        and bool(final_text)
+        and finish_reason == "stop"
+    )
     if timed_out:
         stop_reason = f"timed out after {int(MAX_RUN_SECONDS)}s"
         finish_reason = "timeout"
+    elif hit_invocation_limit:
+        stop_reason = (
+            f"exhausted the {HARNESS_MAX_FUNCTION_ITERATIONS}-roundtrip tool-call budget "
+            "for a single iteration before reaching an answer"
+        )
+        finish_reason = "invocation_limit"
+        logger.warning(
+            "run hit inner function-invocation budget",
+            extra={
+                "fields": {
+                    "session_id": session_id,
+                    "max_function_iterations": HARNESS_MAX_FUNCTION_ITERATIONS,
+                    "pending_tasks": len(pending_tasks),
+                }
+            },
+        )
+        trace_event(
+            run_id,
+            session_id,
+            "invocation_limit",
+            max_function_iterations=HARNESS_MAX_FUNCTION_ITERATIONS,
+            max_function_calls=HARNESS_MAX_FUNCTION_CALLS,
+            pending_tasks=len(pending_tasks),
+            completed_task_count=len(completed_titles),
+        )
+        # The fallback sentence is not a finding -- drop it so it cannot be
+        # mistaken for the agent's own note in the report below.
+        final_text = ""
     elif not final_text:
         stop_reason = "stopped without a final report (completion unverified)"
     elif pending_tasks:

@@ -1,0 +1,34 @@
+# Image repositories protected from `scripts/prune`.
+#
+# One shell glob per line, matched against the image REPOSITORY only (no tag).
+# A match protects every tag of that image ID, regardless of age or whether any
+# container references it. Blank lines and `#` comments are ignored.
+#
+# Protect images that are expensive to rebuild or re-pull, or that are the
+# current artifact of a live service. Everything else is a prune candidate once
+# it is unreferenced and older than the age threshold.
+
+# Model runtimes and weights-bearing images: tens of GB each, slow to rebuild.
+vllm/vllm-openai
+*spark-vllm*
+qwen*
+nemotron*
+keys-qwen*
+comfyui-*
+comfy-api-proxy
+
+# Current core-services service artifacts.
+agent-framework-service
+browser-mcp
+ubuntu-mcp-server
+local/chatbot
+local/chatbot-auth-fastapi
+local/task-platform-worker
+local/filebrowser-pg
+traefik
+
+# Third-party service images pinned by the stack compose files.
+ghcr.io/berriai/litellm
+ghcr.io/hatchet-dev/hatchet/hatchet-lite
+pgvector/pgvector
+postgres

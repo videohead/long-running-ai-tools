@@ -133,13 +133,24 @@ If port conflicts occur:
 
 ### Run stops with "Function invocation limit reached before a final answer could be produced"
 
-**Known open issue** — the service does not configure the inner per-run
-function-invocation budget, so it defaults to 40 model roundtrips. Exhausting it
-produces no log line and no exception: the library substitutes a fixed sentence
-as the answer, which the harness loop then replays as its progress context.
-Raising `MAX_RUN_ITERATIONS` does not help, since that tunes the outer loop.
+The run exhausted its **inner** tool-call budget: the model roundtrips allowed
+within a *single* agent run (`HARNESS_MAX_FUNCTION_ITERATIONS`, default 40). This
+is a different ceiling from `MAX_RUN_ITERATIONS`, which only bounds how many
+times the agent is re-run while todos remain — **raising `MAX_RUN_ITERATIONS`
+does not help here.**
 
-Full diagnosis, evidence, and follow-up actions:
+Such a run is now reported with `finish_reason: "invocation_limit"` and emits an
+`invocation_limit` trace event. Confirm the ceiling actually in force:
+
+```bash
+docker logs agent-framework 2>&1 | grep "Maximum iterations reached" | tail -5
+```
+
+Usually the budget is being wasted on retries of one slow tool (a read stalling
+at the 300s MCP timeout retries 3 times) rather than genuinely needed. Diagnose
+before raising it.
+
+Full diagnosis, tuning guidance, and runbook:
 [→ `docs/harness-invocation-budget.md`](../../../docs/harness-invocation-budget.md)
 
 ## Logs

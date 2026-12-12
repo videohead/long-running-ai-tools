@@ -16,6 +16,7 @@ import stat
 import subprocess
 import tempfile
 import hashlib
+import hmac
 import time
 import shlex
 import uuid
@@ -1339,6 +1340,98 @@ def _policy_snapshot(policy: SecurityPolicy) -> Dict[str, Any]:
     }
 
 
+# Readable without a bearer token so `scripts/stack doctor` can probe liveness
+# without holding the shared MCP key. Both disclose configuration only, never
+# host state or tools.
+PUBLIC_PATHS = {"/health", "/policy"}
+
+
+def validate_api_key(value: Optional[str]) -> str:
+    """Mirror the MCP mesh key contract used by agent-framework and browser-mcp."""
+    if value is None:
+        raise RuntimeError("MCP_BRIDGE_API_KEY is missing")
+    try:
+        encoded = value.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise RuntimeError("MCP_BRIDGE_API_KEY must contain only printable ASCII") from exc
+    if len(encoded) < 32 or any(byte < 33 or byte > 126 for byte in encoded):
+        raise RuntimeError(
+            "MCP_BRIDGE_API_KEY must be at least 32 printable ASCII characters without spaces"
+        )
+    return value
+
+
+def _read_key_file(path: Path) -> Optional[str]:
+    """Read MCP_BRIDGE_API_KEY from a minimal KEY=VALUE file.
+
+    The mesh key file holds exactly one assignment, so this avoids taking a
+    python-dotenv dependency for a single line.
+    """
+    for raw_line in path.read_text(encoding="ascii").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, separator, value = line.partition("=")
+        if not separator or name.strip() != "MCP_BRIDGE_API_KEY":
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        return value
+    return None
+
+
+def load_api_key() -> str:
+    env_file = os.environ.get("MCP_BRIDGE_ENV_FILE")
+    env_key = os.environ.get("MCP_BRIDGE_API_KEY")
+    if env_file and env_key is not None:
+        raise RuntimeError("Set MCP_BRIDGE_ENV_FILE or MCP_BRIDGE_API_KEY, not both")
+    if env_file:
+        path = Path(env_file)
+        if not path.is_file():
+            raise RuntimeError(f"MCP bridge environment file does not exist: {path}")
+        return validate_api_key(_read_key_file(path))
+    return validate_api_key(env_key)
+
+
+class BearerAuthMiddleware:
+    """Require `Authorization: Bearer <MCP_BRIDGE_API_KEY>` on every MCP request.
+
+    This server mounts the host filesystem and the Docker socket, so it is the
+    most privileged peer in the MCP mesh and must not be reachable without the
+    shared key.
+    """
+
+    def __init__(self, app: Any, api_key: str) -> None:
+        self.app = app
+        self.api_key = validate_api_key(api_key).encode("ascii")
+
+    async def __call__(self, scope, receive, send) -> None:
+        from starlette.datastructures import Headers
+        from starlette.responses import JSONResponse
+
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        if scope["path"] in PUBLIC_PATHS and scope["method"] in {"GET", "HEAD"}:
+            await self.app(scope, receive, send)
+            return
+        auth_headers = Headers(scope=scope).getlist("authorization")
+        token = b""
+        if len(auth_headers) == 1:
+            scheme, sep, credentials = auth_headers[0].partition(" ")
+            if sep and scheme.lower() == "bearer":
+                try:
+                    token = credentials.encode("ascii")
+                except UnicodeEncodeError:
+                    token = b""
+        if not token or not hmac.compare_digest(token, self.api_key):
+            response = JSONResponse({"detail": "Unauthorized"}, status_code=401)
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 def add_policy_endpoint(http_app: Any, policy: SecurityPolicy, policy_name: str, source: Optional[str]) -> Any:
     """Expose the effective read-only policy beside the Streamable HTTP MCP route."""
     from starlette.responses import JSONResponse
@@ -1786,8 +1879,10 @@ async def main():
             args.policy,
             os.environ.get("SECURITY_POLICY_FILE"),
         )
+        # Fail closed: refuse to serve host tools without a usable key.
+        secured = BearerAuthMiddleware(http_app, load_api_key())
         server = uvicorn.Server(uvicorn.Config(
-            http_app,
+            secured,
             host=args.host,
             port=args.port,
             log_level=args.log_level.lower(),

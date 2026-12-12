@@ -15,8 +15,10 @@ services:
       # Bind to host loopback only; Traefik (host network) fronts it.
       - "127.0.0.1:8001:8000"
     environment:
-      # Security: API key for MCP bridge authentication
-      MCP_BRIDGE_API_KEY_FILE: /run/mcp-bridge/.env
+      # Shared MCP mesh bearer key. The server fails closed if this file is
+      # missing, so every /mcp request must present the key. /health and
+      # /policy stay public for `scripts/stack doctor`.
+      MCP_BRIDGE_ENV_FILE: /run/secrets/mcp-bridge-env
       PYTHONDONTWRITEBYTECODE: "1"
       LOG_LEVEL: "INFO"
       SECURITY_POLICY_FILE: "/app/server/policy.json"
@@ -25,6 +27,9 @@ services:
     volumes:
       # Persistent data directory for MCP sessions and state
       - ubuntu-mcp-data:/data
+      # Shared bearer key, provisioned on the host by
+      # agent-framework-service/scripts/init-env.sh.
+      - ../agent-framework-service/.env.mcp-bridge:/run/secrets/mcp-bridge-env:ro
       # Copy main.py to server/ directory as expected by ENTRYPOINT
       - ./server:/app/server:ro
       # Full repo checkout so main.py sees live source (but .venv stays in image)

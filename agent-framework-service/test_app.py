@@ -267,6 +267,82 @@ class HarnessCompletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome["status"], "incomplete")
         self.assertNotIn("I will implement", outcome["response"])
 
+    async def test_invocation_limit_fallback_is_not_a_completed_run(self):
+        # The library's inner-budget fallback arrives as non-empty text with
+        # finish_reason == "stop" and no open todos, which satisfied every
+        # completion condition before it was classified explicitly.
+        _, session, agent, _ = await self.make_run(complete_on_second=True)
+        result = AgentResponse(
+            messages=[
+                Message(
+                    role="assistant",
+                    contents=[service.INVOCATION_LIMIT_FALLBACK_TEXT],
+                )
+            ],
+            finish_reason="stop",
+        )
+        outcome = await service.run_outcome(result, session, agent)
+        self.assertEqual(outcome["status"], "incomplete")
+        self.assertEqual(outcome["finish_reason"], "invocation_limit")
+        self.assertIn("roundtrip tool-call budget", outcome["response"])
+        self.assertIn(
+            str(service.HARNESS_MAX_FUNCTION_ITERATIONS), outcome["response"]
+        )
+        # The fallback sentence is not a finding and must not be echoed back
+        # as though it were the agent's own note.
+        self.assertNotIn("Function invocation limit reached", outcome["response"])
+
+    def test_invocation_limit_text_matches_only_the_fallback(self):
+        self.assertTrue(
+            service.is_invocation_limit_text(service.INVOCATION_LIMIT_FALLBACK_TEXT)
+        )
+        self.assertTrue(
+            service.is_invocation_limit_text(
+                f"\n  {service.INVOCATION_LIMIT_FALLBACK_TEXT}  \n"
+            )
+        )
+        self.assertFalse(service.is_invocation_limit_text(""))
+        self.assertFalse(service.is_invocation_limit_text(None))
+        self.assertFalse(service.is_invocation_limit_text("Validated changes."))
+
+    async def test_loop_stops_when_inner_budget_is_exhausted(self):
+        # Stopping the loop here is what prevents the fallback sentence from
+        # being replayed as the next iteration's "Progress so far" context.
+        calls: list[int] = []
+
+        async def always_continue(**kwargs):
+            calls.append(1)
+            return True
+
+        guarded = service.stop_on_invocation_limit(always_continue)
+        exhausted = AgentResponse(
+            messages=[
+                Message(
+                    role="assistant",
+                    contents=[service.INVOCATION_LIMIT_FALLBACK_TEXT],
+                )
+            ],
+            finish_reason="stop",
+        )
+        self.assertFalse(await guarded(last_result=exhausted))
+        self.assertEqual(calls, [])
+
+        healthy = AgentResponse(
+            messages=[Message(role="assistant", contents=["real work"])],
+            finish_reason="stop",
+        )
+        self.assertTrue(await guarded(last_result=healthy))
+        self.assertEqual(calls, [1])
+
+    def test_build_client_pins_the_inner_tool_call_budget(self):
+        # Without this the ceiling silently falls back to the library default,
+        # which can move on a version bump.
+        client = service.build_client("test-model")
+        config = client.function_invocation_configuration
+        self.assertEqual(
+            config["max_iterations"], service.HARNESS_MAX_FUNCTION_ITERATIONS
+        )
+
     async def test_endpoint_saves_partial_session_on_deadline(self):
         session = service.agent.create_session(session_id="timeout-regression")
         store = AsyncMock()

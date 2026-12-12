@@ -38,19 +38,57 @@ Start with:
 ## Lifecycle
 
 ```bash
-./scripts/stack start
-./scripts/stack status
-./scripts/stack doctor
-./scripts/stack projects
-./scripts/stack trace RUN_ID
+./scripts/stack start          # bring the full stack up (uses existing images)
+./scripts/stack stop           # gracefully stop all services
+./scripts/stack down           # full teardown: remove containers and orphans (preserves volumes)
+./scripts/stack restart        # stop then start (reuses existing images)
+./scripts/stack build          # rebuild all service images to integrate code changes
+./scripts/stack rebuild        # down + build + start — full code-change cycle
+./scripts/stack status         # show container status for every project
+./scripts/stack doctor         # health-check all service endpoints
+./scripts/stack projects       # list registered project profiles
+./scripts/stack trace RUN_ID   # grep service logs for a specific run
 ./scripts/stack memory-list USER_ID PROJECT_ID
-./scripts/stack memory-purge USER_ID PROJECT_ID 30
-./scripts/stack stop
+./scripts/stack memory-purge USER_ID PROJECT_ID [DAYS] [apply]
+./scripts/prune                # report reclaimable Docker resources
+./scripts/prune apply          # perform the removals
 ```
+
+`restart` reuses existing images and is fast but will not pick up code changes.
+Use `rebuild` when you need containers to reflect new code — it tears down the
+stack, rebuilds every service image (chatbot, task-platform, agent-framework,
+browser-mcp, ubuntu-mcp), and starts the stack fresh. `build` can also be run
+standalone if you want to rebuild images without stopping or starting anything.
 
 `memory-purge` is a dry run unless the final argument is `apply`. Review the
 returned provenance and content previews before deletion. See
 [`docs/project-context-memory.md`](docs/project-context-memory.md).
+
+## Docker hygiene
+
+Repeated `stack build` and `stack rebuild` cycles accumulate tagged images and
+BuildKit cache indefinitely. [`scripts/prune`](scripts/prune) bounds that
+growth. Like `memory-purge`, it is a dry run unless the final argument is
+`apply`.
+
+It removes non-running containers and unreferenced images past an age
+threshold, and caps retained build cache. It never touches running containers
+or volumes; unreferenced volumes are reported so Postgres data, the embedding
+model cache, and secrets are never removed by accident.
+
+Images that are expensive to rebuild or currently serve a live service are
+protected by repository glob in
+[`scripts/prune.protect`](scripts/prune.protect). Add a pattern there before
+pruning if you introduce a new image that must survive. Thresholds are
+overridable per run:
+
+```bash
+PRUNE_IMAGE_AGE_DAYS=30 PRUNE_BUILD_CACHE_KEEP=40GB ./scripts/prune apply
+```
+
+Tagged build artifacts are the main source of mess. Prefer rebuilding the
+`:latest` tag that compose references and letting old layers age out, rather
+than creating throwaway tags such as `:cutover-test` that nothing reclaims.
 
 Each project also retains its focused Compose and control scripts for targeted
 builds, tests, and maintenance.

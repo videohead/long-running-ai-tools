@@ -33,7 +33,7 @@ start_stack() {
   litellm up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 db
   litellm up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 litellm
   vector_db up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 vector-postgres
-  agent_framework run --rm --no-deps --pull never agent-framework-mcp-key
+  /opt/core-services/agent-framework-service/scripts/init-env.sh
   ubuntu_mcp up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 ubuntu-mcp
   browser_mcp up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 browser-mcp
   attempts=0
@@ -194,11 +194,51 @@ down_stack() {
   fi
 }
 
+# Build all services that have build contexts. This rebuilds images to pick up
+# code changes. Services without build contexts (pure pulls) are skipped.
+build_stack() {
+  failed=0
+  echo "Building chatbot..."
+  chatbot build --pull || failed=1
+  echo "Building task-platform..."
+  task_platform build --pull || failed=1
+  echo "Building agent-framework..."
+  agent_framework build --pull || failed=1
+  echo "Building browser-mcp..."
+  browser_mcp build --pull || failed=1
+  echo "Building ubuntu-mcp..."
+  ubuntu_mcp build --pull || failed=1
+  if [ "$failed" -ne 0 ]; then
+    echo "One or more builds failed." >&2
+    return 1
+  fi
+  echo "All builds completed."
+}
+
+# Rebuild: full teardown, rebuild images with code changes, then start.
+# Unlike restart (which reuses existing images), this ensures new code is
+# incorporated into the containers.
+rebuild_stack() {
+  echo "=== Stopping stack (full down) ==="
+  down_stack || true
+  echo ""
+  echo "=== Rebuilding images ==="
+  if ! build_stack; then
+    echo "Build failed; not starting stack." >&2
+    return 1
+  fi
+  echo ""
+  echo "=== Starting stack ==="
+  start_stack
+}
+
 case "${1:-}" in
   start) start_stack ;;
   stop) stop_stack ;;
   down) down_stack ;;
   restart) stop_stack; start_stack ;;
+  build) build_stack ;;
+  rebuild) rebuild_stack ;;
   status) status_stack ;;
   doctor) doctor_stack ;;
   projects) list_projects ;;
@@ -206,7 +246,7 @@ case "${1:-}" in
   memory-list) list_project_memory "${2:-}" "${3:-}" ;;
   memory-purge) purge_project_memory "${2:-}" "${3:-}" "${4:-30}" "${5:-}" ;;
   *)
-    echo "Usage: $0 {start|stop|down|restart|status|doctor|projects|trace <run_id>|memory-list <subject_id> <project_id>|memory-purge <subject_id> <project_id> [days] [apply]}" >&2
+    echo "Usage: $0 {start|stop|down|restart|build|rebuild|status|doctor|projects|trace <run_id>|memory-list <subject_id> <project_id>|memory-purge <subject_id> <project_id> [days] [apply]}" >&2
     exit 2
     ;;
 esac

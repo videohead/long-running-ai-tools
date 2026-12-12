@@ -1,0 +1,213 @@
+#!/bin/sh
+# Conservative Docker garbage collection for this host.
+#
+# Dry run unless the final argument is "apply", matching the `stack
+# memory-purge` convention. Never removes running containers, protected
+# images (see prune.protect), or any volume.
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+protect_file="${PRUNE_PROTECT_FILE:-$script_dir/prune.protect}"
+
+# Exited containers older than this are removed. Compose recreates stack
+# containers on the next `stack start`, so this is non-destructive for the
+# stack itself.
+container_age_days="${PRUNE_CONTAINER_AGE_DAYS:-7}"
+
+# Unreferenced, unprotected images older than this are removed.
+image_age_days="${PRUNE_IMAGE_AGE_DAYS:-14}"
+
+# Upper bound on retained BuildKit cache. This is the single biggest source of
+# unbounded growth on this host.
+build_cache_keep="${PRUNE_BUILD_CACHE_KEEP:-20GB}"
+
+apply=false
+case "${1:-}" in
+  apply) apply=true ;;
+  ''|report) apply=false ;;
+  *)
+    echo "Usage: $0 [report|apply]" >&2
+    echo "  report (default)  show what would be reclaimed, change nothing" >&2
+    echo "  apply             perform the removals" >&2
+    exit 2
+    ;;
+esac
+
+now=$(date +%s)
+container_cutoff=$((now - container_age_days * 86400))
+image_cutoff=$((now - image_age_days * 86400))
+
+work_dir=$(mktemp -d)
+trap 'rm -rf "$work_dir"' EXIT
+
+run() {
+  if [ "$apply" = true ]; then
+    "$@" >/dev/null 2>&1 || return 1
+  fi
+  return 0
+}
+
+human_mb() {
+  awk -v bytes="$1" 'BEGIN { printf "%.1f GB", bytes / 1073741824 }'
+}
+
+# --- containers -------------------------------------------------------------
+# Only non-running containers are eligible. `created` covers compose services
+# that were instantiated but never started.
+
+echo "== containers =="
+container_bytes=0
+container_count=0
+
+docker ps -a --filter status=exited --filter status=created --format '{{.ID}}' \
+  > "$work_dir/candidate-containers" 2>/dev/null || true
+
+while IFS= read -r cid; do
+  [ -n "$cid" ] || continue
+  meta=$(docker inspect "$cid" \
+    --format '{{.Name}}|{{.State.FinishedAt}}|{{.Created}}|{{.Config.Image}}' \
+    2>/dev/null) || continue
+
+  name=$(printf '%s' "$meta" | cut -d'|' -f1 | sed 's,^/,,')
+  finished=$(printf '%s' "$meta" | cut -d'|' -f2)
+  created=$(printf '%s' "$meta" | cut -d'|' -f3)
+  image=$(printf '%s' "$meta" | cut -d'|' -f4)
+
+  # A container that never ran reports a zero FinishedAt; fall back to Created.
+  case "$finished" in
+    0001-01-01*) stamp="$created" ;;
+    *) stamp="$finished" ;;
+  esac
+
+  epoch=$(date -d "$stamp" +%s 2>/dev/null) || continue
+  [ "$epoch" -lt "$container_cutoff" ] || continue
+
+  size=$(docker inspect "$cid" --format '{{.SizeRw}}' --size 2>/dev/null || echo 0)
+  case "$size" in ''|*[!0-9]*) size=0 ;; esac
+
+  container_bytes=$((container_bytes + size))
+  container_count=$((container_count + 1))
+  printf '  remove %-45s %s\n' "$name" "$image"
+  run docker rm "$cid" || echo "    warning: could not remove $name" >&2
+done < "$work_dir/candidate-containers"
+
+if [ "$container_count" -eq 0 ]; then
+  echo "  nothing older than ${container_age_days}d"
+else
+  echo "  $container_count container(s), $(human_mb "$container_bytes") writable layers"
+fi
+
+# --- images -----------------------------------------------------------------
+# Build the in-use set from every remaining container, then remove unprotected
+# image IDs that nothing references and that are past the age threshold.
+
+echo ""
+echo "== images =="
+
+: > "$work_dir/in-use"
+for cid in $(docker ps -a --quiet 2>/dev/null); do
+  docker inspect "$cid" --format '{{.Image}}' 2>/dev/null >> "$work_dir/in-use" || true
+done
+sort -u "$work_dir/in-use" -o "$work_dir/in-use"
+
+protected_repo() {
+  repo="$1"
+  [ -f "$protect_file" ] || return 1
+  while IFS= read -r pattern; do
+    case "$pattern" in ''|\#*) continue ;; esac
+    # shellcheck disable=SC2254
+    case "$repo" in $pattern) return 0 ;; esac
+  done < "$protect_file"
+  return 1
+}
+
+docker images --no-trunc --format '{{.ID}}|{{.Repository}}|{{.Tag}}|{{.CreatedAt}}' \
+  > "$work_dir/all-images" 2>/dev/null || true
+
+# Collapse multi-tag images to one record per image ID. If any tag of an ID is
+# protected, the whole ID is protected.
+: > "$work_dir/image-ids"
+cut -d'|' -f1 "$work_dir/all-images" | sort -u > "$work_dir/image-ids"
+
+image_bytes=0
+image_count=0
+
+while IFS= read -r image_id; do
+  [ -n "$image_id" ] || continue
+
+  if grep -qxF "$image_id" "$work_dir/in-use"; then
+    continue
+  fi
+
+  tags=$(awk -F'|' -v id="$image_id" '$1 == id { print $2 ":" $3 }' "$work_dir/all-images" | tr '\n' ' ')
+  skip=false
+  for repo in $(awk -F'|' -v id="$image_id" '$1 == id { print $2 }' "$work_dir/all-images"); do
+    if protected_repo "$repo"; then
+      skip=true
+      break
+    fi
+  done
+  [ "$skip" = false ] || continue
+
+  created=$(docker inspect "$image_id" --format '{{.Created}}' 2>/dev/null) || continue
+  epoch=$(date -d "$created" +%s 2>/dev/null) || continue
+  [ "$epoch" -lt "$image_cutoff" ] || continue
+
+  size=$(docker inspect "$image_id" --format '{{.Size}}' 2>/dev/null || echo 0)
+  case "$size" in ''|*[!0-9]*) size=0 ;; esac
+
+  image_bytes=$((image_bytes + size))
+  image_count=$((image_count + 1))
+  printf '  remove %s\n' "${tags:-$image_id}"
+  run docker rmi "$image_id" || echo "    warning: could not remove $image_id" >&2
+done < "$work_dir/image-ids"
+
+if [ "$image_count" -eq 0 ]; then
+  echo "  nothing unreferenced, unprotected, and older than ${image_age_days}d"
+else
+  echo "  $image_count image(s), $(human_mb "$image_bytes")"
+fi
+
+if [ "$apply" = false ] && [ "$container_count" -gt 0 ]; then
+  echo "  note: $container_count container(s) above still pin their images in this"
+  echo "        report. Applying removes those first, so the actual image"
+  echo "        reclaim will exceed $(human_mb "$image_bytes")."
+fi
+
+# --- build cache ------------------------------------------------------------
+# BuildKit retains every intermediate layer indefinitely by default. This is
+# the bound that keeps repeated `stack build` cycles from filling the disk.
+
+echo ""
+echo "== build cache =="
+cache_total=$(docker system df --format '{{.Type}}|{{.Size}}' 2>/dev/null \
+  | awk -F'|' '$1 == "Build Cache" { print $2 }')
+cache_reclaimable=$(docker builder du 2>/dev/null | awk -F':' '/^Reclaimable/ { gsub(/^[ \t]+/, "", $2); print $2 }')
+echo "  current: ${cache_total:-unknown}, retention target: $build_cache_keep"
+# Cache still referenced by in-use images cannot be freed, so the target is a
+# ceiling on reclaimable cache rather than on total cache.
+echo "  reclaimable now: ${cache_reclaimable:-unknown}"
+
+if [ "$apply" = true ]; then
+  docker builder prune --force --keep-storage "$build_cache_keep" 2>&1 \
+    | tail -1 \
+    | sed 's/^/  /'
+else
+  echo "  would run: docker builder prune --force --keep-storage $build_cache_keep"
+fi
+
+# --- volumes ----------------------------------------------------------------
+# Reported only. Volumes hold Postgres data, the MCP bridge key, and the
+# embedding-model cache, so removal is always a deliberate manual act.
+
+echo ""
+echo "== volumes (report only, never removed) =="
+dangling_volumes=$(docker volume ls --filter dangling=true --quiet 2>/dev/null | wc -l)
+echo "  $dangling_volumes unreferenced volume(s); review with 'docker volume ls --filter dangling=true'"
+
+echo ""
+if [ "$apply" = true ]; then
+  echo "Prune applied."
+else
+  echo "Dry run only. Re-run with 'apply' to perform these removals."
+fi

@@ -28,7 +28,7 @@ Streamable HTTP on loopback (default `127.0.0.1:8010/mcp`). All non-health reque
 docker compose up -d --build
 ```
 
-The compose file binds the port loopback-only (`127.0.0.1:8010:8010`) and reuses the shared `agent-framework-service_agent-framework-mcp-secrets` bearer-key volume.
+The compose file binds the port loopback-only (`127.0.0.1:8010:8010`) and bind-mounts the shared bearer key from `agent-framework-service/.env.mcp-bridge`, provisioned on the host by `agent-framework-service/scripts/init-env.sh`.
 
 ## Layout
 

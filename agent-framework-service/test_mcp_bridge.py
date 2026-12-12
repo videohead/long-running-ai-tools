@@ -1,7 +1,9 @@
 import asyncio
 import json
 import os
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,7 +17,8 @@ from starlette.testclient import TestClient
 
 import mcp_bridge
 import mcp_http_bridge
-import mcp_secret_init
+
+INIT_ENV_SCRIPT = Path(__file__).resolve().parent / "scripts" / "init-env.sh"
 
 KEY = "a" * 64
 HEADERS = {
@@ -183,25 +186,60 @@ class HttpBridgeTests(unittest.TestCase):
 
 
 class SecretTests(unittest.TestCase):
+    """Cover scripts/init-env.sh, the host-side provisioning path.
+
+    The key is created on the host and bind-mounted read-only into the
+    agent-framework, agent-framework-mcp, and browser-mcp containers.
+    """
+
+    def run_init_env(self, project_dir):
+        script_dir = Path(project_dir) / "scripts"
+        script_dir.mkdir(parents=True, exist_ok=True)
+        copied = script_dir / "init-env.sh"
+        shutil.copy2(INIT_ENV_SCRIPT, copied)
+        return subprocess.run(
+            ["sh", str(copied)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
     def test_secret_is_created_once_with_private_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "secrets" / ".env"
-            mcp_secret_init.initialize_secret(path, os.getuid(), os.getgid())
+            result = self.run_init_env(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            path = Path(directory) / ".env.mcp-bridge"
             original = path.read_text()
             self.assertEqual(len(mcp_http_bridge.load_api_key_file(path)), 64)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
-            mcp_secret_init.initialize_secret(path, os.getuid(), os.getgid())
+
+            # Re-running must preserve the existing key so restarts do not
+            # invalidate configured MCP clients.
+            self.assertEqual(self.run_init_env(directory).returncode, 0)
             self.assertEqual(path.read_text(), original)
 
     def test_existing_env_key_is_preserved_and_loaded(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / ".env"
-            path.write_text(f"# Existing configuration\nMCP_BRIDGE_API_KEY='{KEY}'\n")
-            mcp_secret_init.initialize_secret(path, os.getuid(), os.getgid())
+            path = Path(directory) / ".env.mcp-bridge"
+            path.write_text(f"MCP_BRIDGE_API_KEY={KEY}\n")
+
+            self.assertEqual(self.run_init_env(directory).returncode, 0)
+
             self.assertEqual(mcp_http_bridge.load_api_key_file(path), KEY)
             with patch.dict(os.environ, {"MCP_BRIDGE_ENV_FILE": str(path)}, clear=True):
                 self.assertEqual(mcp_http_bridge.load_api_key(), KEY)
+
+    def test_unusable_existing_key_file_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env.mcp-bridge"
+            path.write_text("MCP_BRIDGE_API_KEY=short\n")
+
+            result = self.run_init_env(directory)
+
+            # Never silently replace an operator-managed file.
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(path.read_text(), "MCP_BRIDGE_API_KEY=short\n")
 
     def test_missing_weak_and_conflicting_keys_fail_closed(self):
         for environment in (
@@ -221,10 +259,13 @@ class SecretTests(unittest.TestCase):
 
     def test_symlink_secret_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / ".env"
+            path = Path(directory) / ".env.mcp-bridge"
             path.symlink_to(Path(directory) / "missing")
-            with self.assertRaises(RuntimeError):
-                mcp_secret_init.initialize_secret(path, os.getuid(), os.getgid())
+
+            result = self.run_init_env(directory)
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not a regular file", result.stderr)
 
 
 class StdioBridgeTests(unittest.IsolatedAsyncioTestCase):

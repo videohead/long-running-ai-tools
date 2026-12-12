@@ -57,12 +57,15 @@ services:
       TASK_GATEWAY_ENABLED: "true"
       TASK_GATEWAY_URL: http://127.0.0.1:8020
       TASK_GATEWAY_TOKEN_FILE: /run/task-gateway/token
+      # Ubuntu MCP requires the shared mesh bearer key.
+      MCP_BRIDGE_ENV_FILE: /run/secrets/mcp-bridge-env
       PYTHONPATH: /workspace
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - ../agent-framework-service:/workspace:ro
       - ./langgraph_retrieval_e2e.py:/test/langgraph_retrieval_e2e.py:ro
       - ../task-platform/.gateway-token:/run/task-gateway/token:ro
+      - ../agent-framework-service/.env.mcp-bridge:/run/secrets/mcp-bridge-env:ro
     network_mode: host
     read_only: true
     tmpfs:

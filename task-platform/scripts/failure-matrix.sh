@@ -9,7 +9,22 @@ base_url=http://127.0.0.1:8020
 subject=vertical-slice
 actor=e2e-harness
 
+# The fault-injection overlay enables caller-supplied admission stalls, which
+# the post-admission persistence-loss case needs. It is deliberately absent
+# from the default stack composition.
 compose() {
+  docker compose \
+    -p task-platform \
+    -f "$project_dir/compose.yaml" \
+    -f "$project_dir/compose.ports.yaml" \
+    -f "$project_dir/compose.fault-injection.yaml" \
+    --env-file "$project_dir/.env.local" \
+    "$@"
+}
+
+# Default composition, without the fault-injection overlay. The restore trap
+# uses this so the stack is left in its normal, non-injectable state.
+compose_default() {
   docker compose \
     -p task-platform \
     -f "$project_dir/compose.yaml" \
@@ -28,7 +43,7 @@ subject_header="X-Subject-ID: $subject"
 mkdir -p "$evidence_dir"
 
 restore() {
-  compose up -d --wait gateway-postgres checkpoint-postgres gateway worker >/dev/null 2>&1 || true
+  compose_default up -d --wait gateway-postgres checkpoint-postgres gateway worker >/dev/null 2>&1 || true
   cd /opt/core-services/hatchet-control
   ./scripts/control start >/dev/null 2>&1 || true
 }
