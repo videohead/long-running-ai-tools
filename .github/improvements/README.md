@@ -4,6 +4,11 @@ Documents in this directory are proposals or historical plans. They do not
 describe deployed behavior unless current source and manifests independently
 confirm it.
 
+Proposals are evaluated against one product intent: Core Services should provide
+long-running chat sessions that can implement, validate, checkpoint, and resume
+real project work. A redesign is useful only if it strengthens that contract,
+its authorization and recovery boundaries, or observable completion evidence.
+
 Use [the architecture baseline](../architecture-summary.md) for current-state
 orientation and verify material claims against implementation. Where this index
 and the baseline disagree, the baseline is the more reliable document.

@@ -1,5 +1,9 @@
 # Harness tool-call budget: the "function invocation limit" failure
 
+These budgets bound one long-running project session. They control model work
+within that session; they do not change task ownership, progress persistence,
+or the requirement to verify real project effects.
+
 **Status:** fixed in code 2026-12-12. Requires a rebuild to take effect (see
 [Deploying](#deploying)). Diagnosed from a live report:
 
@@ -92,9 +96,9 @@ our configuration, and never reached the trace stream or the user-facing report.
 the same 40 the library would have used. The point is to make the ceiling
 explicit, tunable, and *reportable* — not to silently change throughput.
 
-1. **Explicit budget**, defined in [pipeline.py](core-services/agent-framework-service/pipeline.py)
+1. **Explicit budget**, defined in [pipeline.py](../agent-framework-service/pipeline.py)
    and applied by `apply_function_invocation_budget` at the single
-   client-construction chokepoint `build_client` in [app.py](core-services/agent-framework-service/app.py),
+   client-construction chokepoint `build_client` in [app.py](../agent-framework-service/app.py),
    so the harness, all three pipeline stages, and the task runner share one
    configured ceiling. Optional `HARNESS_MAX_FUNCTION_CALLS` caps total tool
    executions for cost control.
@@ -117,8 +121,8 @@ explicit, tunable, and *reportable* — not to silently change throughput.
 
 ### Tests
 
-Added to [test_app.py](core-services/agent-framework-service/test_app.py) and
-[test_redesign.py](core-services/agent-framework-service/test_redesign.py):
+Added to [test_app.py](../agent-framework-service/test_app.py) and
+[test_redesign.py](../agent-framework-service/test_redesign.py):
 
 - the fallback is not a completed run, and its text never reaches the response
 - `is_invocation_limit_text` matches the sentence (and whitespace variants) only
@@ -213,8 +217,8 @@ HARNESS_MAX_FUNCTION_CALLS: "120"
 
 Budget decisions in this service used to cite "~11 tok/s local decode speed."
 **That figure was wrong by roughly 5x** and has been corrected in
-[app.py](core-services/agent-framework-service/app.py) and
-[pipeline.py](core-services/agent-framework-service/pipeline.py). It had been
+[app.py](../agent-framework-service/app.py) and
+[pipeline.py](../agent-framework-service/pipeline.py). It had been
 copied between comments without ever being measured — including into the first
 version of this document.
 

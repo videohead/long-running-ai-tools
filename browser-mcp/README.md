@@ -1,8 +1,17 @@
 # Browser MCP
 
-Exposes a headless Chromium browser as MCP tools for the [agent-framework](../agent-framework-service) harness. Built on FastMCP + Playwright with a streamable HTTP transport and bearer-token auth.
+Exposes a headless Chromium browser as MCP tools for the
+[Agent Framework](../agent-framework-service) harness. It supplies interactive
+web capability inside a long-running project session: navigation, inspection,
+form input, screenshots, PDFs, and persisted browser state.
 
-This service is a peer in the MCP Mesh alongside the filesystem, docker, git, and database servers. The harness mounts it directly as a second `MCPStreamableHTTPTool`; it does **not** go through LiteLLM and does **not** live in the chatbot frontend.
+The service is built on FastMCP, Playwright, and Chromium with a streamable HTTP
+transport and bearer-token authentication.
+
+This service is an MCP peer alongside Ubuntu MCP. The harness mounts it
+directly as a second tool source; it does **not** go through LiteLLM and does
+**not** live in the chatbot frontend. A successful browser operation is one
+piece of task evidence, not proof of the whole project request.
 
 ## Tools
 
@@ -29,6 +38,10 @@ docker compose up -d --build
 ```
 
 The compose file binds the port loopback-only (`127.0.0.1:8010:8010`) and bind-mounts the shared bearer key from `agent-framework-service/.env.mcp-bridge`, provisioned on the host by `agent-framework-service/scripts/init-env.sh`.
+
+Run focused browser work through Docker and validate from the Chatbot/Agent
+Framework path. Do not treat persisted browser state as sessionless or safe to
+share: it may contain authenticated cookies and site storage.
 
 ## Layout
 

@@ -1,0 +1,110 @@
+# Pipeline stages: planner, generator, evaluator
+
+Every Agent Framework run uses the three-stage boundary defined in
+`agent-framework-service/pipeline.py`. Each stage is a separate MAF `Agent`
+with its own model, context window, tool set, and budgets. Planning, execution,
+and verification therefore do not share mutation capability or rely on one
+undifferentiated completion claim.
+
+There are two orchestration shapes:
+
+- `POST /chat` and `POST /route` call `run_pipeline`, which runs one plan, one
+  generator invocation against that plan, and one evaluator invocation.
+- `POST /tasks` and the operator `/platform/tasks` path use `TaskRunner`.
+  It runs the same planner and evaluator stages, but invokes the generator once
+  per plan step and checkpoints the task after every step.
+
+| Stage | Role | Tools | Iterations | Time budget | Output tokens | Context window |
+|---|---|---|---|---|---|---|
+| Planner | Analyse the request, produce a structured plan | none | 1 | 120s | 2048 | 32768 |
+| Generator | Execute the plan | full MCP tools, including browser | up to 12 outer iterations | `/chat`: 1800s; task step: 600s by default | 4096 | 131072 |
+| Evaluator | Verify plan steps against execution evidence | none | 1 | 300s | 2048 | 32768 |
+
+## Planner
+
+Pure reasoning. It turns the user's request into a structured plan: a JSON
+array of step objects `{"step": int, "title": str, "detail": str, "tools": [str]}`
+emitted after a `PLAN:` marker. Its prompt forbids inventing verification or
+self-check steps for simple requests (each step costs a full model round
+trip) and enforces a token-budget split when a request needs both content
+extraction and a derived write-up.
+
+`run_planner_stage` re-prompts until `parse_plan` succeeds, so the generator
+never executes an unstructured planner response. Malformed planner output is
+repaired or retried there, not downstream.
+
+## Generator
+
+The executor — the stage that actually does the work. For each plan step,
+`task_runner._execute_step` builds a step prompt (`_build_step_prompt`)
+containing:
+
+- the original request under `## Original Request`
+- the full plan with `✓` / `→` / `·` markers on completed / current / pending steps
+- the current step's title, detail, and expected tools
+- previous completed steps' outputs (capped at `STEP_OUTPUT_CONTEXT_CHARS` =
+  8000 chars each)
+- any pending user intervention
+
+The generator runs with full tool access (the Ubuntu MCP and Browser MCP
+capabilities plus allowed local Agent Framework tools) and is told to follow
+the plan in order, retry a failed tool once with a different approach, track
+progress via the todo list, and summarize when done. Its harness loop is
+bounded by `GENERATOR_MAX_ITERATIONS` (default 12). In the durable runner, one agent
+invocation is still made for each step, so this loop budget is renewed at
+that step boundary. The separate
+`HARNESS_MAX_FUNCTION_ITERATIONS` budget bounds model/tool roundtrips inside
+one agent invocation.
+
+For synchronous `/chat` and `/route` runs, `GENERATOR_CONFIG.max_seconds`
+(1800s) is the generator ceiling. A durable task instead wraps each individual
+step in `asyncio.timeout(TASK_MAX_STEP_SECONDS)` (600s by default). The task
+also has a seven-day total budget by default, so a multi-step project can remain
+active much longer than one generator invocation.
+
+## Evaluator
+
+Verification only, deliberately tool-free: it receives the plan and execution
+evidence. For a synchronous run that evidence is the generator output; for a
+durable task it is the bounded composition of completed step outputs. It marks
+each step PASSED / PARTIAL / FAILED, ending with
+`VERDICT: PASS|PARTIAL|FAIL` plus a brief summary. It cannot mutate state
+while verifying, and a claim that cannot be verified from the provided
+evidence must be marked PARTIAL rather than assumed true.
+
+## Stage isolation and tracing
+
+- `run_pipeline` keeps a separate stage session under
+  `_pipeline_stage_contexts` in the parent durable session. The parent
+  conversation seeds each stage on first use, while planner, generator, and
+  evaluator context stay separate.
+- `TaskRunner` creates isolated `{session_id}:{stage}` session objects while
+  executing and stores authoritative progress in `_task`. Stage-session
+  objects are not independently persisted there; the durable task state,
+  plan, step outputs, working context, and verdict are the checkpoint.
+- Stage and step events are emitted under the same `run_id`:
+  `run_pipeline` uses `stage_start` / `stage_finish` style events, while the
+  durable runner adds `planner_finish`, `step_start`, `step_finish`,
+  `step_error`, and `evaluator_start`. See
+  [tool-chain-logging.md](tool-chain-logging.md).
+- All three stages use the same resolved model unless per-stage overrides are
+  set (`PLANNER_MODEL` / `GENERATOR_MODEL` / `EVALUATOR_MODEL` env vars in
+  `app.py`; the default is the harness-resolved model for all three).
+
+## Tuning knobs
+
+| Env var | Default | Applies to |
+|---|---|---|
+| `GENERATOR_MAX_ITERATIONS` | 12 | generator tool-loop iterations per step |
+| `GENERATOR_MAX_OUTPUT_TOKENS` | 4096 | generator output cap per step |
+| `PLANNER_MODEL` / `GENERATOR_MODEL` / `EVALUATOR_MODEL` | resolved model | per-stage model override |
+| `HARNESS_MAX_FUNCTION_ITERATIONS` | 40 | inner tool-call budget (see [harness-invocation-budget.md](harness-invocation-budget.md)) |
+| `TASK_MAX_STEP_SECONDS` | 600 | task-runner per-step timeout (`asyncio.timeout` wrapper) |
+| `TASK_MAX_TOTAL_SECONDS` | 604800 (7 days) | entire durable task deadline |
+| `TASK_MAX_OUTPUT_TOKENS` | 4096 | task-stage completion budget passed by `app.py` |
+
+Stage prompts and budgets live in `pipeline.py` (`PLANNER_CONFIG`,
+`GENERATOR_CONFIG`, `EVALUATOR_CONFIG`); durable per-step prompt composition and
+checkpoints live in `task_runner.py` (`_build_step_prompt`, `_checkpoint`).
+The image bakes these files, so a Compose rebuild and recreation are required
+for changes to take effect.

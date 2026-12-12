@@ -4,6 +4,11 @@ This Docker-only test project gives the independently deployed core services a
 single test entry point without combining their runtime dependencies into one
 large toolbox image.
 
+Tests protect the platform's project-work contract: a long-running task must
+preserve scoped state, reject invalid ownership and admission, recover through
+the expected durability layer, and produce verifiable evidence rather than a
+success-shaped model response.
+
 Each suite uses the service's pinned dependency source:
 
 | Suite | Environment |

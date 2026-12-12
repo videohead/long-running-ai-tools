@@ -1,4 +1,10 @@
-# Platform documentation
+# Core Services documentation
+
+The platform's purpose is to support **long-running chat sessions that
+implement and verify project work**. A useful project chat preserves identity
+and task state, performs bounded tool work, records evidence, and supports
+continuation after an interruption. HTTP success or model prose alone is not
+completion.
 
 Cross-cutting docs for the agent platform live here — these span multiple
 services (MAF/agent-framework, LiteLLM, the MCP mesh), so they are
@@ -6,7 +12,8 @@ not owned by any single service directory.
 
 | Doc | Subject |
 |---|---|
-| [new-architecture.md](new-architecture.md) | Target vs current architecture, the client-access decision, MAF HTTP API reference, blockers, MCP bridge key runbook |
+| [long-running-project-work.md](long-running-project-work.md) | Canonical session lifecycle, durability levels, request contract, state ownership, and completion evidence |
+| [new-architecture.md](new-architecture.md) | Current component architecture, session durability model, deployed state, security boundaries, and completion observability |
 | [tool-chain-logging.md](tool-chain-logging.md) | Where each service's logs live, the real log-event names per hop, failure signatures, and how to trace one delegated call end to end |
 | [agent-task-routing.md](agent-task-routing.md) | Direct chat vs MAF routing, Hatchet ownership, the LangGraph boundary, and MCP/REST workflow extension rules |
 | [structured-task-cookbook.md](structured-task-cookbook.md) | Copy-paste project tags, durable requests, Task Gateway JSON, LangGraph calls, inspection commands, and graph authoring checklist |
@@ -14,7 +21,15 @@ not owned by any single service directory.
 | [dependencies.md](dependencies.md) | Service dependency graph, startup order, and container states across the stack |
 | [model-probe.md](model-probe.md) | Model capability probing (the chatbot's `/api/models/probe` route + `lib/ai/model-probe.ts`) |
 | [harness-invocation-budget.md](harness-invocation-budget.md) | The two MAF budgets (outer loop vs inner tool-call roundtrips), the "function invocation limit" failure, and the runbook for tuning `HARNESS_MAX_FUNCTION_ITERATIONS` |
+| [pipeline-stages.md](pipeline-stages.md) | The three-stage MAF pipeline (planner / generator / evaluator): roles, tool access, budgets, per-step prompt composition, stage isolation, and tuning knobs |
+| [durable-progress-streaming.md](durable-progress-streaming.md) | **Why the UI goes "sleepy" during durable handoffs.** The two progress channels, five structural reasons the silence persists, and the open architectural decisions (decouple progress from the chat stream, per-task identity, `maxDuration` vs 24h poll, liveness heartbeats, streamed reports) |
+| [timeouts-and-timers.md](timeouts-and-timers.md) | Every timeout, poll interval, and TTL across the stack (harness, chatbot delegate, MCP mesh, LiteLLM, compose healthchecks), the firing-order table for nested budgets, and the "which layer timed out" runbook |
 
 Service-scoped docs stay with their service: chatbot keeps `README.md`,
 `DEPLOYMENT.md`, `docs/operations.md`; agent-framework keeps `README.md` /
 `AGENTS.md`; etc.
+
+Documentation authority, in order: implementation and Compose manifests,
+service README and operations docs, current cross-cutting docs, then historical
+material under `../.github/improvements`. Runtime health must be verified
+separately from repository intent.

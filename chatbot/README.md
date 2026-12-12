@@ -1,173 +1,156 @@
-# ⚠️ Docker-Only Deployment
+# Chatbot
 
-**This service MUST run exclusively in Docker.** Do not attempt to run it on the host machine.
+The chatbot is the authenticated user interface for the Core Services
+long-running project-work platform. It is not a standalone chatbot template.
+Its primary role is to keep each conversation's model, identity, progress,
+history, and Agent Framework delegation together while a project task runs.
 
-## Why Docker-Only?
+See the platform contract in
+[`../docs/long-running-project-work.md`](../docs/long-running-project-work.md)
+before changing chat routing or delegation behavior.
 
-- **Isolation**: Dependencies and configuration are contained and won't conflict with the host
-- **Resource Management**: CPU, memory, and GPU resources are properly allocated and limited
-- **Port Management**: All ports are mapped consistently through Docker networking
-- **Easy Restart**: Clean stop/start cycles through Docker Compose
-- **Consistency**: Ensures the entire stack behaves identically across environments
+## Runtime responsibilities
 
-## Startup
+- Authenticate users through the FastAPI auth service and the dedicated auth
+  PostgreSQL database.
+- Persist chat messages and chat-scoped model selection.
+- Stream ordinary model responses through LiteLLM.
+- Offer chatbot-local application tools for small operations.
+- Delegate implementation, host, Docker, browser, diagnostics, research, and
+  multi-step work to Agent Framework.
+- Render durable progress and the final verified, partial, failed, or
+  incomplete result in the normal assistant stream.
 
-**Start this service's Docker Compose:**
+The chatbot does not execute host filesystem, shell, Docker, or browser MCP
+tools directly. Those capabilities belong to Agent Framework and the MCP
+services.
+
+## Deployment
+
+This service runs only in Docker. Start the integrated platform from the
+repository root:
+
 ```bash
-cd /opt/core-services/chatbot
-docker compose up -d web
-docker compose logs -f web
+cd /opt/core-services
+./scripts/stack start
+./scripts/stack status
 ```
 
-## Shutdown
+For a focused chatbot rebuild:
+
+```bash
+cd /opt/core-services/chatbot
+docker compose build web
+docker compose up -d --force-recreate web
+```
+
+The `web` service listens on `127.0.0.1:3000` with public access supplied by the
+host's Traefik configuration. `auth-fastapi` listens on port `8002`, and
+`auth-postgres` publishes loopback port `5434`.
+
+Stop the project with:
 
 ```bash
 cd /opt/core-services/chatbot
 docker compose down
 ```
 
-## Documentation
+Do not run the production application directly on the host. Container image
+configuration and entrypoint secret loading are part of the deployment
+contract.
 
-For comprehensive deployment and configuration details, see:
-- [DEPLOYMENT.md](DEPLOYMENT.md) - Full deployment guide
-- [docs/operations.md](docs/operations.md) - Operations contract
-- [../docs/tool-chain-logging.md](../docs/tool-chain-logging.md) - Tool chain logging and troubleshooting (platform doc, moved to `core-services/docs/`)
+## Delegated project work
 
----
+`delegateToAgentFramework` receives a self-contained project request and keeps
+one execution promise per chat tool invocation. A configured platform operator
+uses the Task Gateway/Hatchet path. Other users use the Agent Framework
+`/tasks` request-reply path.
 
-<a href="https://chatbot.ai-sdk.dev/demo">
-  <img alt="Chatbot" src="app/(chat)/opengraph-image.png">
-  <h1 align="center">Chatbot</h1>
-</a>
+Both paths:
 
-<p align="center">
-    Chatbot (formerly AI Chatbot) is a free, open-source template built with Next.js and the AI SDK that helps you quickly build powerful chatbot applications.
-</p>
+- carry the chat UUID as the session identity;
+- forward the selected model;
+- show checkpoint-derived progress;
+- tolerate brief poll failures without assuming the task stopped;
+- poll for up to 24 hours;
+- distinguish verified completion from partial, failed, cancelled, and
+  timed-out outcomes.
 
-<p align="center">
-  <a href="https://chatbot.ai-sdk.dev/docs"><strong>Read Docs</strong></a> ·
-  <a href="#features"><strong>Features</strong></a> ·
-  <a href="#model-providers"><strong>Model Providers</strong></a> ·
-  <a href="#primary-dgx-spark-deployment"><strong>DGX Spark deployment</strong></a> ·
-  <a href="#running-locally"><strong>Running locally</strong></a>
-</p>
-<br/>
+The implementation is in
+[`lib/ai/tools/delegate-agent-framework.ts`](lib/ai/tools/delegate-agent-framework.ts).
+That file is the source of truth for poll intervals, timeout limits, and
+user-facing task-state handling.
 
-## Features
+> **Known architectural issue — read before touching this path.** The 24-hour
+> poll budget above is *not* what a user actually experiences. Progress reaches
+> the browser only as transient `data-waiting-status` parts on the single
+> `/api/chat` response, and that route is capped at `maxDuration = 1860` (31
+> minutes) in [`app/(chat)/api/chat/route.ts`](app/(chat)/api/chat/route.ts).
+> For any task longer than ~31 minutes the live view goes dark while the harness
+> keeps working correctly — the interface reads as "sleepy" precisely when the
+> work is most substantial. Concurrent delegations make it worse: they share one
+> global progress slot, so several agents render as one overwritten line.
+>
+> The diagnosis and the open design decisions (decoupling progress from the chat
+> stream, per-task identity, resolving `maxDuration` vs 24h, liveness heartbeats,
+> streamed final reports) are in
+> [`../docs/durable-progress-streaming.md`](../docs/durable-progress-streaming.md).
+> Do not "fix" this by shortening poll intervals; that does not address any of
+> the five structural causes.
 
-- [Next.js](https://nextjs.org) App Router
-  - Advanced routing for seamless navigation and performance
-  - React Server Components (RSCs) and Server Actions for server-side rendering and increased performance
-- [AI SDK](https://ai-sdk.dev/docs/introduction)
-  - Unified API for generating text, structured objects, and tool calls with LLMs
-  - Hooks for building dynamic chat and generative user interfaces
-  - Supports OpenAI, Anthropic, Google, xAI, and other model providers via AI Gateway
-- [shadcn/ui](https://ui.shadcn.com)
-  - Styling with [Tailwind CSS](https://tailwindcss.com)
-  - Component primitives from [Radix UI](https://radix-ui.com) for accessibility and flexibility
-- Data Persistence
-  - [Neon Serverless Postgres](https://vercel.com/marketplace/neon) for saving chat history and user data
-  - [Vercel Blob](https://vercel.com/storage/blob) for efficient file storage
-- [Auth.js](https://authjs.dev)
-  - Simple and secure authentication
+Opening a new chat does not cancel a running task in another chat. A later turn
+in the same chat can inspect the persisted session before continuing or
+retrying. Timed-out or failed work may already have changed host files; the UI
+must not claim otherwise or start a substitute task blindly.
 
-## Model Providers
+## Model and service dependencies
 
-This template uses the [Vercel AI Gateway](https://vercel.com/docs/ai-gateway) to access multiple AI models through a unified interface. Models are configured in `lib/ai/models.ts` with per-model provider routing. Included models: Mistral, Moonshot, DeepSeek, OpenAI, and xAI.
+LiteLLM provides the OpenAI-compatible chat endpoint at port `4200`. Agent
+Framework is reached on port `8000` for delegated work. Runtime credentials are
+supplied through host-managed Docker secrets and ignored `.env` files; they do
+not belong in source or documentation.
 
-### AI Gateway Authentication
+Relevant configuration is in [`compose.yaml`](compose.yaml),
+[`.env.example`](.env.example), and
+[`deploy/production/README.md`](deploy/production/README.md).
 
-**For Vercel deployments**: Authentication is handled automatically via OIDC tokens.
+## Operations
 
-**For non-Vercel deployments**: You need to provide an AI Gateway API key by setting the `AI_GATEWAY_API_KEY` environment variable in your `.env.local` file.
-
-With the [AI SDK](https://ai-sdk.dev/docs/introduction), you can also switch to direct LLM providers like [OpenAI](https://openai.com), [Anthropic](https://anthropic.com), [Cohere](https://cohere.com), and [many more](https://ai-sdk.dev/providers/ai-sdk-providers) with just a few lines of code.
-
-## Dependencies
-
-This fork uses these external services for model-backed host project work:
-
-- [LiteLLM](https://github.com/videohead/litellm) — model routing proxy. All model requests go through `LITELLM_BASE_URL`, authenticated with a client key supplied as a Docker secret.
-
-- [Agent Framework service](../agent-framework-service/README.md) — executes
-  delegated host work, connects to the MCP bridge for host tools, and uses
-  LiteLLM for model inference. The AI SDK executes chatbot-owned functions;
-  the chatbot provider does not inject LiteLLM MCP gateway tools.
-
-These services must be running for host work. PostgreSQL supplies application
-persistence.
-Credentials for models and infrastructure are provided at runtime via Docker
-secrets and `.env` files; no keys are stored in this repository.
-
-See [host execution and deployment](DEPLOYMENT.md#host-project-execution) and
-[tool-chain logging and troubleshooting](../docs/tool-chain-logging.md) before
-changing tool routing. An empty SDK tool list is not evidence that MCP has
-no tools, and a successful HTTP request is not proof of completed project work.
-
-## Primary DGX Spark deployment
-
-This checkout supplies the public chatbot through Traefik and binds Next.js
-only to `127.0.0.1:3000`. See [DEPLOYMENT.md](DEPLOYMENT.md) for start,
-verification, restart, stop, and image rebuild commands.
-
-## Running locally
-
-You will need to use the environment variables [defined in `.env.example`](.env.example) to run Chatbot. It's recommended you use [Vercel Environment Variables](https://vercel.com/docs/projects/environment-variables) for this, but a `.env` file is all that is necessary.
-
-> Note: You should not commit your `.env` file or it will expose secrets that will allow others to control access to your various AI and authentication provider accounts.
-
-1. Install Vercel CLI: `npm i -g vercel`
-2. Link local instance with Vercel and GitHub accounts (creates `.vercel` directory): `vercel link`
-3. Download your environment variables: `vercel env pull`
+Check the full stack first:
 
 ```bash
-pnpm install
-pnpm db:migrate # Setup database or apply latest database changes
-pnpm dev
+cd /opt/core-services
+./scripts/stack doctor
+./scripts/stack trace RUN_ID
 ```
 
-Your app template should now be running on [localhost:3000](http://localhost:3000).
-
-### Docker logging
-
-The Docker Compose service writes live output to Docker logs and also tees stdout/stderr to persistent files under `logs/`, which is bind-mounted into the container at `/app/logs`.
-
-Useful commands:
+Inspect chatbot logs:
 
 ```bash
-docker compose logs -f chatbot
+cd /opt/core-services/chatbot
+docker compose logs -f web
 tail -f logs/chatbot-current.log
-grep 'litellm\|chat.post\|chat.stream\|runtime' logs/chatbot-current.log
+grep 'agent_framework\|chat.post\|chat.stream' logs/chatbot-current.log
 ```
 
-Runtime logging is configured with `CHATBOT_LOG_LEVEL=debug` and `CHATBOT_LOG_BODIES=true` in `docker-compose.yml`. Secret-like fields such as cookies, tokens, passwords, and API keys are redacted before structured logs are emitted.
+The production image is immutable and read-only. Rebuild the image after
+source changes; restarting an existing image does not deploy them.
 
-### Local agent stack
+## Validation
 
-The Docker deployment uses two complementary execution paths:
-
-- Simple model requests and individual MCP operations use `chatbot -> LiteLLM -> model provider`.
-- Complex model-broker, MCP, stack-diagnostics, or multiagent work can use `chatbot -> agent-framework -> LiteLLM` through the `delegateToAgentFramework` tool.
-
-The chatbot chat UUID is forwarded as the Agent Framework session ID, preserving harness context across turns. Useful checks are:
+Run supported tests through the root test utility:
 
 ```bash
-docker compose exec -T chatbot node -e 'fetch("http://agent-framework:8000/ready").then(async response => console.log(response.status, await response.text()))'
-curl -fsS http://127.0.0.1:8000/diagnostics | jq
-grep 'agent_framework.delegate' logs/chatbot-current.log
+cd /opt/core-services
+./test-utilities/run chatbot-unit
+./test-utilities/run chatbot-e2e
 ```
 
-Agent Framework execution is presented in the normal assistant message flow.
-While a task runs, the chat shows a compact inline activity line and step
-timeline rather than a generic tool card. When it finishes, the outer model's
-assistant prose is the primary response. If no prose is emitted, the verified
-harness report is rendered as normal Markdown in the same chat column; protocol
-wrapper text is removed and failed/unverified results receive a restrained
-error treatment. Tool inputs and full diagnostics remain in structured logs.
+The end-to-end suite requires the live stack. Use `./scripts/stack doctor`
+first.
 
-Model selection is isolated per chat. The client pins the active model under
-`chat-model:<chatId>` on every send, including when the model was inherited as
-the new-chat default, and assistant messages persist model attribution. Clicking
-**New chat** does not cancel another chat's durable task. Separate chats may run
-concurrently with different models; `/platform/tasks` forwards each chat's
-selected model into its inner Agent Framework task.
+For deployment detail, see [`DEPLOYMENT.md`](DEPLOYMENT.md) and
+[`docs/operations.md`](docs/operations.md). For cross-service routing and
+diagnostics, see
+[`../docs/agent-task-routing.md`](../docs/agent-task-routing.md) and
+[`../docs/tool-chain-logging.md`](../docs/tool-chain-logging.md).

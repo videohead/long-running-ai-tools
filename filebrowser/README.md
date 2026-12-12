@@ -1,6 +1,15 @@
-# ⚠️ Docker-Only Deployment
+# File Browser
 
-**This service MUST run exclusively in Docker.** Do not attempt to run it on the host machine.
+This Core Services project provides a human file-management view over `/opt`.
+It is not the project implementation engine: automated long-running work is
+planned and executed through the chat session, Agent Framework, and Ubuntu MCP.
+For that workflow, see
+[`../docs/long-running-project-work.md`](../docs/long-running-project-work.md).
+
+## Docker-only deployment
+
+This vendored service MUST run exclusively in Docker. Do not attempt to run it
+on the host machine.
 
 ## Why Docker-Only?
 
@@ -19,9 +28,9 @@ bash /opt/core-services/scripts/stack start
 
 **Or start this service's Docker Compose directly:**
 ```bash
-cd /opt/PROJECT_NAME
-docker-compose up -d
-docker-compose logs -f
+cd /opt/core-services/filebrowser
+docker compose up -d
+docker compose logs -f
 ```
 
 ## Shutdown
@@ -33,15 +42,16 @@ bash /opt/core-services/scripts/stack stop
 
 **Or stop this service's Docker Compose:**
 ```bash
-cd /opt/PROJECT_NAME
-docker-compose down
+cd /opt/core-services/filebrowser
+docker compose down
 ```
 
 ## Documentation
 
-For comprehensive deployment and configuration details, see:
-- [`/opt/core-services/litellm/AGENTS.md`](../litellm/AGENTS.md) - Quick reference for Docker-only requirement
-- [`/opt/core-services/litellm/.github/instructions/instructions.md`](../litellm/.github/instructions/instructions.md) - Full deployment guide
+The deployed Core Services role and security boundaries are described by the
+root [architecture baseline](../.github/architecture-summary.md). Upstream
+File Browser documentation remains useful for application features but does
+not define the local automation stack.
 
 ---
 

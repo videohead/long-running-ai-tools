@@ -1,211 +1,62 @@
-# agent-framework-service - Docker-Only Deployment Guide
+---
+applyTo: "agent-framework-service/**"
+---
+# Agent Framework instructions
 
-## ⚠️ Critical Rule: Docker-Only
+Agent Framework is the execution harness for long-running project-work
+sessions. It resolves project profiles, assembles scoped context, plans work,
+runs approved MCP tools, checkpoints steps, retrieves bounded memory, and
+evaluates observable evidence.
 
-**Agent Framework Service MUST run exclusively in Docker.** Do not attempt to run this service on the host machine.
+Read:
 
-## Why Docker-Only?
+- [`../../../docs/long-running-project-work.md`](../../../docs/long-running-project-work.md)
+- [`../../../docs/pipeline-stages.md`](../../../docs/pipeline-stages.md)
+- [`../../../docs/agent-task-routing.md`](../../../docs/agent-task-routing.md)
+- [`../../../docs/durable-progress-streaming.md`](../../../docs/durable-progress-streaming.md)
+- [`../../../docs/project-context-memory.md`](../../../docs/project-context-memory.md)
+- [`../../README.md`](../../README.md)
 
-- **Isolation**: Dependencies and configuration are contained and won't conflict with the host
-- **Resource Management**: CPU, memory, and GPU resources are properly allocated and limited
-- **Port Management**: All ports are mapped consistently through Docker networking
-- **Easy Restart**: Clean stop/start cycles through Docker Compose
-- **Consistency**: Ensures the entire stack behaves identically across environments
-- **Security**: Containerization provides boundaries between services
+## Ownership and boundaries
 
-## Stack Architecture
+- The planner and evaluator have no mutation tools. Only the generator may
+  invoke approved host/browser capabilities.
+- LiteLLM performs inference. It does not own MCP execution.
+- Ubuntu MCP owns host files, commands, packages, Docker, and background jobs.
+  Browser MCP owns browser state and artifacts.
+- Session JSONB is authoritative for a task's plan, working context, step
+  checkpoints, verdict, and memory events.
+- Gateway/Hatchet owns platform admission and run authority for configured
+  operators. Agent Framework remains the planner/generator/evaluator.
+- `agent_v1` uses Agent Framework step checkpoints. Do not insert LangGraph
+  automatically; graphs are explicit typed tasks or `langgraph_submit` children.
 
-agent-framework-service is part of the larger AI Agent Stack. All services coordinate through Docker networking:
+## Completion and recovery
 
-```
-┌─────────────────────────────────────────────┐
-│          AI Agent Stack (All Docker)         │
-├─────────────────────────────────────────────┤
-│ • Chatbot (port 3000)                       │
-│ • LiteLLM Proxy (port 4200)                 │
-│ • Agent Framework Service                   │
-│ • Ubuntu MCP Server (port 8001)             │
-│ • ComfyUI (port 8188)                       │
-│ • VideoBrain (port 8936)                    │
-│ • Morphazoid (port 8935)                    │
-│ • AudioBrain (port 8937)                    │
-│ • vLLM Model Servers (port 11434)           │
-│ • PostgreSQL Databases                      │
-│ • Traefik Reverse Proxy                     │
-└─────────────────────────────────────────────┘
+- Distinguish `completed`, `incomplete`, `verified`, `partial`, `failed`, and
+  `cancelled`. Do not collapse transport or evaluator uncertainty into success.
+- Persist working state before returning an error where the operation permits.
+- A task session may already have external effects after timeout or failure.
+  Continuation must inspect that session and project state before replay.
+- Keep one active run per Agent Framework session; overlapping work must not
+  race checkpoints.
+- Preserve subject, chat, run, task, project, and child-lineage IDs in status
+  and structured logs.
+- Treat memory as scoped, expiring, untrusted reference context. It must not
+  determine project identity, path, validation strategy, or completion.
 
-HOST OS (Ubuntu)
-├─ System Services (SSH, DNS, etc.)
-└─ Docker Engine
-   └─ Docker Network Bridge
-      └─ All Application Services (NEVER on host)
-```
+## Changes and validation
 
-## Startup
+The harness image bakes source. Rebuild and recreate after changes:
 
-**Always use the main stack startup script (recommended):**
-```bash
-bash /opt/core-services/scripts/stack start
-```
-
-This ensures proper dependency ordering and health checks.
-
-**Alternative - start just this service's Docker Compose:**
 ```bash
 cd /opt/core-services/agent-framework-service
-docker-compose up -d
-docker-compose logs -f
+docker compose build agent-framework
+docker compose up -d --force-recreate agent-framework agent-framework-mcp
+cd /opt/core-services
+./test-utilities/run agent-framework
 ```
 
-## Shutdown
-
-**Use the main stack shutdown script:**
-```bash
-bash /opt/core-services/scripts/stack stop
-```
-
-**Or stop just this service:**
-```bash
-cd /opt/core-services/agent-framework-service
-docker-compose down
-```
-
-## Verification
-
-Check that the service is running in Docker (not on host):
-```bash
-# Should show the container running
-docker ps --filter "name=Agent Framework Service"
-
-# Should show port mappings
-docker ps --filter "name=Agent Framework Service" --format "{{.Ports}}"
-
-# Check health
-docker ps --filter "name=Agent Framework Service" --format "{{.Status}}"
-```
-
-## Configuration
-
-### Environment Variables
-
-Configuration is managed through:
-- `.env` file in the project directory (gitignored)
-- `docker-compose.yml` or `compose.yaml` for Docker configuration
-- Mounted config volumes in the container
-
-**Do not edit these on the host.** To change configuration:
-
-1. Edit `.env` or docker-compose file
-2. Rebuild: `docker-compose build`
-3. Restart: `docker-compose up -d`
-
-### Secrets & Credentials
-
-**Security rule**: Never commit secrets to git.
-
-- Secrets are stored in `/opt/core-services/agent-framework-service/.env` (gitignored)
-- Reference with `env_file` in `docker-compose.yml`
-- File permissions should be `600` (owner read/write only)
-
-## Troubleshooting
-
-### Service won't start
-
-1. Check Docker is running: `docker ps`
-2. Check compose file is valid: `docker-compose config`
-3. Review logs: `docker-compose logs -f`
-4. Check port conflicts: `ss -tuln | grep <PORT>`
-
-### Service crashed
-
-1. Check container logs: `docker logs <container-name>`
-2. Verify resource availability: `docker stats`
-3. Check environment variables: `docker inspect <container-name>`
-4. Restart: `docker-compose restart`
-
-### Port already in use
-
-If port conflicts occur:
-1. Identify conflicting process: `ss -tuln | grep <PORT>`
-2. If it's another Docker container: stop it via compose
-3. If it's a host process: **this is a misconfiguration** — the service should be in Docker
-4. Update port in `.env` if needed: `PORT=XXXXX`
-
-### Run stops with "Function invocation limit reached before a final answer could be produced"
-
-The run exhausted its **inner** tool-call budget: the model roundtrips allowed
-within a *single* agent run (`HARNESS_MAX_FUNCTION_ITERATIONS`, default 40). This
-is a different ceiling from `MAX_RUN_ITERATIONS`, which only bounds how many
-times the agent is re-run while todos remain — **raising `MAX_RUN_ITERATIONS`
-does not help here.**
-
-Such a run is now reported with `finish_reason: "invocation_limit"` and emits an
-`invocation_limit` trace event. Confirm the ceiling actually in force:
-
-```bash
-docker logs agent-framework 2>&1 | grep "Maximum iterations reached" | tail -5
-```
-
-Usually the budget is being wasted on retries of one slow tool (a read stalling
-at the 300s MCP timeout retries 3 times) rather than genuinely needed. Diagnose
-before raising it.
-
-Full diagnosis, tuning guidance, and runbook:
-[→ `docs/harness-invocation-budget.md`](../../../docs/harness-invocation-budget.md)
-
-## Logs
-
-View real-time logs:
-```bash
-docker-compose logs -f
-```
-
-View specific container:
-```bash
-docker logs -f <container-name>
-```
-
-## Maintenance
-
-### Updating the Service
-
-```bash
-# Pull latest images
-docker-compose pull
-
-# Rebuild and restart
-docker-compose up -d --build
-
-# Check status
-docker-compose ps
-```
-
-### Cleaning Up
-
-```bash
-# Stop and remove containers
-docker-compose down
-
-# Remove images (if needed)
-docker rmi <image-name>
-
-# Clean up unused Docker resources
-docker system prune
-```
-
-## References
-
-For detailed deployment guidance for the entire stack, see:
-- [`/opt/core-services/litellm/AGENTS.md`](../../litellm/AGENTS.md) - Quick reference guide
-- [`/opt/core-services/litellm/.github/instructions/instructions.md`](../../litellm/.github/instructions/instructions.md) - Comprehensive deployment guide
-- [`/opt/README.md`](../../README.md) - Main project documentation
-
-## Support
-
-If this service needs to run on the host (outside Docker):
-1. **Document why** in this file with specific requirements
-2. **Get approval** from the project maintainer
-3. **Update all documentation** to reflect the exception
-4. **Monitor** for port conflicts and dependency issues
-
-Default expectation: **Docker-only, all services, always.**
+Focused Docker and endpoint commands in
+[`../../README.md`](../../README.md) remain authoritative. For tool budgets,
+use [`../../../docs/harness-invocation-budget.md`](../../../docs/harness-invocation-budget.md).

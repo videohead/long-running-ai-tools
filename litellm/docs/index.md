@@ -1,4 +1,12 @@
 # *🚅 litellm*
+
+> Core Services reference note: the local deployment uses a pinned Docker image,
+> [`../docker-compose.yml`](../docker-compose.yml), [`../config.yaml`](../config.yaml),
+> and the local model/secret mounts. This directory retains upstream product
+> documentation; it is not the authority for the deployed stack. Start with the
+> local [`../README.md`](../README.md) and
+> [`../../docs/long-running-project-work.md`](../../docs/long-running-project-work.md).
+
 a light 100 line package to simplify calling OpenAI, Azure, Cohere, Anthropic APIs 
 
 ###### litellm manages:

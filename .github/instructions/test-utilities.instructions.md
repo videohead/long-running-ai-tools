@@ -32,3 +32,6 @@ Run supported suites through `/opt/core-services/test-utilities/run`:
 - Add a suite only when it owns a distinct dependency environment or test
   command. Prefer extending the runner over copying orchestration into each
   service.
+- Prefer tests that prove durable task ownership, recovery, and observable
+  project effects. Do not use a model's success-shaped prose as an assertion;
+  verify state, files, process output, task lineage, and terminal status.

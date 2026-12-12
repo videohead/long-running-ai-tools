@@ -1,6 +1,9 @@
 # Operations contract
 
 The project has one checkout and one production Compose entrypoint.
+Its operational purpose is to keep a chat session as the control surface for
+long-running project implementation: identity and model selection remain
+chat-scoped, while Agent Framework owns tool work, checkpoints, and evidence.
 
 | Purpose | Location or name |
 | --- | --- |
@@ -45,15 +48,16 @@ sort after priced models. This is a catalog check, not an inference audit. The
 resolved default is returned to the browser so stale model cookies are corrected.
 Tool-capable picker selections remain the conversational and orchestration
 model. If a selected model is marked tool-disabled, the turn uses the resolved
-default when it supports tools, or another advertised tool-capable model. Agent
-Framework tasks do not inherit the picker model; the harness resolves its own
-healthy tool-capable executor.
+default when it supports tools, or another advertised tool-capable model.
+Delegated Agent Framework tasks inherit the pinned model from the chat.
 Title generation always uses the configured default and falls back to a
 local text title if that request fails. If the default is absent from the
 inventory, the selector does not automatically choose a remote model.
 
 The Agent Framework harness uses the same LiteLLM endpoint and model inventory
-directly.
+directly. Durable and legacy delegations forward the chat's pinned model ID;
+Agent Framework uses that explicit override across its planner, generator, and
+evaluator stages.
 
 Delegated task progress renders inline in the assistant message as a compact
 activity line and step timeline. Final Agent Framework output is not shown as a
@@ -89,3 +93,5 @@ For frequent project work, use explicit profile tags such as `@audiobrain` or
 `@videobrain` in `/durable` requests. See the platform
 [structured task cookbook](../../docs/structured-task-cookbook.md) for complete
 tag listings, request templates, Task Gateway JSON, and LangGraph examples.
+See [long-running project work](../../docs/long-running-project-work.md) for
+the completion, partial-effect, and continuation contract.

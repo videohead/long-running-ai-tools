@@ -1,5 +1,10 @@
 # Project context and memory
 
+This is supporting state for long-running project sessions. Project profiles
+identify the work; task JSONB records authoritative progress; semantic memory
+supplies bounded reusable facts and cannot establish that a project change is
+complete.
+
 This document defines how the agent platform identifies projects, carries authoritative task context, retrieves semantic memory, and removes stale data.
 
 ## Context layers

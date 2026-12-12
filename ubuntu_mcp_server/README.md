@@ -1,457 +1,138 @@
-# ⚠️ Docker-Only Deployment
+# Ubuntu MCP Server
 
-**This service MUST run exclusively in Docker.** Do not attempt to run it on the host machine.
+This service is the policy-controlled host capability provider for Core
+Services. It allows Agent Framework to read and modify project files, execute
+approved commands, inspect the host, and use Docker as part of a long-running
+project-work session.
 
-## Why Docker-Only?
+It is an execution boundary, not an autonomous agent. The chatbot cannot call
+it directly. Agent Framework owns planning and verification, then invokes this
+MCP server with the configured tools and constraints.
 
-- **Isolation**: Dependencies and configuration are contained and won't conflict with the host
-- **Resource Management**: CPU, memory, and GPU resources are properly allocated and limited
-- **Port Management**: All ports are mapped consistently through Docker networking
-- **Easy Restart**: Clean stop/start cycles through Docker Compose
-- **Consistency**: Ensures the entire stack behaves identically across environments
+## Security model
 
-## Startup
+The container mounts the host root read-write at `/host` and mounts the Docker
+socket. Despite the container boundary, this service must be treated as
+host-equivalent privilege.
 
-**Use the main stack script (recommended):**
-```bash
-bash /opt/core-services/scripts/stack start
-```
+Primary controls are:
 
-**Or start this service's Docker Compose directly:**
-```bash
-cd /opt/PROJECT_NAME
-docker-compose up -d
-docker-compose logs -f
-```
+- bearer authentication on the `/mcp` transport;
+- a read-only effective policy at [`server/policy.json`](server/policy.json);
+- path and symlink validation;
+- command allowlists, denylists, timeouts, and output limits;
+- protected-container rules for Docker actions;
+- structured action logging;
+- loopback-only port publication.
 
-## Shutdown
+`/health` and `/policy` remain unauthenticated for local diagnostics. They must
+not be used as evidence that an MCP command is authorized.
 
-**Via main stack script:**
-```bash
-bash /opt/core-services/scripts/stack stop
-```
-
-**Or stop this service's Docker Compose:**
-```bash
-cd /opt/PROJECT_NAME
-docker-compose down
-```
-
-## Documentation
-
-For comprehensive deployment and configuration details, see:
-- [`/opt/core-services/litellm/AGENTS.md`](../litellm/AGENTS.md) - Quick reference for Docker-only requirement
-- [`/opt/core-services/litellm/.github/instructions/instructions.md`](../litellm/.github/instructions/instructions.md) - Full deployment guide
-
----
-
-# Secure Ubuntu MCP Server
-
-> 🔒 **Security-First** Model Context Protocol server for safe Ubuntu system operations
-
-A hardened, production-ready [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that provides AI assistants with **secure, controlled access** to Ubuntu system operations. Built with comprehensive security controls, audit logging, and defense-in-depth principles.
-
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
-[![Security Focused](https://img.shields.io/badge/security-focused-green.svg)](#security-features)
-[![MCP Compatible](https://img.shields.io/badge/MCP-compatible-blue.svg)](https://modelcontextprotocol.io/)
-
-## ✨ Key Features
-
-### 🛡️ Security-First Architecture
-- **Path traversal protection** - Symlink resolution with allowlist/denylist controls
-- **Command sanitization** - Shell injection prevention with safe argument parsing
-- **Resource limits** - File size, execution timeouts, and output size controls
-- **Comprehensive audit logging** - All operations logged with user attribution
-- **Defense in depth** - Multiple security layers with fail-safe defaults
-
-### 🎯 Core Capabilities
-- **File Operations** - Read, write, and list directories with permission validation
-- **Command Execution** - Safe shell command execution with whitelist/blacklist filtering
-- **System Information** - OS details, memory, and disk usage monitoring
-- **Package Management** - APT package search and listing (installation requires explicit config)
-
-### 🏗️ Production Ready
-- **Modular design** with clear separation of concerns
-- **Comprehensive error handling** with meaningful error messages
-- **Extensive test suite** including security validation tests
-- **Configurable policies** for different use cases and environments
-- **Zero-dependency security** - Core security doesn't rely on external packages
-
-## 🚀 Quick Start
-
-### Prerequisites
-- Ubuntu 18.04+ (tested on 20.04, 22.04, 24.04)
-- Python 3.9 or higher
-- Standard Unix utilities (ls, cat, echo, etc.)
-
-### Installation
+Changing or bypassing the policy can compromise the host. Review the current
+policy with:
 
 ```bash
-# Clone the repository
-git clone https://github.com/yourusername/secure-ubuntu-mcp.git
-cd secure-ubuntu-mcp
-
-# Create and activate virtual environment
-python3 -m venv .venv
-source .venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Verify installation with built-in tests
-python main.py --test
+curl -fsS http://127.0.0.1:8001/policy | jq
 ```
 
-### Basic Usage
+## Deployment
+
+Use Docker only. Prefer the integrated stack:
 
 ```bash
-# Start with secure policy (recommended)
-python main.py --policy secure
-
-# Start with development policy (more permissive)
-python main.py --policy dev
-
-# Test security measures
-python main.py --security-test
+cd /opt/core-services
+./scripts/stack start
+./scripts/stack status
 ```
 
-## 🔧 Integration
-
-### Claude Desktop
-
-#### Getting Claude Desktop on Linux
-
-**Official Support**: Claude Desktop doesn't officially support Linux, but the community has created solutions!
-
-**Recommended Method**: Use the community Debian package by @aaddrick:
+Focused lifecycle:
 
 ```bash
-# Download and install Claude Desktop for Linux
-wget https://github.com/aaddrick/claude-desktop-debian/releases/latest/download/claude-desktop_latest_amd64.deb
-sudo dpkg -i claude-desktop_latest_amd64.deb
-sudo apt-get install -f  # Fix any dependency issues
+cd /opt/core-services/ubuntu_mcp_server
+docker compose up -d --build
+docker compose logs -f ubuntu-mcp
+docker compose down
 ```
 
-For other methods and troubleshooting, see: https://github.com/aaddrick/claude-desktop-debian
+The service publishes loopback port `8001`. Its shared MCP bearer key is
+provided from
+`agent-framework-service/.env.mcp-bridge` through a read-only bind mount and
+`MCP_BRIDGE_ENV_FILE`.
 
-#### Configuration
+The Compose project also mounts:
 
-Once Claude Desktop is installed, add to your configuration (`~/.config/claude-desktop/claude_desktop_config.json`):
+- `/host` as the read-write host filesystem;
+- `/var/run/docker.sock` for approved Docker commands;
+- `ubuntu-mcp-data` for service-owned state;
+- `server/` and the local virtual environment as read-only runtime inputs.
 
-```json
-{
-  "mcpServers": {
-    "secure-ubuntu": {
-      "command": "/path/to/secure-ubuntu-mcp/.venv/bin/python3",
-      "args": ["/path/to/secure-ubuntu-mcp/main.py", "--policy", "secure"],
-      "env": {
-        "MCP_LOG_LEVEL": "INFO"
-      }
-    }
-  }
-}
-```
+## Available capabilities
 
-> ⚠️ **Important**: Use absolute paths and the virtual environment Python interpreter
+The deployed MCP tool inventory is defined in the service implementation. At a
+high level it includes:
 
-**Verification**: After restarting Claude Desktop, you should see "secure-ubuntu" listed as a connected server, and Claude will have access to system control tools.
+- file and directory inspection, creation, and modification;
+- command execution subject to the active policy;
+- system and disk information;
+- approved package inspection and operations;
+- Docker inspection and container/image actions;
+- bounded background-job management;
+- policy and health inspection.
 
-### Other MCP Clients
+Agent Framework exposes these tools only to the implementation stage. The
+planner and evaluator remain tool-free so planning and verification do not
+silently mutate the host.
 
-The server implements the standard MCP protocol and works with any MCP-compatible client:
+## Project-work behavior
 
-```python
-# Example with mcp Python client
-import asyncio
-from mcp.client import ClientSession
+Before implementation work, Agent Framework resolves the project's canonical
+path and instruction files. Tool commands should use that root, preserve
+unrelated changes, and run the project's documented validation strategy.
 
-async def example():
-    # Connect to the server
-    # Implementation depends on your MCP client
-    pass
-```
+Long-running requests are checkpointed outside the MCP server. If the agent
+process, chat connection, or model call is interrupted, tool effects already
+completed by the MCP service do not automatically roll back. A retry must
+inspect the project and task session first.
 
-## 🛡️ Security Policies
+Do not infer:
 
-### Secure Policy (Default)
-Recommended for production and untrusted environments:
+- from an accepted MCP call that every requested change completed;
+- from a command's model summary that the command exited successfully;
+- from a transient connection failure that the original tool call had no
+  external effect.
 
-- **Allowed Paths**: `~/`, `/tmp`, `/var/tmp`
-- **Forbidden Paths**: `/etc`, `/root`, `/boot`, `/sys`, `/proc`, `/dev`, `/usr`, `/bin`, `/sbin`
-- **Command Whitelist**: `ls`, `cat`, `echo`, `pwd`, `whoami`, `date`, `find`, `grep`, `apt` (search only)
-- **Resource Limits**: 1MB files, 15s timeouts, 256KB output
-- **Sudo**: Disabled
-- **Shell Execution**: Disabled (uses safe direct execution)
+See [`../docs/long-running-project-work.md`](../docs/long-running-project-work.md)
+for the session completion contract.
 
-### Development Policy
-More permissive for development environments:
+## Policy changes
 
-- **Additional Allowed Paths**: `/opt`, `/usr/local`
-- **Fewer Restrictions**: Access to more system areas
-- **Larger Limits**: 10MB files, 60s timeouts, 1MB output
-- **More Commands**: Most development tools allowed
-- **Sudo**: Still disabled by default (can be enabled)
-
-### Custom Policies
-
-Create your own security policy:
-
-```python
-from main import SecurityPolicy
-
-custom_policy = SecurityPolicy(
-    allowed_paths=["/your/custom/paths"],
-    forbidden_paths=["/sensitive/areas"],
-    allowed_commands=["safe", "commands"],
-    forbidden_commands=["dangerous", "commands"],
-    max_command_timeout=30,
-    allow_sudo=False,  # Use with extreme caution
-    audit_actions=True
-)
-```
-
-In the Docker deployment, the active policy is loaded from the read-only
-`server/policy.json` file (override its path with `SECURITY_POLICY_FILE`). The
-loopback-only Streamable HTTP server exposes `GET /policy` with the effective
-settings; it does not permit remote policy mutation. Validate policy changes
-with:
+Policy is loaded from `server/policy.json`. Keep changes narrow and test them
+against the actual container deployment:
 
 ```bash
+cd /opt/core-services/ubuntu_mcp_server
 docker compose run --rm --no-deps \
   -v "$PWD/test_policy_config.py:/app/test_policy_config.py:ro" \
   --entrypoint python ubuntu-mcp -m unittest -v test_policy_config
 ```
 
-## 🔍 Available Tools
+After changing an allowlist or container protection rule, rebuild and recreate
+the service, inspect `/policy`, and run a focused permitted and denied probe.
+Never weaken a rule solely to make a task pass.
 
-### File Operations
-- `list_directory(path)` - List directory contents with metadata
-- `read_file(file_path)` - Read file contents with size validation
-- `write_file(file_path, content, create_dirs=False)` - Write with atomic operations
-
-### System Operations
-- `execute_command(command, working_dir=None)` - Execute shell commands safely
-- `get_system_info()` - Get OS, memory, and disk information
-
-### Package Management
-- `search_packages(query)` - Search APT repositories
-- `install_package(package_name)` - Check package availability (listing only)
-
-### Docker Container Management
-Via `execute_command` with the `docker` CLI (allowlisted in the secure policy),
-against the host daemon through the bind-mounted `/var/run/docker.sock`:
-- Read-only: `docker ps -a`, `docker logs --tail 50 <name>`, `docker inspect <name>`, `docker stats --no-stream`
-- Mutating: `docker start|stop|restart <name>` — blocked for protected core-stack
-  containers (`DOCKER_PROTECTED_CONTAINERS` in `server/main.py`): traefik,
-  litellm, agent-framework, ubuntu-mcp-server, chatbot, guarded model trials.
-- Configuration changes: edit the service's compose file with
-  `write_file`/`update_file`, then `docker restart <name>` (or recreate manually on the host).
-
-## 🔒 Security Features
-
-### Protection Against Common Attacks
-
-**Path Traversal Prevention**:
-```bash
-# These are all blocked:
-../../../etc/passwd
-/etc/passwd
-/tmp/../etc/passwd
-symlinks_to_sensitive_files
-```
-
-**Command Injection Prevention**:
-```bash
-# These are all blocked:
-echo hello; rm -rf /
-echo `cat /etc/passwd`
-echo $(whoami)
-ls | rm -rf /
-```
-
-**Resource Exhaustion Protection**:
-- File size limits prevent memory exhaustion
-- Execution timeouts prevent hanging processes
-- Output size limits prevent log flooding
-- Directory listing limits prevent enumeration attacks
-
-### Audit Trail
-
-All operations are logged with:
-- User attribution
-- Timestamp and operation type
-- Full path resolution
-- Success/failure status
-- Security violation details
-
-## 🧪 Testing
-
-### Functionality Tests
-```bash
-# Test core functionality
-python main.py --test
-```
-
-### Security Validation
-```bash
-# Run comprehensive security tests
-python main.py --security-test
-```
-
-### Manual Testing
-```bash
-# Test MCP protocol directly
-python test_client.py --simple
-```
-
-## 📊 Example Usage
-
-Once integrated with an AI assistant:
-
-**System Monitoring**:
-> "Check my system status and disk space"
-
-**File Management**:
-> "List the files in my home directory and show me the largest ones"
-
-**Development Tasks**:
-> "Check if Python is installed and show me the version"
-
-**Log Analysis**:
-> "Look for any error files in my project directory"
-
-## ⚙️ Configuration
-
-### Environment Variables
-- `MCP_LOG_LEVEL` - Logging level (DEBUG, INFO, WARNING, ERROR)
-- `MCP_POLICY` - Security policy (secure, dev)
-- `MCP_CONFIG_PATH` - Path to custom configuration file
-
-### Configuration File
-Create `config.json` for custom settings:
-
-```json
-{
-  "server": {
-    "name": "secure-ubuntu-controller",
-    "version": "1.0.0",
-    "log_level": "INFO"
-  },
-  "security": {
-    "policy_name": "secure",
-    "allowed_paths": ["~/", "/tmp"],
-    "max_command_timeout": 30,
-    "allow_sudo": false,
-    "audit_actions": true
-  }
-}
-```
-
-## 🛠️ Development
-
-### Adding New Tools
-
-```python
-@mcp.tool("your_tool_name")
-async def your_tool(param: str) -> str:
-    """Tool description for AI assistant"""
-    try:
-        # Use controller methods for safe operations
-        result = controller.safe_operation(param)
-        return json.dumps(result, indent=2)
-    except Exception as e:
-        return json.dumps({"error": str(e)}, indent=2)
-```
-
-### Extending Security
-
-```python
-def create_custom_policy() -> SecurityPolicy:
-    """Create a custom security policy"""
-    return SecurityPolicy(
-        allowed_paths=["/your/paths"],
-        forbidden_commands=["dangerous", "commands"],
-        # ... other settings
-    )
-```
-
-## 🔧 Troubleshooting
-
-### Common Issues
-
-**"Server appears to hang"**
-- This is normal! MCP servers run continuously and communicate via stdio
-- The server is waiting for MCP protocol messages
-
-**"ModuleNotFoundError: No module named 'mcp'"**
-- Ensure you're using the virtual environment Python interpreter
-- Check your Claude Desktop config uses the full path to `.venv/bin/python3`
-
-**"SecurityViolation" errors**
-- Check if the path/command is allowed by your security policy
-- Review audit logs at `/tmp/ubuntu_mcp_audit.log`
-- Consider using development policy for testing
-
-**"Permission denied" errors**
-- Verify your user has access to the requested paths
-- Check file/directory permissions with `ls -la`
-
-### Debug Mode
+## Logs and troubleshooting
 
 ```bash
-# Enable verbose logging
-python main.py --log-level DEBUG --policy secure
-
-# Check audit logs
-tail -f /tmp/ubuntu_mcp_audit.log
+docker compose logs --since=30m ubuntu-mcp
+curl -fsS http://127.0.0.1:8001/health
+curl -fsS http://127.0.0.1:8001/policy | jq
+cd /opt/core-services && ./scripts/stack trace RUN_ID
 ```
 
-## 🤝 Contributing
+For shared-key rotation and MCP troubleshooting, use
+[`../docs/tool-chain-logging.md`](../docs/tool-chain-logging.md) and
+[`../docs/new-architecture.md`](../docs/new-architecture.md).
 
-We welcome contributions! Please see our [Contributing Guidelines](CONTRIBUTING.md) for details.
-
-### Development Setup
-1. Fork the repository
-2. Create a feature branch: `git checkout -b feature/amazing-feature`
-3. Make your changes with tests
-4. Ensure all tests pass: `python main.py --test && python main.py --security-test`
-5. Submit a pull request
-
-### Code Standards
-- Follow PEP 8 style guidelines
-- Add type hints for all public functions
-- Include comprehensive docstrings
-- Write tests for new functionality
-- Maintain security-first principles
-
-## 📄 License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## 🔐 Security Disclosure
-
-If you discover a security vulnerability, please email [radjackbartok@proton.me] instead of creating a public issue. We take security seriously and will respond promptly.
-
-## 🙏 Acknowledgments
-
-- [Model Context Protocol](https://modelcontextprotocol.io/) team for the excellent protocol
-- Security researchers and the infosec community for best practices
-- Python security community for ongoing guidance
-
-## 📈 Roadmap
-
-- [ ] **Enhanced Logging** - Structured JSON logging with more context
-- [ ] **Container Support** - Docker integration and container-aware policies  
-- [ ] **Network Tools** - Safe networking utilities (ping, traceroute, etc.)
-- [ ] **Process Management** - Safe process monitoring and control
-- [ ] **Configuration UI** - Web interface for policy management
-- [ ] **Integration Tests** - Comprehensive end-to-end testing
-- [ ] **Performance Optimization** - Caching and performance improvements
-- [ ] **Multi-User Support** - Role-based access controls
-
----
-
-**Made for the security-conscious AI community**
-
-> 💡 **Pro Tip**: Start with the secure policy and gradually increase permissions as needed. It's easier to add permissions than to recover from a security incident!
+[`SECURITY.md`](SECURITY.md) contains the original service security guidance;
+the deployed policy, Compose mounts, and repository architecture summary take
+precedence when they differ.

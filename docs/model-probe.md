@@ -1,5 +1,8 @@
 # Model capability probe
 
+The probe checks whether a deployed model can sustain the interaction behavior
+needed by a project-work chat. It is not a task execution or completion check.
+
 Multi-turn diagnostic that measures whether a chat model can carry a complex
 task across several turns, not just answer a single prompt. This answers the
 operational question "is this model able to respond through multiple turns
@@ -7,8 +10,8 @@ of a hard challenge?" separately from "is this model listed by LiteLLM?"
 
 | Purpose | Location or name |
 | --- | --- |
-| Probe implementation | [`lib/ai/model-probe.ts`](../lib/ai/model-probe.ts) |
-| API endpoint | [`app/(chat)/api/models/probe/route.ts`](../app/(chat)/api/models/probe/route.ts) |
+| Probe implementation | [`chatbot/lib/ai/model-probe.ts`](../chatbot/lib/ai/model-probe.ts) |
+| API endpoint | [`chatbot/app/(chat)/api/models/probe/route.ts`](../chatbot/app/%28chat%29/api/models/probe/route.ts) |
 | Method | `POST /api/models/probe` |
 | Auth | Same `regular` user session guard as `GET /api/models` |
 | Cost | Up to 3 model calls per invocation |
@@ -133,6 +136,6 @@ items, in rough priority order:
 
 ## Related
 
-- Model discovery and capability catalog: [`lib/ai/litellm.ts`](../lib/ai/litellm.ts)
-- Model list endpoint: [`app/(chat)/api/models/route.ts`](../app/(chat)/api/models/route.ts)
+- Model discovery and capability catalog: [`chatbot/lib/ai/litellm.ts`](../chatbot/lib/ai/litellm.ts)
+- Model list endpoint: [`chatbot/app/(chat)/api/models/route.ts`](../chatbot/app/%28chat%29/api/models/route.ts)
 - Operations contract: [`operations.md`](../chatbot/docs/operations.md) (chatbot-scoped, stays in the chatbot repo)

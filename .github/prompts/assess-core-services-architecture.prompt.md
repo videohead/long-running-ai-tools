@@ -18,6 +18,11 @@ against repository source, especially Compose manifests, `scripts/stack`, API
 routes, service clients, persistence adapters, MCP policies, and deployment
 entrypoints. Report contradictions and unknown runtime facts explicitly.
 
+Evaluate how well the architecture supports its primary intent: long-running
+chat sessions that implement and validate real project work across interrupted
+model, process, and connection boundaries. Assess evidence of completion,
+partial-side-effect recovery, and safe continuation, not just chat availability.
+
 Additional priorities or future requirements supplied by the user:
 
 `${input:priorities:None supplied. Evaluate the current single-host deployment and identify the thresholds that would justify a larger redesign.}`

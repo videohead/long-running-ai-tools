@@ -5,6 +5,10 @@ LangGraph tasks. Architecture and ownership details remain in
 [agent-task-routing.md](agent-task-routing.md); context and memory policy remain
 in [project-context-memory.md](project-context-memory.md).
 
+Every example is meant to create a long-running implementation session with
+explicit scope, checkpointing, and verifiable acceptance criteria—not merely a
+one-turn chat response.
+
 ## Project tags
 
 | Tag | Canonical root | Runtime / validation strategy |
@@ -79,7 +83,9 @@ chat, shell history, or task payloads.
 ```
 
 `agent_v1` uses the MAF planner/generator/evaluator and MAF step checkpoints. It
-does not automatically run through LangGraph.
+does not automatically run through LangGraph. The planner and evaluator are
+tool-free; the generator executes one checkpointed plan step at a time. See
+[pipeline-stages.md](pipeline-stages.md) before changing this contract.
 
 ### Allowlisted LangGraph workflow
 

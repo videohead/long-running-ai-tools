@@ -1,3 +1,14 @@
+# File Browser documentation
+
+Within Core Services, this documentation describes the vendored file-management
+application. File Browser is a human convenience for browsing `/opt`; it is not
+the implementation or delegation engine for project-work sessions. Long-running
+changes and validation belong to Agent Framework and Ubuntu MCP.
+
+The upstream application is archived. Keep it behind the established proxy and
+leave command execution disabled. For the supported implementation path, see
+[`../../docs/long-running-project-work.md`](../../docs/long-running-project-work.md).
+
 <p align="center">
   <img src="../branding/banner.png" width="550"/>
 </p>

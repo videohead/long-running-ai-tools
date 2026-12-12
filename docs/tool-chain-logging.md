@@ -1,5 +1,10 @@
 # Tool chain logging
 
+Use these logs to reconstruct one project-work session across the chatbot,
+Agent Framework, Task Gateway/Hatchet, MCP services, and validation output.
+Trace IDs support evidence and recovery; they do not by themselves prove that
+the requested mutation completed.
+
 The chatbot is a thin Next.js frontend. It executes no host or MCP tools
 itself; it exposes UI-native AI SDK tools (create/edit/update-document,
 request-suggestions, get-weather, file upload) plus a single delegation tool,
@@ -8,6 +13,11 @@ agent-framework harness, which runs the multi-step loop and executes host
 tools through the MCP mesh. This page is the map: where each log lives, which
 event names mark each hop, and how to trace one delegated tool call end to
 end.
+
+Agent Framework records this execution as planner, generator, and evaluator
+stages. Durable tasks additionally emit one set of step events per checkpointed
+plan step. The exact stage names, time budgets, and prompt composition are in
+[pipeline-stages.md](pipeline-stages.md).
 
 ## The chain
 

@@ -1,0 +1,138 @@
+# Timeouts and timers across the platform
+
+Every timeout, poll interval, TTL, and budget that governs one delegated run
+or platform task, where it is defined, and which layer fires first. This is a
+repeated problem area: when a run "times out", the message usually comes from
+whichever layer has the *smallest* budget, not the one you were thinking of.
+Start with [the firing-order table](#firing-order-who-times-out-first).
+
+All values below were read from the code on 2026-12-12. Env overrides are
+listed where they exist.
+
+## The layered budget model
+
+A delegated run is bounded by several independent layers. Each layer only
+knows its own clock:
+
+```mermaid
+graph TD
+    A[chatbot delegate<br/>HARNESS_RUN_BUDGET_MS 1830s] --> B[harness /chat<br/>MAX_RUN_SECONDS 1800s]
+    B --> C[platform task<br/>TASK_MAX_STEP_SECONDS 600s per step]
+    C --> D[generator stage<br/>GENERATOR max_seconds 1800s]
+    D --> E[MCP tool calls<br/>request_timeout 300s / 120s]
+    E --> F[ubuntu-mcp execute_command<br/>max_command_timeout 15-60s]
+```
+
+The chatbot ceiling must stay above the harness ceiling; the harness ceiling
+must stay above any per-step ceiling; and so on. Raising an inner budget
+without raising the outer one just moves where the timeout surfaces.
+
+## Firing order: who times out first
+
+| Layer | Budget (default) | Fires as |
+|---|---|---|
+| ubuntu-mcp `execute_command` | 15s (restricted policy) / 60s (full policy) | tool error returned to the model |
+| browser-mcp navigation/click | 45s (`BROWSER_NAV_TIMEOUT_MS`) | tool error |
+| MCP request roundtrip (harness side) | 300s primary mesh, 120s browser peer | `ToolException` / MCP timeout |
+| Task-runner per-step | 600s (`TASK_MAX_STEP_SECONDS`) | `step_timeout` trace, step marked failed |
+| Generator stage ceiling | 1800s (`GENERATOR_CONFIG.max_seconds`) | stage timeout (usually pre-empted by the step timeout above) |
+| Planner stage | 120s | stage timeout |
+| Evaluator stage | 300s | stage timeout |
+| Harness `/chat` run | 1800s (`MAX_RUN_SECONDS`) | `run_timeout`, `finish_reason: "timeout"` |
+| Chatbot dispatcher | 1830s + 30s (`HARNESS_RUN_BUDGET_MS`) | `HeadersTimeoutError` / abort — should never fire if the layers below are respected |
+
+For platform tasks the 600s step timeout almost always fires before the
+generator's 1800s stage ceiling; see
+[pipeline-stages.md](pipeline-stages.md#generator).
+
+## Agent Framework service (`agent-framework-service/`)
+
+Defined in `app.py` unless noted. All are env-overridable.
+
+| Constant | Default | Env override | Purpose |
+|---|---|---|---|
+| `MAX_RUN_SECONDS` | 1800 | `MAX_RUN_SECONDS` | Hard ceiling for one `/chat` pipeline run; on expiry the run stops with `finish_reason: "timeout"` |
+| `RUN_ALERT_THRESHOLD_SECONDS` | = `MAX_RUN_SECONDS` | `RUN_ALERT_THRESHOLD_SECONDS` | When a long-run alert fires |
+| `TASK_MAX_STEP_SECONDS` | 600 | `TASK_MAX_STEP_SECONDS` | Per-plan-step `asyncio.timeout` in the task runner |
+| `TASK_MAX_TOTAL_SECONDS` | 604800 (7 days) | `TASK_MAX_TOTAL_SECONDS` | Total task deadline (`_deadline` in `task_runner.py`); exceeding it fails the task with `finish_reason: "timeout"` |
+| `DEPENDENCY_TIMEOUT_SECONDS` | 5 | `DEPENDENCY_TIMEOUT_SECONDS` | Per-probe HTTP timeout for the dependency checker (litellm, MCP, session store, memory) |
+| `DEPENDENCY_CHECK_INTERVAL_SECONDS` | 30 | `DEPENDENCY_CHECK_INTERVAL_SECONDS` | Dependency re-check cadence |
+| `_MODEL_CACHE_TTL` | 60 | — (code constant) | Cache TTL for `resolve_model()` results |
+| Model discovery HTTP | 5 | — | `httpx.AsyncClient(timeout=5)` in `resolve_model` |
+| MCP primary mesh | `request_timeout=300` | — | `MCPStreamableHTTPTool` for agent-framework-mcp |
+| MCP browser peer | `request_timeout=120` | — | `MCPStreamableHTTPTool` for browser-mcp |
+| `TASK_MEMORY_TTL_DAYS` | 14 | `TASK_MEMORY_TTL_DAYS` | Expiry for task memory records (`expires_at`) |
+| `TASK_MEMORY_MAX_AGE_DAYS` | 30 | `TASK_MEMORY_MAX_AGE_DAYS` | Max age for memory retrieval eligibility |
+
+Stage budgets live in `pipeline.py` (`PLANNER_CONFIG` / `GENERATOR_CONFIG` /
+`EVALUATOR_CONFIG`): planner 120s, generator 1800s, evaluator 300s; each
+stage is wrapped in `asyncio.timeout(stage.max_seconds)` inside `run_pipeline`.
+Generator iterations/output are `GENERATOR_MAX_ITERATIONS` (12) and
+`GENERATOR_MAX_OUTPUT_TOKENS` (4096) — see
+[pipeline-stages.md](pipeline-stages.md#tuning-knobs).
+
+Note: the dependency checker's 5s probe timeout is shorter than a full
+LiteLLM `/health` sweep (~19s with 187 endpoints registered). That is
+expected — the checker probes liveliness endpoints, not the full health
+sweep — but it means a slow `/health` call from other consumers will not be
+covered by this checker.
+
+## Chatbot (`chatbot/lib/ai/tools/delegate-agent-framework.ts`)
+
+| Constant | Default | Env override | Purpose |
+|---|---|---|---|
+| `HARNESS_RUN_BUDGET_MS` | 1,830,000 (1830s) | — (code constant) | Undici `headersTimeout`/`bodyTimeout` ceiling for the held-open `POST /chat`; must stay above `MAX_RUN_SECONDS * 1000` |
+| `PROGRESS_POLL_INTERVAL_MS` | 6000 | — | Poll cadence for `/runs/{session_id}/progress` while `/chat` is in flight |
+| `TASK_POLL_INTERVAL_MS` | 5000 | `CHATBOT_PLATFORM_POLL_INTERVAL_MS` | Poll cadence for platform-task status |
+| `TASK_MAX_WAIT_MS` | 86,400,000 (24h) | — (code constant) | Hard stop for the platform-task poll loop; on expiry the task is reported as still running |
+| `BUSY_SESSION_WATCH_TIMEOUT_MS` | 1,800,000 (1800s) | `CHATBOT_BUSY_SESSION_WATCH_TIMEOUT_MS` | Ceiling for watching a 409 "busy" session; matches `MAX_RUN_SECONDS` |
+| Poll retry policy | 3 retries, 200-2000ms backoff, factor 2 | — | Undici retry interceptor for idempotent GET polls (502/503/504 + connection errors) |
+| Misc `AbortSignal.timeout` | 4s / 5s / 10s / 180s | — | Short per-call aborts (progress ping, cancel ack, etc.) and 180s ceilings on direct harness calls |
+
+## MCP mesh
+
+| Service | Constant | Default | Env override | Purpose |
+|---|---|---|---|---|
+| ubuntu-mcp | `max_command_timeout` (restricted policy) | 15 | — | Cap for `execute_command` under the restricted security policy |
+| ubuntu-mcp | `max_command_timeout` (full policy) | 60 | — | Cap under the full policy |
+| browser-mcp | `NAV_TIMEOUT_MS` | 45000 | `BROWSER_NAV_TIMEOUT_MS` | Playwright timeout for navigate/click/type actions |
+
+## LiteLLM proxy (`core-services/litellm/`)
+
+| Setting | Value | Purpose |
+|---|---|---|
+| `proxy_config_reload_interval_seconds` | 3600 | Config re-read cadence |
+| Container healthcheck | interval 30s, timeout 10s, 3 retries, start_period 30s | Liveliness via `/health/liveliness` |
+| DB healthcheck | interval 1s, timeout 5s | `pg_isready` |
+
+There is no router-level `health_check_interval` or request timeout configured;
+`/health` is on-demand only (each call probes every registered endpoint, so
+its latency scales with model count — ~19s at 187 models).
+
+## Docker healthchecks (compose files)
+
+| Service | Interval | Timeout | Retries | Start period |
+|---|---|---|---|---|
+| agent-framework | 30s | 10s | 3 | 20s |
+| agent-framework-mcp | 30s | 10s | 3 | 10s |
+| session-store / memory | 30s | 5s | 3 | 10s |
+| litellm | 30s | 10s | 3 | 30s |
+| litellm-db | 1s | 5s | — | — |
+| chatbot-web | 10s | 5s | 18 | — |
+| hatchet | — | 3s | — | — |
+
+## Runbook: a run timed out — which layer?
+
+1. Read the error/finish message. `"Pipeline timed out after Ns"` → harness
+   `MAX_RUN_SECONDS`. `"Step timed out after Ns"` → `TASK_MAX_STEP_SECONDS`.
+   `"Task polling timed out after N hours"` → chatbot `TASK_MAX_WAIT_MS`.
+   `HeadersTimeoutError` → chatbot dispatcher budget fell below the harness
+   budget.
+2. Check the trace events for the run_id (`run_timeout`, `step_timeout`,
+   `stage_finish` durations) in the agent-framework logs — see
+   [tool-chain-logging.md](tool-chain-logging.md).
+3. Compare against the firing-order table above: the smallest enclosing
+   budget fired. Fix that layer's knob, and only raise outer layers if the
+   work genuinely needs more total time.
+4. After changing any env-based value, rebuild/restart the affected service;
+   the harness image bakes its code and reads env at container start.

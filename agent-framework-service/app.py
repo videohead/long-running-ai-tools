@@ -888,10 +888,18 @@ def build_pipeline_agents(
 
 
 def _mcp_header_provider(headers: dict[str, Any]) -> dict[str, str]:
-    """Add authentication headers for MCP bridge."""
+    """Add authentication headers for MCP bridge.
+
+    The provider receives the tool-call runtime kwargs (e.g. ``command`` for
+    execute_command), NOT an empty header dict. It must NOT mutate that dict:
+    agent_framework forwards the same kwargs onward to the MCP server as tool
+    arguments, so injecting "Authorization" here leaks it into the tool call
+    and, worse, every kwarg value (which may contain newlines) ends up as an
+    HTTP header value -> "Illegal header value" on reconnect.
+    """
     if MCP_BRIDGE_API_KEY:
-        headers["Authorization"] = f"Bearer {MCP_BRIDGE_API_KEY}"
-    return {k: str(v) for k, v in headers.items()}
+        return {"Authorization": f"Bearer {MCP_BRIDGE_API_KEY}"}
+    return {}
 
 
 mcp_tool = MCPStreamableHTTPTool(

@@ -5,6 +5,11 @@ Microsoft Agent Framework (MAF), the Task Gateway, Hatchet, and LangGraph. The
 important distinction is between **reasoning/capability ownership** and
 **durable execution ownership**.
 
+Read this after
+[long-running-project-work.md](long-running-project-work.md), which defines
+the user-facing purpose: a chat session is the durable workspace for
+implementing and validating project work.
+
 ## Component roles
 
 | Component | Owns | Does not own |
@@ -56,6 +61,12 @@ tool selection and enters the platform path directly.
 For a configured platform operator, `delegateToAgentFramework` also selects the
 platform path. Other users retain the legacy MAF `/tasks` path.
 
+Both destinations use the same stage contract: the planner and evaluator are
+tool-free, and only the generator can execute project tools. Direct `/chat`
+and `/route` calls run one pipeline cycle; durable `/tasks` work executes the
+generator one plan step at a time with a checkpoint after each step. Details are
+in [pipeline-stages.md](pipeline-stages.md).
+
 ## Full durable agent path (`agent_v1`)
 
 ```mermaid
@@ -75,10 +86,12 @@ sequenceDiagram
     H->>W: execute agent_v1
     W->>TR: POST /tasks (authenticated subject, derived session)
     TR->>TR: resolve project profiles + retrieve scoped memory
-    TR->>TR: planner
-    TR->>MCP: generator tool calls as required
-    TR->>TR: checkpoint working context + memory events per step
-    TR->>TR: evaluator
+    TR->>TR: tool-free planner
+    loop one checkpointed plan step
+        TR->>MCP: generator tools for current step
+        TR->>TR: checkpoint result + working context + memory events
+    end
+    TR->>TR: tool-free evaluator
     W->>TR: poll durable task session
     TR-->>W: status + verdict + response
     W-->>H: typed output + execution trace

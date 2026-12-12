@@ -1,6 +1,19 @@
-# ⚠️ Docker-Only Deployment
+# Agent Framework Service
 
-**This service MUST run exclusively in Docker.** Do not attempt to run it on the host machine.
+This service is the implementation harness for Core Services project-work
+sessions. It resolves project profiles, assembles durable context, produces a
+plan, executes approved tools, checkpoints each step, and evaluates actual
+results. It is the authority for agent execution, but not for queue admission:
+configured platform tasks are supervised externally by the Task Gateway and
+Hatchet.
+
+Read [`../docs/long-running-project-work.md`](../docs/long-running-project-work.md)
+for the end-to-end session contract.
+
+## Docker-only deployment
+
+This service MUST run exclusively in Docker. Do not attempt to run it on the
+host machine.
 
 ## Why Docker-Only?
 
@@ -33,7 +46,7 @@ any other directory, pass the file and project explicitly:
 ## Services in this project
 
 One image (`agent-framework-service:latest`, built from this directory) backs
-five Compose services:
+four Compose services:
 
 | Compose service | Container | Loopback port | Role |
 | --- | --- | --- | --- |
@@ -41,7 +54,7 @@ five Compose services:
 | `agent-framework-mcp` | `agent-framework-mcp` | `127.0.0.1:8642` | Streamable-HTTP MCP bridge for external MCP clients (VS Code Copilot Chat, etc.). |
 | `session-store` | `agent-framework-session-store` | `127.0.0.1:8012` | Durable session API (only component that talks to Postgres). |
 | `memory-service` | `agent-framework-memory` | `127.0.0.1:8003` | Scoped pgvector semantic memory + local FastEmbed embeddings. |
-| `scripts/init-env.sh` | host script | none | Provisions the MCP bridge bearer key into `.env.mcp-bridge` (mode 0600), preserving any existing key. Run by `scripts/stack start`. |
+| host `scripts/init-env.sh` | host script | none | Provisions the MCP bridge bearer key into `.env.mcp-bridge` (mode 0600), preserving any existing key. Run by `scripts/stack start`; it is not a Compose service. |
 
 Both `session-store` and `memory-service` connect to the **separate**
 `agent-vector-db` compose project (`docker-compose.vector.yml`, pgvector on
@@ -66,8 +79,9 @@ earlier `docker compose run` calls):
 cd /opt/core-services/agent-framework-service
 docker compose down --remove-orphans
 ```
-Omit `-v` so the named volumes (MCP secrets, embedding-model cache) survive; the
-pgvector data volume belongs to the `agent-vector-db` project and is untouched.
+Omit `-v` so the embedding-model cache survives; the MCP bearer key is an
+ignored host file. The pgvector data volume belongs to the `agent-vector-db`
+project and is untouched.
 The stack script's `down` verb does this orphan-removing teardown across all
 projects.
 
@@ -84,15 +98,19 @@ Recreating `agent-framework` does NOT recreate the `agent-framework-mcp` bridge
 
 ## Documentation
 
-For comprehensive deployment and configuration details, see:
-- [`/opt/core-services/litellm/AGENTS.md`](../litellm/AGENTS.md) - Quick reference for Docker-only requirement
-- [`/opt/core-services/litellm/.github/instructions/instructions.md`](../litellm/.github/instructions/instructions.md) - Full deployment guide
+For current platform behavior, use:
+
+- [`../docs/long-running-project-work.md`](../docs/long-running-project-work.md)
+- [`../docs/pipeline-stages.md`](../docs/pipeline-stages.md)
+- [`../docs/agent-task-routing.md`](../docs/agent-task-routing.md)
+- [`../docs/project-context-memory.md`](../docs/project-context-memory.md)
+- [`../docs/tool-chain-logging.md`](../docs/tool-chain-logging.md)
 
 ---
 
-# Agent Framework Service
+## Harness shape
 
-This service is the multiagent harness between the local model broker and MCP gateway:
+The service is the multiagent harness between the model broker and MCP gateway:
 
 ```text
 client -> agent-framework-service -> local Stage proxy -> local or LAN model
@@ -120,13 +138,19 @@ used by the harness for authenticated model discovery and inference.
 - `GET /ready` gates on LiteLLM, the session-store API, the memory service, and the harness MCP connection (loaded-tool count). The `model_router` and `mcp` (browser-mcp peer) dependency readings are advisory and shown in the body without gating readiness. Docker health uses this endpoint.
 - `GET /diagnostics` returns the redacted dependency snapshot, harness roles, MCP tool count, and the last 50 detected issues.
 - `POST /chat` runs planner → generator → evaluator and accepts `{"message":"...","session_id":"..."}`. Reuse the returned session ID for multi-turn state.
+- `POST /tasks` admits a checkpointed request-reply task and returns promptly.
+- `GET /tasks/session/{session_id}` projects the durable task for the chatbot
+  to poll, inspect, continue, or explain.
+- `POST /platform/tasks` admits an operator task through the Task Gateway and
+  Hatchet.
 
 ### Completion and partial work
 
-The generator resumes automatically while it has open todos, using the
-Agent Framework's built-in TODO continuation. A request is bounded to eight
-generator iterations and 30 minutes by default. The session is saved even
-when that time limit is reached; a timed-out request may already have changed host files.
+The synchronous pipeline is bounded by the 30-minute `MAX_RUN_SECONDS`
+ceiling. A durable task is different: it executes one generator invocation per
+plan step, with a 600-second default step timeout and a seven-day total budget.
+The session is saved at each step boundary even when a later step fails or
+times out; a timed-out request may already have changed host files.
 
 The response includes `status` (`completed` or `incomplete`), `pending_tasks`,
 and `finish_reason`, alongside `response`, `session_id`, and `model`. Only the
@@ -176,14 +200,20 @@ Project profiles can be selected explicitly with stable tags such as
 LangGraph child calls, direct Gateway JSON, and graph authoring steps are in
 [`../docs/structured-task-cookbook.md`](../docs/structured-task-cookbook.md).
 
-Every `/chat` and `/route` invocation runs a planner with no tools, a
-tool-enabled generator, and a no-tool evaluator. Workflow classifications are
-planner hints, not separate system-prompt agents. The evaluator verifies only
-the supplied plan and execution evidence; unverifiable claims are marked
-partial. Model and function calls pass through lifecycle middleware
+Every `/chat` and `/route` invocation runs one planner/generator/evaluator
+pipeline. Durable `/tasks` and `/platform/tasks` runs use the same agents but
+execute the generator once per plan step and checkpoint after each step.
+Workflow classifications are planner hints, not separate system-prompt agents.
+The evaluator verifies only the supplied plan and execution evidence;
+unverifiable claims are marked partial. Planner and evaluator remain tool-free.
+Model and function calls pass through lifecycle middleware
 (`before_model_call`, `after_model_call`, `before_tool_call`, and
 `after_tool_call`). Register application callbacks with
 `context_manager.hooks.register(event, callback)`.
+
+The detailed stage prompts, session isolation, per-step prompt composition,
+time/output budgets, trace events, and tuning variables are documented in
+[`../docs/pipeline-stages.md`](../docs/pipeline-stages.md).
 
 The session-store service exposes create/get/update/append/compact/reset/list
 operations over HTTP and persists MAF session state in the existing Postgres

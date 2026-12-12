@@ -1,111 +1,101 @@
-# ⚠️ Docker-Only Deployment
+# LiteLLM
 
-**This service MUST run exclusively in Docker.** Do not attempt to run it on the host machine.
+This project is the shared OpenAI-compatible model gateway for Core Services.
+It gives the chatbot and Agent Framework a stable model endpoint while keeping
+provider credentials and provider-specific routing behind a Docker-managed
+proxy.
 
-## Why Docker-Only?
+LiteLLM performs inference routing, model inventory, and usage accounting. It
+does not plan project work, own task state, or execute host and browser tools.
+Long-running execution belongs to the chat session and Agent Framework task
+contracts described in
+[`../docs/long-running-project-work.md`](../docs/long-running-project-work.md).
 
-- **Isolation**: Dependencies and configuration are contained and won't conflict with the host
-- **Resource Management**: CPU, memory, and GPU resources are properly allocated and limited
-- **Port Management**: All ports are mapped consistently through Docker networking
-- **Easy Restart**: Clean stop/start cycles through Docker Compose
-- **Consistency**: Ensures the entire stack behaves identically across environments
+## Deployment
 
-## Startup
+Run only through Docker. The integrated lifecycle command is:
 
-**Use the main stack script (recommended):**
 ```bash
-bash /opt/core-services/scripts/stack start
+cd /opt/core-services
+./scripts/stack start
+./scripts/stack status
 ```
 
-**Or start this service's Docker Compose directly:**
+For focused operation:
+
 ```bash
-cd /opt/PROJECT_NAME
-docker-compose up -d
-docker-compose logs -f
+cd /opt/core-services/litellm
+docker compose up -d
+docker compose ps
+docker compose logs -f litellm
+docker compose down
 ```
 
-## Shutdown
+The proxy is available on `127.0.0.1:4200`, and PostgreSQL is published on
+`127.0.0.1:5433`. LiteLLM also joins the external `ai-mesh` network for
+model-side integrations. Do not expose either database or proxy directly to
+the LAN or public internet without an independent authorization design.
 
-**Via main stack script:**
+## Configuration
+
+- [`config.yaml`](config.yaml) defines the deployed model routes and provider
+  adapters.
+- [`docker-compose.yml`](docker-compose.yml) pins the LiteLLM image and
+  publishes loopback ports.
+- [`entrypoint.sh`](entrypoint.sh) prepares model/runtime configuration before
+  the proxy starts.
+- `.env` holds deployment values and is intentionally ignored.
+- `.env.example` is the source-controlled shape for required settings.
+- Provider keys are mounted read-only from host-managed paths.
+
+The LiteLLM master key is required by Core Services clients. Store deployment
+keys in the designated secret files, not in Git, chat payloads, task state, or
+memory.
+
+## Consumers
+
+The chatbot uses LiteLLM for ordinary responses. Agent Framework uses a separate
+client per planner, generator, and evaluator stage, with request-selected model
+overrides when supplied by the chat.
+
+Model availability is distinct from capability readiness. A model can be
+listed by LiteLLM without supporting the function-calling or tool behavior a
+workflow needs. Use the chatbot probe endpoint and live canaries where model
+behavior matters:
+
 ```bash
-bash /opt/core-services/scripts/stack stop
+curl -fsS http://127.0.0.1:4200/health/liveliness
 ```
 
-**Or stop this service's Docker Compose:**
-```bash
-cd /opt/PROJECT_NAME
-docker-compose down
-```
+See [`../docs/model-probe.md`](../docs/model-probe.md) for the authenticated
+capability probe contract.
 
-## Documentation
+## Persistence and shared failure domain
 
-For comprehensive deployment and configuration details, see:
-- [`/opt/core-services/litellm/AGENTS.md`](../litellm/AGENTS.md) - Quick reference for Docker-only requirement
-- [`/opt/core-services/litellm/.github/instructions/instructions.md`](../litellm/.github/instructions/instructions.md) - Full deployment guide
+LiteLLM stores model routing and usage data in its PostgreSQL service. The
+chatbot also has a separate logical database and user on the same PostgreSQL
+server. Treat this as a shared host/database failure domain even though data
+and credentials are separated logically.
 
----
+Avoid running host schema or data maintenance through Agent Framework unless it
+is an explicit operational task with a reviewed backup and recovery plan.
 
-# *🚅 litellm*
+## Changing models
 
-> ⚠️ **DEPLOYMENT NOTE**: This LiteLLM deployment **MUST ONLY run in Docker**. See [AGENTS.md](AGENTS.md) for deployment instructions and stack architecture.
+When adding or replacing a model:
 
-[![PyPI Version](https://img.shields.io/pypi/v/litellm.svg)](https://pypi.org/project/litellm/)
-[![PyPI Version](https://img.shields.io/badge/stable%20version-v0.1.1-blue?color=green&link=https://pypi.org/project/litellm/0.1.1/)](https://pypi.org/project/litellm/0.1.1/)
-[![CircleCI](https://dl.circleci.com/status-badge/img/gh/BerriAI/litellm/tree/main.svg?style=svg)](https://dl.circleci.com/status-badge/redirect/gh/BerriAI/litellm/tree/main)
-[![ New Relea Tests](https://github.com/BerriAI/litellm/actions/workflows/tests.yml/badge.svg)](https://github.com/BerriAI/litellm/actions/workflows/tests.yml)
-[![Publish to PyPI](https://github.com/BerriAI/litellm/actions/workflows/publish_pypi.yml/badge.svg?branch=main)](https://github.com/BerriAI/litellm/actions/workflows/publish_pypi.yml) ![Downloads](https://img.shields.io/pypi/dm/litellm)
+1. Update `config.yaml` without committing credentials.
+2. Recreate the LiteLLM container.
+3. Confirm model discovery and liveness.
+4. Run the authenticated capability probe.
+5. Verify a simple chat and one long-running tool-capable delegation.
+6. Check usage and error classification logs.
 
-[![](https://dcbadge.vercel.app/api/server/wuPM9dRgDw)](https://discord.gg/wuPM9dRgDw)
+Do not infer that a project task can use a newly listed model until the
+function-calling path is exercised.
 
-a simple & light 100 line package to call OpenAI, Azure, Cohere, Anthropic API Endpoints 
-
-litellm manages:
-- translating inputs to completion and embedding endpoints
-- guarantees consistent output, text responses will always be available at `['choices'][0]['message']['content']`
-
-# usage
-
-Read the docs - https://litellm.readthedocs.io/en/latest/
-
-## quick start
-```
-pip install litellm
-```
-
-```python
-from litellm import completion
-
-## set ENV variables
-# ENV variables can be set in .env file, too. Example in .env.example
-os.environ["OPENAI_API_KEY"] = "openai key"
-os.environ["COHERE_API_KEY"] = "cohere key"
-
-messages = [{ "content": "Hello, how are you?","role": "user"}]
-
-# openai call
-response = completion(model="gpt-3.5-turbo", messages=messages)
-
-# cohere call
-response = completion("command-nightly", messages)
-
-# azure openai call
-response = completion("chatgpt-test", messages, azure=True)
-
-# openrouter call
-response = completion("google/palm-2-codechat-bison", messages)
-```
-Code Sample: [Getting Started Notebook](https://colab.research.google.com/drive/1gR3pY-JzDZahzpVdbGBtrNGDBmzUNJaJ?usp=sharing)
-
-Stable version
-```
-pip install litellm==0.1.1
-```
-
-# hosted version
-- [Grab time if you want access 👋](https://calendly.com/d/4mp-gd3-k5k/berriai-1-1-onboarding-litellm-hosted-version)
-
-# why did I build this 
-- **Need for simplicity**: My code started to get extremely complicated managing & translating calls between Azure, OpenAI, Cohere
-
-# Support
-Contact us at ishaan@berri.ai / krrish@berri.ai
+For architecture ownership, see
+[`../.github/architecture-summary.md`](../.github/architecture-summary.md).
+The upstream LiteLLM project documentation is useful for product features, but
+this README and the deployed Compose/configuration files define this local
+installation.

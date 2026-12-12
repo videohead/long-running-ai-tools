@@ -4,6 +4,11 @@ This directory builds the immutable Next.js `web` image used by the canonical
 root [`compose.yaml`](../../compose.yaml). It is image-build implementation,
 not a second deployment entrypoint.
 
+The image serves the user-facing long-running project chat UI. It keeps
+conversation and model state, delegates implementation work to Agent Framework,
+and renders verified or incomplete durable-task outcomes. It must not embed MCP
+host capabilities into the web process.
+
 The build context must contain a generated `model-catalog.json`. Git ignores
 that runtime inventory. The validator accepts metadata fields only and rejects
 credential-shaped values before the Next.js build starts.

@@ -1,15 +1,25 @@
-# Core Services Monorepo
+# Core Services: Long-Running Project-Work Sessions
 
-This repository contains the Docker-only services that make up the local agent
-platform on one host. It is organized as independently deployable Compose
-projects coordinated by [`scripts/stack`](scripts/stack).
+This repository is a Docker-managed, single-host platform for using long-running
+chat sessions to implement project work. A session can plan a change, edit host
+projects through policy-controlled tools, run containerized validation, preserve
+progress across turns, and report only work supported by execution evidence.
+
+This is not a generic chatbot template. The chat UI is the front door; Agent
+Framework is the implementation harness; the Task Gateway and Hatchet supervise
+durable operator tasks; LiteLLM supplies model routing; and Ubuntu/Browser MCP
+provide the execution capabilities.
+
+Start with the end-to-end behavior in
+[`docs/long-running-project-work.md`](docs/long-running-project-work.md), then
+use the focused documents below for architecture and operations.
 
 ## Projects
 
 | Directory | Responsibility |
 | --- | --- |
-| `chatbot/` | Authenticated Next.js chat UI, application tools, and MAF delegation |
-| `agent-framework-service/` | Microsoft Agent Framework planner, generator, evaluator, durable tasks, sessions, and memory APIs |
+| `chatbot/` | Authenticated Next.js chat sessions, project requests, progress UI, and Agent Framework delegation |
+| `agent-framework-service/` | Planner, tool-enabled generator, evaluator, durable tasks, project profiles, sessions, and memory APIs |
 | `task-platform/` | Authenticated Task Gateway, Hatchet worker, typed workflows, and LangGraph checkpoints |
 | `hatchet-control/` | Self-hosted Hatchet control plane and scoped token provisioning |
 | `litellm/` | OpenAI-compatible model routing, usage, and spend accounting |
@@ -20,10 +30,12 @@ projects coordinated by [`scripts/stack`](scripts/stack).
 | `docs/` | Cross-service architecture, routing, logging, and dependency documentation |
 | `scripts/` | Integrated stack lifecycle commands |
 
-Start with:
-
+- [`docs/long-running-project-work.md`](docs/long-running-project-work.md) for
+  the session intent, lifecycle, state model, and completion contract;
+- [`docs/pipeline-stages.md`](docs/pipeline-stages.md) for the planner,
+  generator, evaluator boundaries and step checkpoints;
 - [`docs/agent-task-routing.md`](docs/agent-task-routing.md) for direct chat,
-  MAF, Hatchet, and LangGraph routing;
+  Agent Framework, Hatchet, and LangGraph routing;
 - [`docs/structured-task-cookbook.md`](docs/structured-task-cookbook.md) for
   project tags, structured durable requests, LangGraph JSON, and authoring;
 - [`.github/architecture-summary.md`](.github/architecture-summary.md) for the
@@ -34,6 +46,30 @@ Start with:
   profiles, durable context, scoped memory, purge controls, and memory tracing;
 - [`docs/dependencies.md`](docs/dependencies.md) for startup order and service
   dependencies.
+
+## Working through a project chat
+
+Use a project profile tag when the target is a configured project:
+
+```text
+/durable Update @audiobrain user documentation to match current source. Read
+its instruction files, make the source changes, run its Docker validation, and
+report changed files plus actual test results.
+```
+
+The session forwards its chat identity, selected model, and correlation IDs to
+the task runner. The runner resolves the profile, assembles scoped context,
+checkpoints each plan step, executes allowed tools, and evaluates the resulting
+evidence. Long requests expose progress while they run and can be inspected or
+continued after interruption.
+
+Planning and verification remain tool-free. Only the generator can mutate the
+host or browser, and the durable task runner invokes it one plan step at a time.
+
+An answer, HTTP 200, or process exit is not by itself proof of completed project
+work. Inspect the final report for actual file changes and successful validation.
+If a failed or timed-out task may already have changed the host, inspect the same
+session and project before retrying.
 
 ## Lifecycle
 
@@ -104,9 +140,16 @@ templates.
 The former nested Git repositories were intentionally flattened. Their prior
 histories and remotes are not part of this monorepo.
 
-## Publishing to GitHub
+Documentation under [`docs/`](docs) describes current contracts and operations.
+Material under [`.github/improvements/`](.github/improvements) is proposal and
+decision history. [`.github/architecture-summary.md`](.github/architecture-summary.md)
+is a source-oriented baseline, but implementation and Compose manifests remain
+the final authority.
 
-No remote is configured by default. After creating an empty GitHub repository:
+## Publishing a fork to GitHub
+
+This checkout already has a remote. For a new fork or relocated repository,
+create an empty GitHub repository and configure its remote separately:
 
 ```bash
 git remote add origin git@github.com:OWNER/REPOSITORY.git

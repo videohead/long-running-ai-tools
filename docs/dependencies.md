@@ -1,5 +1,9 @@
 # Dependency graph, startup order, and service states
 
+This document defines the operational dependency order for the services that
+support long-running project chats. It is a startup and failure-domain
+reference, not the user-facing execution contract.
+
 This document maps every service the chatbot depends on, their port
 assignments, network topology, correct startup order, and how to verify
 health. It also documents the test-utilities shared test bed.
@@ -360,9 +364,10 @@ bash /opt/core-services/scripts/stack status    # verify
 
 `down` removes containers and orphan/leftover one-shot containers (such as
 `agent-framework-service-agent-framework-run-*` left behind by `docker compose
-run`) without `-v`, so the MCP secrets, embedding-model cache, and Postgres
-volumes all survive. It never touches the separate `agent-vector-db` project's
-data beyond stopping/removing its container — that DB has its own Compose project.
+run`) without `-v`, so the embedding-model cache and Postgres volumes survive.
+The MCP bearer key is an ignored host file rather than a Docker volume. The
+command never touches the separate `agent-vector-db` project's data beyond
+stopping/removing its container — that DB has its own Compose project.
 
 Single-project teardown, if you only want to reset the harness:
 

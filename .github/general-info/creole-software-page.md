@@ -1,5 +1,10 @@
 # Effective Harnesses for Long-Running AI Agents
 
+> Reference only: this is an external-design summary, not a description of the
+> deployed Core Services implementation. Use
+> [`../../docs/long-running-project-work.md`](../../docs/long-running-project-work.md)
+> and repository source for current behavior.
+
 **Source:** [Creole Studios: Effective Harnesses for Long-Running AI Agents](https://www.creolestudios.com/anthropic-harness-design-for-reliable-ai-agents/)  
 **Article updated:** July 29, 2026
 

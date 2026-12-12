@@ -1,8 +1,13 @@
 # Task Platform
 
-This project provides the Hatchet Gateway and typed worker paths used by
-configured platform-operator users. The root `scripts/stack` manages its
-lifecycle with Hatchet. `agent_v1` durably supervises the existing
+This project makes project-work sessions durable at the platform boundary. It
+owns authenticated admission, idempotent task identity, Hatchet queueing and
+recovery, status projection, cancellation, and typed execution. For a configured
+operator, a chat's long-running Agent Framework task enters this layer so it can
+survive beyond one web request or process loop.
+
+The root `scripts/stack` manages its lifecycle with Hatchet. `agent_v1` durably
+supervises the existing
 host/browser-capable Agent Framework task runner. `normalize_v1` remains as the
 direct/LangGraph smoke and failure-injection workflow. `langgraph_v1` is the
 typed, allowlisted child-workflow surface used by MAF's `langgraph_submit` tool
@@ -13,6 +18,10 @@ evidence and gap metadata for parent-agent synthesis. See
 Use [`../docs/structured-task-cookbook.md`](../docs/structured-task-cookbook.md)
 for concrete Gateway payloads, `langgraph_submit` examples, checkpoint queries,
 and the new-graph checklist.
+
+See [`../docs/long-running-project-work.md`](../docs/long-running-project-work.md)
+for the distinction between Agent Framework checkpoints and platform-level
+durability.
 
 ## Services
 

@@ -17,6 +17,9 @@ wrong or stale; identify conflicts instead of repeating them.
 - Separate intended configuration from observed runtime behavior.
 - Evaluate this as a single-host Docker platform unless the task explicitly
   supplies multi-host or multi-tenant requirements.
+- Keep the product intent explicit: long-running chat sessions are durable
+  workspaces for implementing and validating real project changes, not merely
+  conversational front ends.
 - Preserve working capabilities unless a recommendation explicitly replaces
   them and explains the migration.
 - Do not recommend Kubernetes, queues, service meshes, or new databases merely
@@ -32,7 +35,11 @@ wrong or stale; identify conflicts instead of repeating them.
 1. Map components, ownership, protocols, state stores, trust boundaries, and
    deployment ownership.
 2. Trace ordinary chat, delegated work, model inference, host mutation,
-   authentication, session persistence, and semantic memory paths.
+   authentication, session persistence, and semantic memory paths. Include
+   planner, generator, and evaluator boundaries, checkpoint frequency, and
+   which stage is permitted to mutate external state.
+   Include the evidence used to decide that a project task is verified,
+   partial, failed, or safe to continue.
 3. Identify single points of failure, shared blast radii, hidden coupling,
    duplicated responsibilities, and stale documentation.
 4. Assess authentication, authorization, least privilege, secrets, tenant and

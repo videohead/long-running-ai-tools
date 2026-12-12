@@ -1,6 +1,6 @@
 # Core Services Architecture Baseline
 
-Last verified from repository source: 2026-12-09
+Last verified from repository source: 2026-12-12
 
 ## Purpose and evidence policy
 
@@ -8,6 +8,13 @@ This document is the common baseline for architecture assessments of
 `/opt/core-services`. It describes the repository's current implementation,
 not an aspirational redesign. Use it to give multiple planning agents the same
 starting facts and evaluation boundaries.
+
+Product intent: provide long-running chat sessions that implement and verify
+real project work. Chat identity and durable task state carry planning, host
+tools, validation, partial results, and continuation across turns. The
+architecture must not equate HTTP success or model narration with completed
+project work. See
+[`docs/long-running-project-work.md`](../docs/long-running-project-work.md).
 
 Evidence precedence for resolving conflicts:
 
@@ -25,8 +32,8 @@ requests prove what is currently deployed and working.
 
 The platform is a single-host, Docker-only agent system organized as independent
 Compose projects. The Next.js chatbot is the user-facing control plane. LiteLLM
-is the primary shared model gateway, while the chatbot also has a separately
-configured Qwen-compatible provider path. Microsoft Agent Framework owns
+is the shared OpenAI-compatible model gateway for both chatbot and Agent
+Framework requests. Microsoft Agent Framework owns
 long-running, multi-stage work and invokes two MCP peers: an Ubuntu host-control
 service and a headless browser service. Agent sessions and semantic memory are
 split behind HTTP APIs backed by a dedicated pgvector PostgreSQL instance.
@@ -121,6 +128,10 @@ lifecycle-managed by `/opt/core-services/scripts/stack`.
 
 ### Delegated host or research work (legacy production path)
 
+> "Legacy" here distinguishes the direct Agent Framework task supervisor from
+> the newer operator-gated Task Gateway/Hatchet supervisor. It is still an
+> active production path, not a historical or retired endpoint.
+
 1. The model calls the chatbot-owned `delegateToAgentFramework` tool.
 2. The chatbot submits an asynchronous task to `POST /tasks`, keyed by the chat
    session and a per-delegation run ID, then polls the session task endpoint.
@@ -132,6 +143,12 @@ lifecycle-managed by `/opt/core-services/scripts/stack`.
    is retrieved from the memory API.
 6. The chatbot reports completion, failure, cancellation, or timeout. HTTP 200
    alone is not evidence that requested work completed.
+
+`POST /chat` and `/route` use one planner → generator → evaluator pipeline.
+The durable `/tasks` runner uses the same stage agents but invokes the
+generator once per plan step and checkpoints after each step. See
+[`docs/pipeline-stages.md`](../docs/pipeline-stages.md) for budgets, per-step
+prompt composition, stage isolation, and trace events.
 
 Agent Framework also retains synchronous `/chat` and `/route` APIs and exposes
 itself to external MCP clients through the bearer-protected bridge on `:8642`.
@@ -180,7 +197,7 @@ not the effective security boundary for host mutation.
 | Agent task/session checkpoints | Session API | Agent pgvector PostgreSQL `:5435` | Session API is intended to be the only direct session-database client |
 | Project profiles | Agent Framework source + task JSONB | `project_profiles.py`, `TaskState.project_profiles` | Stable operational taxonomy; source change and harness rebuild required |
 | Semantic memory | Memory API | Agent pgvector PostgreSQL `:5435` | Scoped by user/project/session/task; TTL, revision, confidence, dedupe, and purge controls |
-| MCP bearer secret | Agent Framework secret initializer | Named Docker volume | Shared by Agent Framework MCP and Browser MCP; consumers must reload after rotation |
+| MCP bearer secret | Agent Framework secret initializer | Host file `agent-framework-service/.env.mcp-bridge` | Shared by all MCP consumers as a read-only mount; consumers must reload after rotation |
 | Browser artifacts and auth state | Browser MCP | `browser-mcp/data` bind mount | Stored browser state can contain authenticated sessions |
 | Host project files | Host and Ubuntu MCP/File Browser | `/opt` and host root | Mutations outlive containers and may be partially applied on task failure |
 | Hatchet runs and Task Platform mappings | Gateway/worker | Separate Hatchet, Gateway, and LangGraph PostgreSQL stores | Managed with the core stack; authoritative for operator-gated platform tasks |
@@ -195,9 +212,9 @@ not the effective security boundary for host mutation.
   Framework use host networking; other services publish loopback-only ports.
 - LiteLLM additionally joins the external `ai-mesh` network for model-side
   integrations.
-- The chatbot has a separate Qwen-compatible model path in addition to the
-  primary LiteLLM route. Model catalog and provider selection should be reviewed
-  as multiple model-access paths rather than as one homogeneous gateway.
+- The chatbot and Agent Framework use LiteLLM as one OpenAI-compatible model
+  access path. Named local and remote models remain different provider routes
+  behind that gateway.
 - The stack start sequence is: Hatchet control plane and token provisioning,
   Task Platform databases/worker/Gateway, LiteLLM DB, LiteLLM, agent vector DB,
   MCP key provisioning, Ubuntu MCP, Browser MCP, session and memory APIs,
@@ -376,6 +393,7 @@ Start assessments with these files:
 - `litellm/config.yaml`
 - `filebrowser/compose.yaml`
 - `docs/dependencies.md`
+- `docs/long-running-project-work.md`
 - `docs/tool-chain-logging.md`
 - `docs/agent-task-routing.md`
 

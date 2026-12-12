@@ -1,9 +1,19 @@
 # Hatchet Control Plane
 
-This project runs the Hatchet Lite control plane for the operator-gated durable
-task path. The root `/opt/core-services/scripts/stack` manages it together with
-the rest of core services; this control script remains useful for focused
+This project is the durable work supervisor for long-running operator project
+sessions. It owns queue admission, worker assignment, attempts, reassignment,
+run history, and authoritative terminal state. It does not plan or execute a
+project task itself; Task Platform workers supervise Agent Framework or an
+allowlisted graph.
+
+The root `/opt/core-services/scripts/stack` manages this project together with
+the rest of Core Services; this control script remains useful for focused
 maintenance.
+
+See
+[`../docs/long-running-project-work.md`](../docs/long-running-project-work.md)
+and [`../docs/agent-task-routing.md`](../docs/agent-task-routing.md) for the
+complete session path.
 
 ## Isolation
 
