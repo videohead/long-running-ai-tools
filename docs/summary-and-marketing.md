@@ -1,251 +1,394 @@
 # Long Running AI Tools
 
-## Project Summary and Marketing Strategy
+## Project Overview, Architecture, and Marketing Narrative
 
-**Recommended positioning:** A self-hosted AI work execution platform, not simply another chatbot or agent framework.
+**Tagline:** AI that works beyond the conversation.
 
-The central distinction is between *having a conversation with AI* and *delegating meaningful work to AI systems that can continue operating beyond the conversation*.
-
-**Tagline:** Start with a conversation. Finish with completed work.
+**Supporting message:** Persistent projects. Multiple execution passes. Integrated verification.
 
 **Repository:** https://github.com/videohead/long-running-ai-tools
 
-> **Evidence note:** The architecture and service responsibilities below are based on the repository README reviewed December 2026. Descriptions of applications and marketing promises should be validated with demonstrations before being represented as proven outcomes.
+**Purpose:** A single project-facing narrative covering the product proposition, major architectural components, persistent project model, agent harness, execution strategies, testing, demonstrations, and messaging.
 
-## 1. Core Marketing Story
+> **Evidence boundary:** The service inventory is drawn from the repository overview discussed in December 2026. Project taxonomy and multiple execution passes are capabilities identified by the project owner. Framework descriptions reflect their official documentation. Specific implementation details, enforcement rules, test coverage, and measured reliability must be verified against the code and test results before making stronger public claims.
 
-Most AI assistants are designed around individual interactions. You ask a question, receive an answer, and continue the conversation.
+## 1. Executive Summary
 
-But real development and project work doesn't happen in a single exchange. It involves planning, research, writing code, running tests, reviewing results, correcting failures, and coordinating multiple steps over time.
+Long Running AI Tools is an open-source, self-hosted platform for initiating and coordinating AI-powered development and project work through a conversational interface. Its focus is not simply keeping one agent running longer. It is enabling **multiple execution passes against a persistent project**, organizing that work through **project taxonomy**, and connecting agent execution to durable workflows, tools, and an **integrated test suite**.
 
-Long Running AI Tools explores a different approach. Instead of treating AI as a conversational endpoint, it uses conversation as the starting point for structured, persistent work.
+A project is the continuing unit of work. Individual agent runs and workflows are contributions to that project, not isolated conversations. Over successive passes, the system can support planning, implementation, testing, evaluation, and refinement while preserving the project's identity and work context.
 
-Users can initiate tasks through a chat interface, delegate execution to specialized AI services, and use durable workflows to manage work that extends beyond a single interaction.
+The architecture combines Microsoft Agent Framework, LangGraph, Hatchet, LiteLLM, MCP services, and a Next.js chat interface. Its `core-services/test-utilities` component provides Docker-based service-pinned unit and integration test runners, supporting the larger goal of measurable, verifiable execution.
 
-The platform brings together agent orchestration, workflow execution, model routing, development tools, and task management in a self-hosted environment.
+**Core story:** Move from one-off AI answers to structured, repeatable work on real projects, with continuity, visibility, and developer control.
 
-**The goal: Make AI useful for work that takes longer than a chat session.**
+## 2. The Problem: Real Projects Outlast Conversations
 
-## 2. What the Project Does
+Chat interfaces make AI accessible, but project work is iterative. Requirements change, tasks depend on previous results, code must be tested, defects must be corrected, and new execution passes must build on earlier work.
 
-The repository describes independently deployable Docker services operating together on one host.
+A single long-running workflow is not the same as a long-lived project:
 
-| Capability | Technology | Responsibility |
+- **Conversation continuity** keeps an interaction coherent.
+- **Agent-session continuity** preserves context for an agent.
+- **Workflow durability** lets an execution survive interruption.
+- **Project continuity** organizes multiple separate executions against the same evolving body of work.
+
+The last distinction is central to Long Running AI Tools.
+
+**From:** Ask an AI to perform a task and receive an output.
+
+**To:** Establish a project, organize its work, execute multiple passes, verify results, and continue from accumulated progress.
+
+## 3. Persistent Projects and Project Taxonomy
+
+Project taxonomy is a foundational organizational capability, not a cosmetic label. It provides a way to associate requests, tasks, execution passes, and resulting work with a coherent project context.
+
+The repository documentation references project tags and structured durable requests. The project owner has also identified taxonomy as an integrated capability. The exact schema, tag semantics, and enforcement rules should be described from the implementation rather than inferred here.
+
+### Why taxonomy matters
+
+- **Project identity:** Work can be associated with the same project over time.
+- **Organization:** Related tasks and execution passes can be grouped.
+- **Context:** Subsequent work can be informed by relevant project information.
+- **Traceability:** Work can be understood in relation to its project and prior passes.
+- **Reporting:** Project-level progress can be distinguished from individual task completion.
+- **Routing opportunities:** Taxonomy may inform workflow or tool selection where the implementation supports it.
+
+### Questions to document from the code
+
+1. What constitutes a project, tag, and taxonomy term?
+2. How are project identifiers assigned and validated?
+3. Which tasks, runs, artifacts, and checkpoints carry project metadata?
+4. How is project context selected on a later execution pass?
+5. Does taxonomy affect permissions, routing, or only organization?
+6. What is the authoritative project record?
+
+Do not claim that taxonomy enforces isolation, authorization, or automatic context retrieval without implementation evidence.
+
+## 4. Multiple Execution Passes on One Project
+
+The platform's project-oriented model supports repeated execution against a single project. Each pass can focus on a bounded objective and contribute to an evolving result.
+
+### Illustrative development cycle
+
+| Pass | Focus | Evidence of progress |
 |---|---|---|
-| Conversational interface | Next.js chatbot | Authenticated chat, application tools, MAF delegation |
-| Agent orchestration | Microsoft Agent Framework | Planning, generation, evaluation, durable tasks, sessions, memory APIs |
-| Durable execution | Hatchet | Workflow execution and task workers |
-| Stateful workflows | LangGraph | Workflow checkpoints |
-| Model routing | LiteLLM | Model routing, usage, and spend accounting |
-| Host tool integration | Ubuntu MCP server | Policy-controlled filesystem, commands, and Docker operations |
-| Browser automation | Browser MCP | Stateful browser automation |
-| Task management | Task Gateway | Authenticated task access and typed workflows |
-| Human file access | Filebrowser | File management |
-| Testing | Test utilities | Service-pinned unit and integration test runners |
+| 1 | Inspect requirements and current state | Baseline assessment and identified gaps |
+| 2 | Plan work | Prioritized tasks and acceptance criteria |
+| 3 | Implement a bounded change | Code and artifact changes |
+| 4 | Run tests | Test reports and failures |
+| 5 | Repair and refine | Fixes linked to failures |
+| 6 | Evaluate outcomes | Verified results and remaining issues |
+| 7+ | Continue project development | Updated plan and subsequent deliverables |
 
-### The architectural distinction
+This is an example, not a mandatory execution sequence. Passes may use different execution strategies, models, and tools.
 
-Many AI projects focus on improving model responses. This project addresses another problem: **How do you turn AI-generated intentions into manageable, executable work?**
+### The essential continuity contract
 
-That requires:
+For a later pass to be useful, it should be able to determine:
 
-1. **Task interpretation:** Understand the desired outcome.
-2. **Planning:** Break complex requests into manageable operations.
-3. **Execution:** Run tools and workflows.
-4. **Persistence:** Maintain state through extended operations.
-5. **Evaluation:** Assess results and determine next steps.
-6. **Observability:** Make execution inspectable.
-7. **Human control:** Let people direct and review work.
+- Which project it belongs to.
+- What objective this pass is intended to accomplish.
+- What previous passes produced.
+- Which decisions, constraints, and artifacts remain relevant.
+- What is complete, incomplete, failed, or awaiting review.
+- What verification evidence is available.
+- What should happen next.
 
-These are architectural goals and capabilities, not blanket claims that every workflow has been validated.
+**Design principle:** A completed run is not necessarily a completed project.
 
-## 3. The Problems Being Solved
+## 5. Agent Harness: Making Model Intelligence Operational
 
-### AI conversations are not completed work
+An **agent harness** is the runtime scaffolding around a model that manages model and tool calls, context, memory, planning, execution, approvals, and results. A model may generate a convincing answer; the harness provides mechanisms for turning that capability into controlled, multi-step action.
 
-An assistant can explain how to build an application, but actual implementation can require many operations across tools, environments, and sessions.
+Reliable harness design emphasizes:
 
-**Approach:** Use conversation to initiate structured workflows that can execute without a continuous chat exchange.
+1. Bounded tasks and explicit completion criteria.
+2. State persisted outside temporary model context.
+3. Relevant context selection instead of replaying all history.
+4. Clear tool contracts and scoped permissions.
+5. Objective verification of results.
+6. Controlled retries, recovery, and escalation.
+7. Structured handoffs between sessions.
+8. Observability, cost limits, and human oversight.
 
-### Complex AI tasks need durable execution
+### Microsoft Agent Framework harness
 
-Long-running work can encounter interruptions, execution failures, and lost context.
+Microsoft Agent Framework documents a built-in harness composed from its agent and context-provider primitives. Documented features include function invocation, per-service-call history persistence, optional compaction, todo tracking, plan/execute modes, file memory, tool approvals, and OpenTelemetry observability. Defaults and optional features vary by language and configuration.
 
-**Approach:** Combine orchestration, persistent task execution, and checkpoints.
+**Architecture guidance:** Use native MAF harness capabilities where appropriate rather than duplicating planning, memory, approval, or compaction mechanisms in surrounding services. Verify which features are actually configured in this project.
 
-### AI tools are fragmented
+### Harness versus project continuity
 
-Developers use different models, agent frameworks, MCP servers, and automation systems. Integrating them can become a project of its own.
+An agent harness governs the behavior of an agent execution. Project taxonomy and persistent project records organize the broader lifecycle across many executions. These responsibilities complement one another, but should not be conflated.
 
-**Approach:** Coordinate these components in a self-hosted architecture while preserving their distinct responsibilities.
+## 6. Multiple Execution Models, One Platform
 
-## 4. Strongest Differentiator
+Not every task needs the same execution strategy. Long Running AI Tools integrates technologies with overlapping but distinct responsibilities.
 
-> **AI agents that work beyond the conversation.**
+### Microsoft Agent Framework (MAF)
 
-The central value is the connection between conversational initiation and durable execution, rather than simply the number of agents or frameworks involved.
+Supports agent-oriented planning, tool use, context management, evaluation, and harness capabilities. Its agent loop is useful when the agent needs to make dynamic decisions about how to accomplish a bounded objective.
 
-**Traditional interaction:** Ask → Response → Ask again → Response.
+### LangGraph
 
-**Long Running AI Tools:** Describe objective → Plan → Delegate → Execute → Evaluate → Continue or complete.
+LangGraph is a low-level orchestration framework and runtime for long-running, stateful agents. It models execution as graphs of shared state, nodes, and edges and supports:
 
-Microsoft Agent Framework, LangGraph, and Hatchet serve complementary roles instead of being presented as interchangeable solutions.
+- Explicit control flow and branching.
+- Deterministic and model-driven steps in the same graph.
+- Checkpoint-based persistence and resumption.
+- Human-in-the-loop interrupts and state inspection.
+- Short-term and longer-term memory patterns.
+- Streaming of tokens, state updates, and execution events.
 
-## 5. Marketing Copy Options
+LangGraph is **not merely a checkpoint library** and should not be described as subordinate to MAF. It is a distinct execution option for tasks that benefit from explicit state transitions and workflow control.
 
-### Option A: Developer-focused
+### Hatchet
 
-#### AI development doesn't have to stop when the conversation ends.
+Hatchet supplies a self-hosted control plane and worker-oriented durable task infrastructure in this project. Its role should be distinguished from the internal agent loops of MAF and LangGraph.
 
-Long Running AI Tools is an open-source, self-hosted architecture for executing complex AI development workflows.
+### Execution strategy
 
-Built around Microsoft Agent Framework, LangGraph, Hatchet, LiteLLM, and MCP, it connects conversational AI interfaces to durable task execution, agent coordination, and development tools.
-
-Initiate work through chat, coordinate specialized agents, execute multi-step workflows, and manage tasks that extend beyond individual interactions.
-
-**From AI conversations to AI-powered execution.**
-
-### Option B: Product-focused
-
-#### Give AI a job, not just a prompt.
-
-AI assistants are excellent at answering questions. Real projects demand more.
-
-Long Running AI Tools connects the simplicity of conversational AI with the infrastructure needed to execute complex work.
-
-Describe what you want to accomplish, then use coordinated agents, persistent workflows, and integrated development tools to carry out the work.
-
-It's a practical foundation for moving from AI assistance toward AI-enabled project execution.
-
-**Start the conversation. Keep the work moving.**
-
-### Option C: Open-source and technical-community focused
-
-#### Building the infrastructure for long-running AI work.
-
-What happens when an AI task takes hours instead of seconds?
-
-What happens when it requires multiple agents, persistent state, tool execution, and recovery from failure?
-
-Long Running AI Tools is an open-source project exploring those questions through a self-hosted architecture.
-
-It brings together established agent frameworks, workflow engines, model gateways, and MCP integrations to support AI tasks that operate beyond the traditional request-response cycle.
-
-The project emphasizes practical integration, inspectable execution, and developer control.
-
-**An experimental platform for AI systems that do real work.**
-
-## 6. Recommended Website Structure
-
-### Hero
-
-**AI that works beyond the conversation.**
-
-Start complex development and project tasks through chat. Coordinate agents, execute persistent workflows, and connect AI to the tools needed to get work done.
-
-- **Primary CTA:** Explore on GitHub
-- **Secondary CTA:** Understand the Architecture
-
-### The Challenge
-
-**Real work takes more than one prompt.**
-
-Explain why conventional chat interactions struggle with extended workflows.
-
-### How It Works
-
-**From conversation to execution.**
-
-Explain the flow in terms of user outcomes rather than framework names.
-
-### Core Capabilities
-
-- Long-running task execution
-- Multi-agent orchestration
-- Persistent workflow state
-- Flexible model routing
-- MCP-powered development tools
-- Self-hosted infrastructure
-- Execution monitoring and evaluation
-
-### Practical Applications
-
-These are intended scenarios; label individual demonstrations with their actual validation status.
-
-- **Software development:** Plan implementation, modify code, execute tests, evaluate results.
-- **Research and documentation:** Coordinate multi-step gathering and document production.
-- **Project maintenance:** Run structured tasks involving files, services, and development environments.
-- **Browser workflows:** Combine browser automation with AI-driven task execution.
-
-### Open Source
-
-**Build on infrastructure you control.**
-
-Highlight Docker-based deployment, model flexibility, modular services, and inspectable workflows.
-
-## 7. Evidence and Demonstration Strategy
-
-The repository history references a multi-hour, multi-loop harness execution. This is a promising basis for a documented case study, but a commit message alone should not be treated as a complete performance benchmark.
-
-| Demonstration | What it should establish |
+| Pattern | Best suited to |
 |---|---|
-| Multi-hour development task | Work continues beyond a short interaction |
-| Interrupted workflow recovery | Execution state survives interruption |
-| Multi-agent development cycle | Planning, implementation, testing, and evaluation can be coordinated |
+| Direct chat/tool execution | Short, bounded interactions |
+| MAF agent/harness execution | Dynamic agent planning and tool use |
+| LangGraph execution | Explicit stateful workflows, branches, pauses, and resumption |
+| Hatchet-managed background execution | Scheduled or durable worker-backed tasks |
+| Repeated project passes | Iterative development across separate executions |
 
-For each demonstration, record:
+These patterns can be combined, but each execution needs clearly defined ownership of state, retries, completion, and approvals.
 
-1. Original user request
-2. Execution workflow
-3. Agents and tools involved
-4. Total execution time
-5. Number of workflow steps
-6. Failures and recovery behavior
-7. Deliverables produced
-8. Human intervention required
+## 7. Core Services and Responsibilities
 
-Use these results to substantiate claims and identify limitations.
+The published repository overview describes independently deployable Docker Compose services on one host.
 
-## 8. Positioning Guidance
+| Component | Role |
+|---|---|
+| `core-services/chatbot` | Authenticated Next.js chat UI, application tools, and MAF delegation |
+| `core-services/agent-framework-service` | MAF planner, generator, evaluator, durable tasks, sessions, and memory APIs |
+| `core-services/task-platform` | Authenticated Task Gateway, Hatchet worker, typed workflows, and LangGraph checkpoints |
+| `core-services/hatchet-control` | Self-hosted Hatchet control plane and scoped token provisioning |
+| `core-services/litellm` | OpenAI-compatible model routing, usage, and spend accounting |
+| `core-services/ubuntu_mcp_server` | Policy-controlled filesystem, command, and Docker MCP tools |
+| `core-services/browser-mcp` | Stateful browser automation MCP service |
+| `core-services/filebrowser` | Human file management |
+| **`core-services/test-utilities`** | **Docker-only, service-pinned unit and integration test runners** |
+| `core-services/docs` and `core-services/scripts` | Cross-service documentation and integrated stack lifecycle commands |
 
-Avoid leading with descriptions such as:
+Paths above reflect the owner's `core-services/` layout and the component names in the repository overview; confirm the exact checkout root before using them in scripts.
 
-- Another AI chatbot
-- A replacement for GitHub Copilot
-- A general-purpose autonomous AI system
-- A new agent framework
-- A collection of Docker services
+### State ownership is a design priority
 
-These either undersell the project or imply unverified capabilities.
+Define authoritative ownership for:
 
-Instead, emphasize three pillars:
+- Project identity and taxonomy.
+- Individual task/run lifecycle.
+- MAF agent sessions, memory, and todos.
+- LangGraph graph state and checkpoints.
+- Hatchet job status and retries.
+- Artifacts, test results, and approvals.
 
-1. **Conversational initiation**
-2. **Durable execution**
-3. **Developer control**
+Durable execution, checkpointing, and project history are related, but not interchangeable.
 
-### Recommended final positioning
+## 8. Integrated Test Suite and Verification
 
-# Long Running AI Tools
+**`core-services/test-utilities` is a first-class part of the platform.** The repository describes Docker-only, service-pinned unit and integration test runners. That makes testing part of the architecture rather than an afterthought.
+
+### Two levels of testing
+
+**Platform verification:** Test individual services and their integrations, including routing, API contracts, persistence, and tool connections as covered by the implemented suite.
+
+**Agent-work verification:** Evaluate whether a specific execution pass actually achieved its objective and whether later passes correctly build on the result. This is a recommended broader validation model; do not assume every scenario is already automated in `test-utilities`.
+
+### Why this matters for the product story
+
+- A workflow completing is not proof that its output is correct.
+- A passing unit test is not proof that an entire project objective is met.
+- Multi-pass execution requires evidence that progress is cumulative rather than repetitive or regressive.
+- Integrated tests make architecture claims demonstrable and help detect regressions as services evolve.
+
+**Marketing statement:** Built to test the work, not just execute it.
+
+### Recommended testing coverage to document or expand
+
+| Area | Example acceptance test |
+|---|---|
+| Service integrity | Service-specific unit and integration tests pass in isolated Docker runners |
+| Task routing | A structured request reaches the intended execution strategy |
+| Taxonomy | Related passes are associated with the correct project |
+| Multi-pass continuity | A later pass uses persisted project context and prior artifacts |
+| MAF harness | Tool limits, approvals, memory, and planning behave as configured |
+| LangGraph | Graph resumes from a checkpoint with expected state |
+| Hatchet recovery | Interrupted work retries or resumes without unsafe duplication |
+| Tool permissions | Unauthorized host or browser actions are rejected |
+| Verification | Failed acceptance checks prevent unsupported completion claims |
+| Cost and observability | Usage and failure traces are attributable to a run/project |
+
+These are proposed acceptance criteria, not an inventory of tests verified as present.
+
+## 9. Reliability, Recovery, and Developer Control
+
+The platform's reliability story should rest on observable behavior, not on claims of unrestricted autonomy.
+
+A sound operating model includes:
+
+- **Task decomposition:** Keep work small enough to inspect and verify.
+- **Externalized state:** Persist progress, decisions, artifacts, and unresolved issues.
+- **Context management:** Load relevant project context, not an indiscriminate transcript.
+- **Handoffs:** Leave a stable workspace and a clear next action.
+- **Failure recovery:** Define timeouts, retry limits, idempotency, and escalation.
+- **Human approval:** Require review for sensitive or consequential operations.
+- **Resource controls:** Bound model calls, execution time, and cost.
+- **Observability:** Track runs, errors, outputs, and test evidence.
+
+### Example execution-pass handoff (illustrative)
+
+```yaml
+project_id: example-project
+pass_id: pass-004
+objective: Fix authentication regression
+status: needs_review
+completed:
+  - Updated authentication validation
+artifacts:
+  - src/auth.py
+verification:
+  - suite: authentication_unit_tests
+    result: passed
+remaining:
+  - Run integration tests with external identity service
+next_action: Request test credentials and rerun integration suite
+```
+
+This illustrates the kind of structured continuity record worth documenting. It is not a claim that the repository uses this exact schema.
+
+## 10. Primary Product Differentiators
+
+### 1. Project-oriented rather than conversation-oriented
+
+Work is associated with persistent projects through taxonomy and related metadata.
+
+### 2. Multiple execution passes
+
+Projects can be advanced through repeated, bounded cycles of analysis, implementation, testing, and refinement.
+
+### 3. More than one execution strategy
+
+MAF and LangGraph provide different approaches to agentic execution, while Hatchet supports durable background work.
+
+### 4. Integrated tools and model flexibility
+
+MCP connects execution to controlled development and browser environments. LiteLLM supports routing and usage accounting.
+
+### 5. Integrated verification
+
+`core-services/test-utilities` supports repeatable service-level testing, with a clear path toward broader project-pass validation.
+
+### 6. Self-hosted control
+
+The Docker-based stack is designed to run under developer control. External models or services may still have separate usage costs.
+
+## 11. Marketing Narrative
+
+### Recommended headline
+
+# AI that works beyond the conversation.
+
+### Recommended subheadline
+
+**Persistent projects. Multiple execution passes. Integrated verification.**
+
+### Main product copy
+
+AI assistants are good at answering questions. Real projects require more.
+
+Long Running AI Tools is an open-source, self-hosted platform for organizing AI work around persistent projects and carrying that work forward through multiple execution passes.
+
+Project taxonomy provides the organizational foundation. Microsoft Agent Framework and LangGraph offer complementary agent and workflow execution approaches. Hatchet supports durable background tasks. MCP connects agents to development tools, while LiteLLM provides flexible model routing.
+
+An integrated test suite supports the verification needed to turn AI activity into measurable engineering progress.
+
+**One project. Multiple passes. Progress you can inspect and test.**
+
+### Alternative developer headline
+
+**An agent harness is the beginning, not the whole system.**
+
+Long Running AI Tools connects harness capabilities to project taxonomy, stateful orchestration, durable task execution, tool access, and testing so AI work can extend beyond a single session or run.
+
+### Alternative open-source headline
+
+**Building practical infrastructure for project-oriented AI execution.**
+
+A modular, self-hosted environment for experimenting with durable agents, explicit workflows, multi-pass development, and reproducible validation.
+
+## 12. Suggested Website or README Structure
+
+1. **Hero:** AI that works beyond the conversation.
+2. **The problem:** Real projects outlast chats and individual agent runs.
+3. **Persistent projects:** Taxonomy and project-level organization.
+4. **Multiple passes:** Repeated work against one evolving project.
+5. **Execution options:** MAF, LangGraph, and Hatchet, with clear boundaries.
+6. **Tools and models:** MCP integrations and LiteLLM.
+7. **Testing and evidence:** Integrated test suite and validated demonstrations.
+8. **Developer control:** Self-hosting, permissions, observability, and approvals.
+9. **Architecture:** Service map and responsibility boundaries.
+10. **Get started:** Repository, installation, example workflow, and contribution links.
+
+**Primary CTA:** Explore on GitHub.
+
+**Secondary CTA:** See a multi-pass project demonstration.
+
+## 13. Demonstrations That Prove the Story
+
+The strongest case study is not merely an agent running for hours. It is a project progressing across multiple passes with traceable, verified results.
+
+| Demonstration | What it should prove |
+|---|---|
+| One project, multiple passes | Successive runs share project identity and build on earlier artifacts |
+| Taxonomy-based organization | Tasks and results can be located by project context |
+| MAF agent execution | Harness-supported planning and tool use operate as configured |
+| LangGraph stateful workflow | Explicit transitions, checkpoints, and pause/resume behavior work |
+| Hatchet interruption recovery | Background execution handles failure without unsafe repetition |
+| Integrated test suite | Service-level unit/integration checks execute reproducibly |
+| Verification-driven refinement | Failed tests lead to a subsequent corrective pass |
+| Human intervention | Approval or review can alter execution safely |
+| Context efficiency | A new pass retrieves needed context without replaying all history |
+| Operational accountability | Execution traces, outputs, duration, and usage can be inspected |
+
+For each case study, record the original request, project identifier, pass identifiers, execution route, model, tools, duration, artifacts, tests, failures, recoveries, human intervention, and outcome.
+
+## 14. Documentation and Engineering Priorities
+
+1. **Document the taxonomy schema** and how project tags propagate through task and workflow records.
+2. **Document the multi-pass lifecycle** with a concrete, real project example.
+3. **Map execution routes** for direct chat, MAF, LangGraph, and Hatchet.
+4. **Identify state ownership** and recovery contracts across all runtimes.
+5. **Inventory `core-services/test-utilities`** with actual suites, commands, coverage, and CI behavior.
+6. **Link execution results to verification evidence** wherever supported.
+7. **Publish failure-injection and resume demonstrations** with reproducible outcomes.
+8. **Make project-level progress visible** without equating run completion with project completion.
+9. **Audit permissions, approvals, retries, and resource budgets** against implemented behavior.
+10. **Use measured demonstrations to refine marketing claims.**
+
+## 15. Final Positioning
+
+**Long Running AI Tools**
 
 **AI that works beyond the conversation.**
 
-An open-source, self-hosted platform for initiating, coordinating, and managing long-running AI development and project workflows.
+An open-source, self-hosted platform for persistent, project-oriented AI work. Organize tasks through project taxonomy, advance projects through multiple execution passes, choose between complementary agent and workflow execution strategies, and support results with integrated testing.
 
-Built for developers who want to move beyond one-off AI interactions toward persistent, tool-connected execution.
+**Persistent projects. Multiple execution passes. Integrated verification.**
 
-[Explore the project on GitHub](https://github.com/videohead/long-running-ai-tools)
+The project's most compelling contribution is not simply making AI run longer. It is building the infrastructure for **organized, iterative, inspectable, and testable AI work on projects that continue over time**.
 
-## 9. Strategic Narrative
+## Sources and Further Reading
 
-Position the project as a practical investigation into **what is required to make agentic AI operationally useful**.
+- [Long Running AI Tools repository](https://github.com/videohead/long-running-ai-tools) — published services and project documentation.
+- [Effective Harnesses for Long-Running AI Agents, Creole Studios](https://www.creolestudios.com/anthropic-harness-design-for-reliable-ai-agents/) — harness design, continuity, verification, recovery, and handoffs.
+- [Agent Harness, Microsoft Learn](https://learn.microsoft.com/en-us/agent-framework/concepts/harness) — native MAF harness architecture and capabilities.
+- [LangGraph overview, LangChain documentation](https://docs.langchain.com/oss/python/langgraph/overview) — graph orchestration, persistence, interrupts, streaming, and memory.
 
-This is more credible than claiming to have completed a universal autonomous development product. It creates opportunities for technical articles, architecture walkthroughs, benchmark demonstrations, and real-world case studies.
-
-**Recommended marketing mix:** Lead with Option B's accessible product message, support it with Option A's technical specificity, and use Option C's transparency to build trust with the open-source community.
-
-The story should move from *the technologies integrated* to *the work those integrations make possible*.
-
-## Sources
-
-- [videohead/long-running-ai-tools GitHub repository](https://github.com/videohead/long-running-ai-tools), README and repository overview reviewed December 2026.
+*External concepts are summarized and adapted. Project-specific marketing language and recommendations are original synthesis.*
