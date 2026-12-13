@@ -46,6 +46,16 @@ export type WaitingStatusData = {
   iteration?: number;
   maxIterations?: number;
   elapsedS?: number;
+  // Seconds since the last NEW harness event, when the caller can compute it.
+  // Lets the card label a quiet-but-alive run ("no new output for 4m") instead
+  // of leaving it visually identical to a hang. Absent for plain-chat waiting
+  // status and for the direct /chat path, which cannot measure it.
+  silentSinceS?: number;
+  // Identity of the specific delegation this status belongs to (its tool-call
+  // id). Without it, concurrent delegations overwrite one shared global slot
+  // and several running agents render as a single changing line. Plain-chat
+  // waiting status leaves this undefined; only delegation cards key on it.
+  delegationId?: string;
 };
 
 export type CustomUIDataTypes = {

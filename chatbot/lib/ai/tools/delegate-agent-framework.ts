@@ -222,7 +222,23 @@ type AgentFrameworkProgressUpdate = {
   iteration: number;
   maxIterations: number;
   message: string;
+  // Seconds since the harness last reported a NEW event (as opposed to our
+  // own poll tick). The UI uses this to tell "working quietly on step N" from
+  // "nothing new for a long time" -- without it a stable snapshot and a hung
+  // tool call render identically. Optional: the direct /chat progress path
+  // cannot compute it (the harness does not expose a per-event timestamp
+  // there), so it stays undefined and the UI only shows the silence hint when
+  // a real value is present.
+  silentSinceS?: number;
 };
+
+// A live per-tick heartbeat: elapsed seconds since the delegation started.
+// Emitted on EVERY poll regardless of whether the harness reported anything
+// new, so the UI's elapsed counter keeps moving and a quiet-but-alive run is
+// never visually identical to a dead one.
+function heartbeatElapsedS(startedAtMs: number): number {
+  return Math.round((Date.now() - startedAtMs) / 1000);
+}
 
 // Upper bound for watching someone else's already-running session via the
 // 409 "busy" path. Matches agent-framework-service's own MAX_RUN_SECONDS
@@ -437,6 +453,7 @@ async function fetchAgentFrameworkTaskStatus(
  */
 async function pollAgentFrameworkTask(
   sessionId: string,
+  startedAt: number,
   onProgress?: (update: AgentFrameworkProgressUpdate) => void
 ): Promise<{
   outcome: "completed" | "failed" | "cancelled" | "timed_out";
@@ -446,6 +463,11 @@ async function pollAgentFrameworkTask(
 }> {
   const deadline = Date.now() + TASK_MAX_WAIT_MS;
   let lastStatus = "";
+  // Anchor for "how long since the harness said anything NEW". Emitted as
+  // silentSinceS so the UI can distinguish a quiet-but-advancing run from a
+  // hung tool call instead of rendering both as the same frozen line.
+  let lastChangeAtMs = Date.now();
+  let lastSignature = "";
 
   while (Date.now() < deadline) {
     const taskStatus = await fetchAgentFrameworkTaskStatus(sessionId);
@@ -455,12 +477,19 @@ async function pollAgentFrameworkTask(
         const stepInfo = taskStatus.totalSteps > 0
           ? `step ${taskStatus.currentStep}/${taskStatus.totalSteps}`
           : "planning";
+        const elapsedS = heartbeatElapsedS(startedAt);
+        const signature = `${taskStatus.status}|${taskStatus.lastEvent}|${taskStatus.currentStep}|${taskStatus.history.at(-1) ?? ""}`;
+        if (signature !== lastSignature) {
+          lastSignature = signature;
+          lastChangeAtMs = Date.now();
+        }
         onProgress({
-          elapsedS: 0,
+          elapsedS,
           history: taskStatus.history,
           iteration: taskStatus.currentStep,
           maxIterations: taskStatus.totalSteps,
           message: `Agent Framework task: ${taskStatus.lastEvent} \u2014 ${stepInfo}, ${taskStatus.progressPct}%`,
+          silentSinceS: Math.round((Date.now() - lastChangeAtMs) / 1000),
         });
       }
 
@@ -536,6 +565,7 @@ export async function callAgentFrameworkTask(
     iteration: 0,
     maxIterations: 0,
     message: "Agent Framework: submitting long-running task...",
+    silentSinceS: 0,
   });
 
   // Submit the task
@@ -547,15 +577,16 @@ export async function callAgentFrameworkTask(
   }
 
   onProgress?.({
-    elapsedS: 0,
+    elapsedS: heartbeatElapsedS(startedAt),
     history: [],
     iteration: 0,
     maxIterations: 0,
     message: `Agent Framework: task ${submitted.taskId} accepted, executing in background...`,
+    silentSinceS: 0,
   });
 
   // Poll until completion
-  const result = await pollAgentFrameworkTask(sessionId, onProgress);
+  const result = await pollAgentFrameworkTask(sessionId, startedAt, onProgress);
 
   const durationMs = Date.now() - startedAt;
   logger.info("agent_framework.task.result", {
@@ -624,6 +655,11 @@ export async function callAgentFrameworkPlatformTask(
   // (cap * poll interval) of continuous failures before giving up.
   const MAX_CONSECUTIVE_POLL_FAILURES = 20;
   let consecutivePollFailures = 0;
+  // See pollAgentFrameworkTask: track when the durable task last reported
+  // anything genuinely new so the card can show "no new output for 4m" rather
+  // than a frozen line indistinguishable from a hang.
+  let lastChangeAtMs = Date.now();
+  let lastSignature = "";
   while (Date.now() < deadline) {
     // Emit a progress update on every poll tick, not only when the
     // coarse admitted/executing/evaluating status string changes. The
@@ -644,12 +680,18 @@ export async function callAgentFrameworkPlatformTask(
     const etaSuffix = etaMinutes
       ? ` \u2014 about ${etaMinutes}m remaining, check back soon`
       : "";
+    const signature = `${state.status}|${state.gateway_status}|${state.step_status?.current_step ?? 0}|${stepLines.join("|")}`;
+    if (signature !== lastSignature) {
+      lastSignature = signature;
+      lastChangeAtMs = Date.now();
+    }
     onProgress?.({
       elapsedS: (Date.now() - startedAt) / 1000,
       history: stepLines,
       iteration: state.step_status?.current_step ?? (state.status === "evaluating" ? 2 : 1),
       maxIterations: state.step_status?.total_steps || 2,
       message: `Durable task: ${state.status} (execution: ${state.gateway_status})${etaSuffix}`,
+      silentSinceS: Math.round((Date.now() - lastChangeAtMs) / 1000),
     });
     if (["verified", "partial", "failed"].includes(state.status)) {
       if (state.status === "verified") {
@@ -901,7 +943,7 @@ export function createAgentFrameworkTool(
   return tool({
     description:
       "Delegate host project implementation, complex model-broker, MCP, stack-diagnostics, research, or multiagent work to the Microsoft Agent Framework harness. It can read, edit, browse the web, and validate host projects. Supports long-running multi-step tasks with checkpointing and user intervention. Use direct tools for simple single operations.",
-    execute: ({ request }) => {
+    execute: ({ request }, { toolCallId }) => {
       if (execution) {
         logger.warn("agent_framework.delegate.duplicate", { sessionId });
         return execution;
@@ -910,6 +952,7 @@ export function createAgentFrameworkTool(
         ? (update: AgentFrameworkProgressUpdate) => {
             progress.dataStream.write({
               data: {
+                delegationId: toolCallId,
                 elapsedS: update.elapsedS,
                 history: update.history,
                 iteration: update.iteration,
@@ -918,6 +961,7 @@ export function createAgentFrameworkTool(
                 modelId: modelId ?? "",
                 modelName: progress.modelName,
                 phase: "thinking",
+                silentSinceS: update.silentSinceS,
               },
               transient: true,
               type: "data-waiting-status",

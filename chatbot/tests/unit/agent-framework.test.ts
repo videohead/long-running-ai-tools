@@ -344,6 +344,74 @@ test("platform submission errors retain the upstream detail", async () => {
   }
 });
 
+// Regression test for the "sleepy UI" work: every data-waiting-status emitted
+// for a delegation must (a) carry the delegation's tool-call id so concurrent
+// agents render as separate cards instead of overwriting one shared slot, and
+// (b) carry a numeric silentSinceS so the UI can label a quiet-but-alive run
+// instead of leaving it identical to a hang.
+test("delegation progress is keyed by tool-call id and carries a silence timer", async () => {
+  process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS = "0";
+  const fetch = mock.method(globalThis, "fetch", () =>
+    Promise.resolve(
+      Response.json({
+        correlation_id: "corr",
+        gateway_status: "completed",
+        platform_task_id: "platform-task",
+        response: "Evidence verified.",
+        session_id: "platform-session",
+        status: "verified",
+        verdict: "PASS",
+        verdict_summary: "Evidence verified.",
+      })
+    )
+  );
+  const writes: Array<{ data?: Record<string, unknown>; type?: string }> = [];
+  try {
+    const tool = createAgentFrameworkTool(
+      "platform-session",
+      "remote-test-model",
+      {
+        dataStream: {
+          write(part: { data?: Record<string, unknown>; type?: string }) {
+            writes.push(part);
+          },
+        } as never,
+        modelName: "test",
+        runId: "platform-run",
+      },
+      { subjectId: "user-a" }
+    );
+    assert.ok(tool.execute);
+    await tool.execute(
+      { request: "Normalize this" },
+      { context: {}, messages: [], toolCallId: "call-42" }
+    );
+    const statuses = writes.filter(
+      (w) => w.type === "data-waiting-status" && w.data
+    );
+    assert.ok(statuses.length > 0, "expected at least one waiting-status");
+    for (const status of statuses) {
+      assert.equal(
+        status.data?.delegationId,
+        "call-42",
+        "progress must carry the delegation's tool-call id"
+      );
+      assert.equal(
+        typeof status.data?.silentSinceS,
+        "number",
+        "progress must carry a numeric silence timer"
+      );
+      assert.ok(
+        Number.isFinite(status.data?.silentSinceS as number),
+        "silence timer must be finite"
+      );
+    }
+  } finally {
+    delete process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS;
+    fetch.mock.restore();
+  }
+});
+
 test("reports an active conversation as busy, not an outage", async () => {
   process.env.CHATBOT_BUSY_SESSION_WATCH_TIMEOUT_MS = "0";
   const fetch = mock.method(globalThis, "fetch", () =>

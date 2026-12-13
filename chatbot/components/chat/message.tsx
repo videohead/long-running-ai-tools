@@ -2,12 +2,13 @@
 import type { UseChatHelpers } from "@ai-sdk/react";
 import type { DynamicToolUIPart } from "ai";
 import {
+  ActivityIcon,
   CheckCircleIcon,
   CircleDashedIcon,
   ClockIcon,
   XCircleIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { presentAgentFrameworkOutput } from "@/lib/ai/agent-framework-presentation";
 import type { Vote } from "@/lib/db/schema";
 import type { ChatMessage } from "@/lib/types";
@@ -74,6 +75,39 @@ function formatElapsedSeconds(totalSeconds: number): string {
   const remainder = seconds % 60;
   return remainder ? `${minutes}m ${remainder}s` : `${minutes}m`;
 }
+
+// A clock that keeps moving between server polls. Durable progress only
+// arrives every few seconds, so rendering the raw server value left the
+// elapsed counter frozen for long stretches -- visually identical to a dead
+// run. This anchors the last server value to the moment it arrived and ticks
+// forward locally, resyncing on each real update.
+function LiveCounter({ serverSeconds }: { serverSeconds: number }) {
+  // Re-anchor whenever a fresh server value lands: hold the value we last
+  // synced to and the wall-clock moment we saw it, updating both during render
+  // (the documented "adjust state when a prop changes" pattern). A plain
+  // effect would need serverSeconds in its body only to satisfy the linter.
+  const anchorRef = useRef({ anchorMs: Date.now(), serverSeconds });
+  if (anchorRef.current.serverSeconds !== serverSeconds) {
+    anchorRef.current = { anchorMs: Date.now(), serverSeconds };
+  }
+  const [, setTick] = useState(0);
+
+  useEffect(() => {
+    const id = setInterval(() => setTick((n) => n + 1), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  return (
+    <>
+      {formatElapsedSeconds(
+        serverSeconds + (Date.now() - anchorRef.current.anchorMs) / 1000
+      )}
+    </>
+  );
+}
+
+// Only worth mentioning once the gap is long enough to feel like a stall.
+const SILENCE_HINT_THRESHOLD_S = 90;
 
 // Durable/platform-task progress lines are formatted server-side as
 // "N. Title (status)" (see delegate-agent-framework.ts's stepLines), with
@@ -179,7 +213,7 @@ const PurePreviewMessage = ({
     (part) => part.type === "file"
   );
 
-  const { waitingStatus } = useDataStream();
+  const { delegationStatuses } = useDataStream();
 
   const isUser = message.role === "user";
   const isAssistant = message.role === "assistant";
@@ -356,20 +390,22 @@ const PurePreviewMessage = ({
       // progress message (set via onProgress -> data-waiting-status) instead
       // of leaving the tool card static and silent.
       const isRunning = state === "input-available";
-      const liveStatus = isRunning ? waitingStatus : undefined;
+      // Keyed on this card's own tool-call id so concurrent delegations each
+      // show their own progress instead of fighting over one shared line.
+      const liveStatus = isRunning ? delegationStatuses[toolCallId] : undefined;
       // Show every plan step (parse_plan caps plans at 12 steps, so this
       // never turns into an unbounded wall of text) rather than only the
       // last 5 -- with per-step status now parsed from each entry, trimming
       // to a tail would hide completed early steps the user asked to see
       // ("a summary of each step and witness the progression").
       const timelineEntries = liveStatus?.history ?? [];
+      const silentSinceS = liveStatus?.silentSinceS;
+      const showSilenceHint =
+        typeof silentSinceS === "number" &&
+        silentSinceS >= SILENCE_HINT_THRESHOLD_S;
       const stepCaption =
         liveStatus?.maxIterations && liveStatus.maxIterations > 0
-          ? `step ${liveStatus.iteration}/${liveStatus.maxIterations}${
-              typeof liveStatus.elapsedS === "number"
-                ? ` \u00b7 ${formatElapsedSeconds(liveStatus.elapsedS)} elapsed`
-                : ""
-            }`
+          ? `step ${liveStatus.iteration}/${liveStatus.maxIterations}`
           : undefined;
       // callAgentFramework never throws: every failure path (HTTP error,
       // timeout, unreachable service) is caught and returned as a descriptive
@@ -395,11 +431,35 @@ const PurePreviewMessage = ({
                 {liveStatus?.message ?? "Working on the delegated task..."}
               </Shimmer>
             </div>
+            {showSilenceHint ? (
+              <div
+                className="ml-5 flex items-center gap-1.5 text-xs text-muted-foreground/70"
+                data-testid="agent-framework-silence-hint"
+              >
+                <ActivityIcon className="size-3 shrink-0 animate-pulse" />
+                <span>
+                  Still working &mdash; no new output for{" "}
+                  <LiveCounter serverSeconds={silentSinceS ?? 0} />. Long
+                  tool calls and model thinking can be quiet.
+                </span>
+              </div>
+            ) : null}
             {timelineEntries.length > 0 && (
               <div className="ml-5 border-border/60 border-l pl-3">
                 {stepCaption ? (
-                  <div className="mb-1.5 text-muted-foreground text-xs">
-                    {stepCaption}
+                  <div className="mb-1.5 flex items-center gap-1.5 text-muted-foreground text-xs">
+                    <span>{stepCaption}</span>
+                    {typeof liveStatus?.elapsedS === "number" ? (
+                      <>
+                        <span aria-hidden="true">&middot;</span>
+                        <span>
+                          <LiveCounter
+                            serverSeconds={liveStatus.elapsedS}
+                          />{" "}
+                          elapsed
+                        </span>
+                      </>
+                    ) : null}
                   </div>
                 ) : null}
                 <ol className="flex flex-col gap-1">

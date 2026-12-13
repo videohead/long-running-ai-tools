@@ -88,8 +88,13 @@ user-facing task-state handling.
 > minutes) in [`app/(chat)/api/chat/route.ts`](app/(chat)/api/chat/route.ts).
 > For any task longer than ~31 minutes the live view goes dark while the harness
 > keeps working correctly — the interface reads as "sleepy" precisely when the
-> work is most substantial. Concurrent delegations make it worse: they share one
-> global progress slot, so several agents render as one overwritten line.
+> work is most substantial. **This is the main open issue.**
+>
+> Fixed 2026-12-12 (see the doc's D2/D4): concurrent delegations now render as
+> separate live cards (keyed by tool-call id) instead of overwriting one shared
+> line, and each card shows a ticking elapsed counter plus a "still working, no
+> new output for Xm" hint so a quiet-but-alive run no longer looks frozen. The
+> 31-minute visibility cap (D1/D3) and one-blob final report (D5) are still open.
 >
 > The diagnosis and the open design decisions (decoupling progress from the chat
 > stream, per-task identity, resolving `maxDuration` vs 24h, liveness heartbeats,

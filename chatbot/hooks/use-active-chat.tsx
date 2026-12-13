@@ -158,7 +158,12 @@ function ActiveChatSessionProvider({
   isNewChat: boolean;
   onRecentModelChange: (modelId: string) => void;
 }) {
-  const { setDataStream, setWaitingStatus } = useDataStream();
+  const {
+    clearDelegationStatuses,
+    recordDelegationStatus,
+    setDataStream,
+    setWaitingStatus,
+  } = useDataStream();
   const { mutate } = useSWRConfig();
 
   const [currentModelId, setCurrentModelIdState] = useState(initialModelId);
@@ -215,7 +220,7 @@ function ActiveChatSessionProvider({
     messages: initialMessages,
     onData: (dataPart) => {
       if (dataPart.type === "data-waiting-status") {
-        setWaitingStatus(dataPart.data);
+        recordDelegationStatus(dataPart.data);
         return;
       }
       setDataStream((ds) => (ds ? [...ds, dataPart] : []));
@@ -295,8 +300,13 @@ function ActiveChatSessionProvider({
     }
     if (status === "submitted" || status === "ready" || status === "error") {
       setWaitingStatus(undefined);
+      // Transient delegation progress only exists for the duration of the
+      // live stream; once the turn settles, the tool card renders from the
+      // persisted tool output instead. Leaving stale entries behind would let
+      // a finished card keep rendering as "running" on the next turn.
+      clearDelegationStatuses();
     }
-  }, [status, setWaitingStatus]);
+  }, [clearDelegationStatuses, setWaitingStatus, status]);
 
   const markLocalChange = useChatMessageSync({
     chatId,

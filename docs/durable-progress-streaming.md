@@ -38,6 +38,14 @@ the feeling.
 
 ### 1. All progress rides one transient, global slot
 
+> **Status 2026-12-12: partially fixed.** Delegation progress is now keyed by
+> tool-call id (`WaitingStatusData.delegationId`), stored in a per-chat
+> `delegationStatuses` map in `data-stream-provider.tsx` instead of one shared
+> slot, and rendered as one card per running delegation. The plain-chat waiting
+> line still uses the single `waitingStatus` slot (correct: one turn, one line).
+> The `transient: true` persistence gap below is **not** yet fixed — that needs
+> D1's independent channel. The text below describes the original state.
+
 Progress is written as a single custom data part, `data-waiting-status`, with
 `transient: true`
 ([lib/ai/tools/delegate-agent-framework.ts](../chatbot/lib/ai/tools/delegate-agent-framework.ts)).
@@ -111,6 +119,17 @@ from the browser to it.
 
 ### 5. Even while attached, a stable snapshot looks identical to a hang
 
+> **Status 2026-12-12: fixed.** Both durable poll loops now emit a
+> `silentSinceS` (seconds since the harness last reported anything genuinely
+> new, tracked via a changing status/step/history signature) and a correct
+> `elapsedS` on **every** tick. The delegation card renders a live local
+> per-second counter (`LiveCounter`) so elapsed time never freezes between
+> polls, and shows a "still working, no new output for Xm" hint once silence
+> passes 90s. The direct `/chat` path cannot compute `silentSinceS` (no
+> per-event timestamps) and leaves it undefined; the hint simply stays hidden
+> there and the elapsed counter still ticks. The text below describes the
+> original state.
+
 While the stream is still open, the card shows `history` (the harness's deduped
 event log) plus a `step N/M · Xm elapsed` caption. But the poll writes a new
 `data-waiting-status` on an interval regardless of whether anything actually
@@ -136,12 +155,13 @@ monospaced/verbatim against the smooth streaming of normal chat. That is the
 same root cause as facts #1–#3 (batch delivery instead of streaming), so it is
 fixed by the same decisions below, not by more output-string surgery.
 
-## Open architectural decisions (make these explicitly)
+## Architectural decisions
 
-These are the choices that actually move the symptom. They are unresolved by
-design today; pick and record a decision for each here before implementing.
+These are the choices that actually move the symptom. D2 and D4 shipped
+2026-12-12; D1, D3 and D5 remain open (implement them and record the outcome
+here).
 
-### D1 — Decouple durable progress from the chat response stream
+### D1 — Decouple durable progress from the chat response stream (OPEN)
 
 Progress must have its own channel the browser owns, independent of the one POST
 that started the work. Candidate shapes (choose one):
@@ -157,16 +177,20 @@ Either way, **the browser — not the chat route's execute() loop — must be th
 one holding the durable task's live view open.** This is the decision that turns
 a multi-hour task from "dark for an hour" into "continuously alive."
 
-### D2 — Give every delegation its own identity
+### D2 — Give every delegation its own identity (DONE 2026-12-12)
 
-`data-waiting-status` / `WaitingStatusData` need a stable key (execution id /
-toolCallId / task id) so multiple concurrent agents render as **separate live
-cards**, not one overwritten global line. The single `waitingStatus` slot in
+`data-waiting-status` / `WaitingStatusData` now carry a stable key
+(`delegationId`, the tool-call id), so concurrent delegations render as
+**separate live cards** rather than one overwritten global line. The single
+`waitingStatus` slot in
 [data-stream-provider.tsx](../chatbot/components/chat/data-stream-provider.tsx)
-must become a keyed map. This is required before "several agents at once" can
-look like several agents.
+became a `delegationStatuses` map keyed by tool-call id, cleared when a turn
+settles. `delegate-agent-framework.ts` passes the AI SDK's `toolCallId` through
+to every progress write; `message.tsx` looks up `delegationStatuses[toolCallId]`
+for its own card. Regression test: "delegation progress is keyed by tool-call id
+and carries a silence timer" (tests/unit/agent-framework.test.ts).
 
-### D3 — Resolve `maxDuration` (31 min) vs `TASK_MAX_WAIT_MS` (24 h)
+### D3 — Resolve `maxDuration` (31 min) vs `TASK_MAX_WAIT_MS` (24 h) (OPEN)
 
 They cannot both be the contract. Recommended: make the durable path **fire-and-
 reply** — submit, return an execution id to the client promptly, and let a live
@@ -175,17 +199,28 @@ one `/api/chat` response open for hours (raising `maxDuration`) is fragile
 through Traefik and cannot survive refresh, so treat it only as a stopgap. Until
 D1 lands, at minimum document that durable visibility ends at ~31 minutes.
 
-### D4 — Keep liveness visible even when the harness is quiet
+> Note 2026-12-12: the D2/D4 work makes the *attached* window genuinely alive
+> (per-agent cards, ticking elapsed, silence hints). It does **not** extend the
+> window itself — past ~31 minutes the stream still closes and the card stops
+> updating. D3/D1 are what fix that.
 
-- Emit a heartbeat (elapsed-time counter, "still on step N") on every tick even
-  if `history` is unchanged, so a frozen task never looks identical to a hung one.
-- Surface generator-level activity (current tool being called, step titles as
-  they start) rather than only poll-derived snapshots, so the durable path keeps
-  some of the "watch it work" quality of normal chat.
-- Distinguish "thinking" / "tool call in flight" / "no response from harness" in
-  the card so silence has a labeled cause.
+### D4 — Keep liveness visible even when the harness is quiet (DONE 2026-12-12)
 
-### D5 — Deliver the final report as streamed sections, not one blob
+- **Done.** Both durable poll loops emit a heartbeat on every tick: `elapsedS`
+  is now computed from a real `startedAt` (the direct-task loop previously
+  hardcoded `elapsedS: 0`, so the caption could never move), and the card drives
+  a local 1s ticker (`LiveCounter` in message.tsx) so the counter advances
+  smoothly between polls.
+- **Partially done.** Silence is now labeled: `silentSinceS` is tracked from a
+  changing status/step/history signature and surfaced as "still working, no new
+  output for Xm" past 90s. The finer split of *why* it is quiet (thinking vs a
+  specific tool call in flight) needs generator-level events from the harness
+  and is not yet available on the `/chat` path.
+- **Deferred.** Surfacing live generator activity (tool name as it starts, step
+  titles as they begin) rather than poll snapshots depends on D1 (a channel
+  that can carry incremental content from the harness).
+
+### D5 — Deliver the final report as streamed sections, not one blob (OPEN)
 
 Stream the verified/partial/failed report incrementally (or reveal it in
 sections) so it matches the feel of normal chat and stops reading as a code
@@ -198,8 +233,8 @@ resolves the recurring wrapping complaint at its root.
   real and durable server-side. The gap is purely in how that liveness is
   **streamed back** and **survives stream lifetime**.
 - Poll intervals are not the lever. Shortening 6s→2s does nothing once the
-  response stream is closed at 31 minutes (D3) or once several agents overwrite
-  one slot (D2).
+  response stream is closed at 31 minutes (D3), and — before D2 landed — did
+  nothing at all for concurrent agents overwriting one shared slot.
 
 ## Where the code lives
 
