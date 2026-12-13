@@ -24,9 +24,10 @@ import { toast } from "@/components/chat/toast";
 import type { VisibilityType } from "@/components/chat/visibility-selector";
 import { useAutoResume } from "@/hooks/use-auto-resume";
 import { useChatMessageSync } from "@/hooks/use-chat-message-sync";
+import { useDurableTaskReattach } from "@/hooks/use-durable-task-progress";
 import type { Vote } from "@/lib/db/schema";
 import { ChatbotError } from "@/lib/errors";
-import type { ChatMessage } from "@/lib/types";
+import type { ChatMessage, WaitingStatusData } from "@/lib/types";
 import { fetcher, fetchWithErrorHandlers, generateUUID } from "@/lib/utils";
 
 type ActiveChatContextValue = {
@@ -87,6 +88,29 @@ function readStoredChatModel(chatId: string): StoredChatModel | undefined {
     // Accept the earlier plain-string format if one exists in local storage.
     return { id: value, selectedAt: 0 };
   }
+}
+
+// True when the message list still contains a RUNNING delegation tool call
+// with this tool-call id. Used to decide which delegation-status entries may
+// survive a settled turn: a task that outlived the response stream (D1) must
+// keep its card live, a finished one must not render as "running" forever.
+function hasRunningDelegationFor(
+  delegationId: string,
+  messages: ChatMessage[] | undefined
+): boolean {
+  if (!messages) {
+    return false;
+  }
+  return messages.some((message) =>
+    message.parts?.some(
+      (part) =>
+        part.type === "tool-delegateToAgentFramework" &&
+        "toolCallId" in part &&
+        part.toolCallId === delegationId &&
+        "state" in part &&
+        part.state === "input-available"
+    )
+  );
 }
 
 function latestChatResponseModel(messages: ChatMessage[] | undefined) {
@@ -159,8 +183,8 @@ function ActiveChatSessionProvider({
   onRecentModelChange: (modelId: string) => void;
 }) {
   const {
-    clearDelegationStatuses,
     recordDelegationStatus,
+    setDelegationStatuses,
     setDataStream,
     setWaitingStatus,
   } = useDataStream();
@@ -300,13 +324,52 @@ function ActiveChatSessionProvider({
     }
     if (status === "submitted" || status === "ready" || status === "error") {
       setWaitingStatus(undefined);
-      // Transient delegation progress only exists for the duration of the
-      // live stream; once the turn settles, the tool card renders from the
-      // persisted tool output instead. Leaving stale entries behind would let
-      // a finished card keep rendering as "running" on the next turn.
-      clearDelegationStatuses();
     }
-  }, [clearDelegationStatuses, setWaitingStatus, status]);
+  }, [setWaitingStatus, status]);
+
+  // D1: re-attach to a durable task that outlived the /api/chat response
+  // (route budget expiry, refresh, navigation). Poll /api/tasks/progress
+  // whenever this chat still shows a running delegation card, so the card
+  // keeps updating from the browser-owned channel instead of the dead
+  // stream. The hook also populates delegationStatuses; it stops on 404
+  // (task settled or not registered here).
+  const runningDelegationToolCallIds = messages.flatMap((message) =>
+    (message.parts ?? [])
+      .filter(
+        (part) =>
+          part.type === "tool-delegateToAgentFramework" &&
+          "state" in part &&
+          part.state === "input-available" &&
+          "toolCallId" in part
+      )
+      .map((part) => (part as { toolCallId: string }).toolCallId)
+  );
+  const hasRunningDelegation = runningDelegationToolCallIds.length > 0;
+  useDurableTaskReattach(chatId, !isNewChat && hasRunningDelegation);
+
+  useEffect(() => {
+    if (status !== "submitted" && status !== "ready" && status !== "error") {
+      return;
+    }
+    // Transient delegation progress only exists for the duration of the
+    // live stream; once the turn settles, the tool card renders from the
+    // persisted tool output instead. Leaving stale entries behind would let
+    // a finished card keep rendering as "running" on the next turn.
+    // Exception: entries whose delegation is still reported by the D1
+    // progress channel are left alone -- the re-attach hook keeps them
+    // fresh and the card must stay live while the task runs.
+    setDelegationStatuses((current) => {
+      const stillRunning: Record<string, WaitingStatusData> = {};
+      for (const [delegationId, entry] of Object.entries(current)) {
+        if (hasRunningDelegationFor(delegationId, messages)) {
+          stillRunning[delegationId] = entry;
+        }
+      }
+      return Object.keys(stillRunning).length === Object.keys(current).length
+        ? current
+        : stillRunning;
+    });
+  }, [messages, status]);
 
   const markLocalChange = useChatMessageSync({
     chatId,

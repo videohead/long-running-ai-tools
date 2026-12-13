@@ -37,6 +37,7 @@ import { createDocument } from "@/lib/ai/tools/create-document";
 import {
   callAgentFrameworkPlatformTask,
   createAgentFrameworkTool,
+  registerDurableTask,
 } from "@/lib/ai/tools/delegate-agent-framework";
 import { editDocument } from "@/lib/ai/tools/edit-document";
 import { getWeather } from "@/lib/ai/tools/get-weather";
@@ -490,12 +491,22 @@ export async function POST(request: Request) {
           runId,
         });
         if (forceDurableDelegation) {
+          // D3 fire-and-reply: submit the durable task and return the turn
+          // promptly instead of holding this response open for the whole
+          // (potentially multi-hour) poll loop. The route's maxDuration
+          // (~31 min) always tore long tasks' responses down mid-flight;
+          // liveness now lives in the browser-owned channel:
+          // GET /api/tasks/progress?chatId=... polled by the delegation
+          // card (see hooks/use-durable-task-progress.ts). The task result
+          // is persisted into the chat when it settles so a later turn can
+          // still read what happened.
           const durableRequest = latestUserText.slice("/durable".length).trim();
-          const text = await callAgentFrameworkPlatformTask(
+          const runIdForTask = crypto.randomUUID();
+          const execution = callAgentFrameworkPlatformTask(
             durableRequest,
             id,
             session.user.id,
-            runId,
+            runIdForTask,
             undefined,
             (update) => {
               dataStream.write({
@@ -514,13 +525,90 @@ export async function POST(request: Request) {
               });
             }
           );
+          // Fire-and-reply registration: the card's in-stream status
+          // continues while this response is open; after it closes (or the
+          // page refreshes) the browser polls /api/tasks/progress against
+          // this registration instead. If a task for this chat is already
+          // registered, fall back to the old blocking behavior (hold this
+          // response open with the in-stream status writes) rather than
+          // losing one of the two tasks' visibility -- the registry holds
+          // one slot per chat.
+          const registered = registerDurableTask(
+            id,
+            `durable-${runIdForTask}`,
+            execution,
+            (snapshot) => {
+              if (snapshot.message) {
+                dataStream.write({
+                  data: {
+                    message: snapshot.message,
+                    modelId: chatModel,
+                    modelName,
+                    phase: "thinking",
+                  },
+                  transient: true,
+                  type: "data-waiting-status",
+                });
+              }
+            }
+          );
+          if (!registered) {
+            const text = await execution;
+            dataStream.write({
+              data: { model: chatModel, modelName },
+              type: "data-model-attribution",
+            });
+            const textId = generateId();
+            dataStream.write({ id: textId, type: "text-start" });
+            dataStream.write({ delta: text, id: textId, type: "text-delta" });
+            dataStream.write({ id: textId, type: "text-end" });
+            if (titlePromise) {
+              try {
+                const title = await titlePromise;
+                dataStream.write({ data: title, type: "data-chat-title" });
+                updateChatTitleById({ chatId: id, title });
+              } catch {
+                /* non-fatal */
+              }
+            }
+            return;
+          }
+          // Persist the final report when the task settles so the outcome
+          // survives the stream regardless of how long the task ran.
+          void execution
+            .then((text) =>
+              saveMessages({
+                messages: [
+                  {
+                    attachments: [],
+                    chatId: id,
+                    createdAt: new Date(),
+                    id: generateId(),
+                    parts: [{ text, type: "text" }],
+                    role: "assistant",
+                  },
+                ],
+              })
+            )
+            .catch((error) => {
+              logger.error("chat.durable.persist_failed", {
+                chatId: id,
+                error,
+                runId: runIdForTask,
+              });
+            });
           dataStream.write({
             data: { model: chatModel, modelName },
             type: "data-model-attribution",
           });
           const textId = generateId();
           dataStream.write({ id: textId, type: "text-start" });
-          dataStream.write({ delta: text, id: textId, type: "text-delta" });
+          dataStream.write({
+            delta:
+              "Durable task submitted. It is now running in the background and will outlive this response: watch the live card above for progress, and the final report will be saved to this chat when the task finishes.",
+            id: textId,
+            type: "text-delta",
+          });
           dataStream.write({ id: textId, type: "text-end" });
           if (titlePromise) {
             try {

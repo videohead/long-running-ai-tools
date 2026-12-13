@@ -26,6 +26,9 @@ type DataStreamContextValue = {
    */
   delegationStatuses: Record<string, WaitingStatusData>;
   recordDelegationStatus: (status: WaitingStatusData) => void;
+  setDelegationStatuses: React.Dispatch<
+    React.SetStateAction<Record<string, WaitingStatusData>>
+  >;
   clearDelegationStatuses: () => void;
 };
 
@@ -67,6 +70,7 @@ export function DataStreamProvider({
       dataStream,
       delegationStatuses,
       recordDelegationStatus,
+      setDelegationStatuses,
       setDataStream,
       setWaitingStatus,
       waitingStatus,

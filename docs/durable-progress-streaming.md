@@ -81,6 +81,12 @@ still running on the server.
 
 ### 3. The route kills the stream long before the task finishes
 
+> **Status 2026-12-12: addressed for the `/durable` path by D3.** Explicit
+> durable requests now return promptly (fire-and-reply) and live in the D1
+> channel, so the 31-minute teardown no longer strands them. Model-initiated
+> delegations still hold the turn; the D1 card covers them across stream death.
+> The text below describes the original state.
+
 [app/(chat)/api/chat/route.ts](../chatbot/app/(chat)/api/chat/route.ts) sets:
 
 ```ts
@@ -106,6 +112,12 @@ design has no live view at all — the silence after 31 minutes is the
 architecture, not the poll interval.**
 
 ### 4. There is no re-attach path for a running task
+
+> **Status 2026-12-12: fixed (single-replica scope).** The durable-task
+> registry + `GET /api/tasks/progress` + the client re-attach hook (D1) give a
+> reloaded page a read path back to a still-running delegation. See D1's status
+> block for the scope limits (in-memory, one slot per chat). The text below
+> describes the original state.
 
 A page that reloads during a long task cannot recover the live view.
 [hooks/use-auto-resume.ts](../chatbot/hooks/use-auto-resume.ts) only calls
@@ -157,25 +169,40 @@ fixed by the same decisions below, not by more output-string surgery.
 
 ## Architectural decisions
 
-These are the choices that actually move the symptom. D2 and D4 shipped
-2026-12-12; D1, D3 and D5 remain open (implement them and record the outcome
-here).
+These are the choices that actually move the symptom. D1, D2, D3 and D4
+shipped 2026-12-12; D5 (streamed final report) remains open (implement it and
+record the outcome here).
 
-### D1 — Decouple durable progress from the chat response stream (OPEN)
+### D1 — Decouple durable progress from the chat response stream (DONE 2026-12-12)
 
-Progress must have its own channel the browser owns, independent of the one POST
-that started the work. Candidate shapes (choose one):
+> **Status 2026-12-12: shipped (subscribe-endpoint shape).**
+> `createAgentFrameworkTool`'s execute now registers each delegation in a
+> process-level durable-task registry (`registerDurableTask` /
+> `getDurableTaskSnapshot` in `delegate-agent-framework.ts`), and a new
+> authenticated route `GET /api/tasks/progress?chatId=...`
+> (`app/(chat)/api/tasks/progress/route.ts`) serves the latest snapshot.
+> On the client, `use-durable-task-progress.ts` polls it every 5s whenever the
+> chat shows a running delegation card and feeds snapshots back into the same
+> `delegationStatuses` map the in-stream writes populate, so the card keeps
+> updating after the original `/api/chat` response closes. The turn-settle
+> cleanup in `use-active-chat.tsx` now keeps entries whose delegation is still
+> running instead of wiping all of them.
+>
+> **Accepted scope limits:** the registry is in-memory and per-process. After
+> a chatbot restart or behind multiple replicas the endpoint 404s and the
+> client falls back to the last status it saw. Full durability (DB-backed
+> registry) is the follow-up. The final report for fire-and-reply tasks is
+> persisted to the chat when the task settles; incremental report streaming
+> (D5) is still open.
 
-- **Subscribe endpoint:** the browser opens a dedicated stream (SSE, or an SWR/
-  polling loop) against a chatbot route like `GET /api/tasks/{executionId}/events`
-  that proxies the harness progress endpoints. Survives the 31-min route limit,
-  survives refresh, scales to many tasks.
-- **Persisted progress events:** write progress into the message/chat so the card
-  is reconstructable from history on load rather than only from a live stream.
-
-Either way, **the browser — not the chat route's execute() loop — must be the
-one holding the durable task's live view open.** This is the decision that turns
-a multi-hour task from "dark for an hour" into "continuously alive."
+The two candidate shapes were a dedicated subscribe stream (SSE or polling
+against a chatbot route) or persisted progress events reconstructable from
+history. The shipped shape is the subscribe endpoint -- a short polling loop
+against `GET /api/tasks/progress`, chosen because it reuses the existing
+`delegationStatuses` plumbing with no new client stream machinery.
+**The browser -- not the chat route's execute() loop -- now holds the durable
+task's live view open.** This is the decision that turns a multi-hour task
+from "dark for an hour" into "continuously alive."
 
 ### D2 — Give every delegation its own identity (DONE 2026-12-12)
 
@@ -190,19 +217,32 @@ to every progress write; `message.tsx` looks up `delegationStatuses[toolCallId]`
 for its own card. Regression test: "delegation progress is keyed by tool-call id
 and carries a silence timer" (tests/unit/agent-framework.test.ts).
 
-### D3 — Resolve `maxDuration` (31 min) vs `TASK_MAX_WAIT_MS` (24 h) (OPEN)
+### D3 — Resolve `maxDuration` (31 min) vs `TASK_MAX_WAIT_MS` (24 h) (DONE 2026-12-12)
 
-They cannot both be the contract. Recommended: make the durable path **fire-and-
-reply** — submit, return an execution id to the client promptly, and let a live
-task card poll the D1 subscribe endpoint for as long as the task runs. Holding
-one `/api/chat` response open for hours (raising `maxDuration`) is fragile
-through Traefik and cannot survive refresh, so treat it only as a stopgap. Until
-D1 lands, at minimum document that durable visibility ends at ~31 minutes.
+> **Status 2026-12-12: shipped as fire-and-reply on the `/durable` path.**
+> The `forceDurableDelegation` branch of `app/(chat)/api/chat/route.ts` no
+> longer awaits the poll loop. It submits the platform task, registers it for
+> the D1 channel, immediately emits a "submitted, running in background"
+> assistant message, and closes the response. The task's final report is
+> persisted into the chat (`saveMessages`) when it settles, so the outcome
+> survives regardless of task length. The in-stream status writes still run
+> while the response is open, so nothing regresses for short tasks.
+>
+> Fallback: if a task is already registered for this chat (the registry holds
+> one slot per chat), the old blocking behavior applies instead of losing the
+> second task's visibility. The `maxDuration = 1860` route budget and the
+> in-stream poll loops (direct-tool delegations) are unchanged; only the
+> explicit `/durable` operator path became fire-and-reply. Model-initiated
+> `delegateToAgentFramework` calls still block the turn until the tool
+> resolves — converting those to fire-and-reply requires a model-facing
+> contract change (tool result would become "submitted") and is left as a
+> follow-up decision.
 
-> Note 2026-12-12: the D2/D4 work makes the *attached* window genuinely alive
-> (per-agent cards, ticking elapsed, silence hints). It does **not** extend the
-> window itself — past ~31 minutes the stream still closes and the card stops
-> updating. D3/D1 are what fix that.
+> Note 2026-12-12 (superseded later the same day): the D2/D4 work made the
+> *attached* window genuinely alive (per-agent cards, ticking elapsed, silence
+> hints) but did not extend the window itself. D3/D1 (shipped after) are what
+> fix the ~31-minute cap: fire-and-reply for `/durable` plus the browser-owned
+> progress channel.
 
 ### D4 — Keep liveness visible even when the harness is quiet (DONE 2026-12-12)
 
@@ -240,8 +280,10 @@ resolves the recurring wrapping complaint at its root.
 
 | Concern | File |
 | --- | --- |
-| Submit + poll loops, progress schema, budgets | [chatbot/lib/ai/tools/delegate-agent-framework.ts](../chatbot/lib/ai/tools/delegate-agent-framework.ts) |
-| Route budget (`maxDuration`), waiting-status writers, `/durable` path | [chatbot/app/(chat)/api/chat/route.ts](../chatbot/app/(chat)/api/chat/route.ts) |
+| Submit + poll loops, progress schema, budgets, durable-task registry | [chatbot/lib/ai/tools/delegate-agent-framework.ts](../chatbot/lib/ai/tools/delegate-agent-framework.ts) |
+| Route budget (`maxDuration`), waiting-status writers, `/durable` fire-and-reply | [chatbot/app/(chat)/api/chat/route.ts](../chatbot/app/(chat)/api/chat/route.ts) |
+| Browser-owned progress channel (D1 endpoint) | [chatbot/app/(chat)/api/tasks/progress/route.ts](../chatbot/app/(chat)/api/tasks/progress/route.ts) |
+| Client re-attach polling (D1 hook) | [chatbot/hooks/use-durable-task-progress.ts](../chatbot/hooks/use-durable-task-progress.ts) |
 | Global waiting-status state slot | [chatbot/components/chat/data-stream-provider.tsx](../chatbot/components/chat/data-stream-provider.tsx) |
 | Client ingest (`onData`), resume, clear-on-status | [chatbot/hooks/use-active-chat.tsx](../chatbot/hooks/use-active-chat.tsx) |
 | Auto-resume (re-triggers route, not re-attach) | [chatbot/hooks/use-auto-resume.ts](../chatbot/hooks/use-auto-resume.ts) |

@@ -4,6 +4,8 @@ import {
   callAgentFramework,
   callAgentFrameworkPlatformTask,
   createAgentFrameworkTool,
+  getDurableTaskSnapshot,
+  registerDurableTask,
 } from "../../lib/ai/tools/delegate-agent-framework";
 
 test("forwards the model and session and reports only evidenced completion", async () => {
@@ -406,6 +408,69 @@ test("delegation progress is keyed by tool-call id and carries a silence timer",
         "silence timer must be finite"
       );
     }
+  } finally {
+    delete process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS;
+    fetch.mock.restore();
+  }
+});
+
+test("durable-task registry backs the browser re-attach channel", async () => {
+  // D1/D3: while a delegation runs, GET /api/tasks/progress reads the
+  // process-level registry so a refreshed page can re-attach. The entry
+  // must exist synchronously after registration (the route emits the first
+  // card status from it) and disappear once the task settles.
+  process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS = "0";
+  const fetch = mock.method(globalThis, "fetch", () =>
+    Promise.resolve(
+      Response.json({
+        correlation_id: "corr",
+        gateway_status: "completed",
+        platform_task_id: "platform-task",
+        response: "Evidence verified.",
+        session_id: "registry-session",
+        status: "verified",
+        verdict: "PASS",
+        verdict_summary: "Evidence verified.",
+      })
+    )
+  );
+  const snapshots: Array<Record<string, unknown>> = [];
+  try {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const registered = registerDurableTask(
+      "registry-session",
+      "call-registry",
+      gate.then(() => "done"),
+      (snapshot) => snapshots.push(snapshot)
+    );
+    assert.equal(registered, true, "first registration for a chat wins");
+    // A second concurrent registration for the same chat must be refused
+    // so the caller can fall back to blocking in-stream progress.
+    const duplicate = registerDurableTask(
+      "registry-session",
+      "call-duplicate",
+      Promise.resolve("other"),
+      () => {}
+    );
+    assert.equal(duplicate, false, "registry holds one task per chat");
+    assert.equal(getDurableTaskSnapshot("registry-session")?.delegationId, "call-registry");
+    assert.ok(
+      snapshots.length > 0 && snapshots[0].message,
+      "registration emits the initial snapshot synchronously"
+    );
+    release();
+    await gate;
+    // The registration self-removes after the promise settles (microtask
+    // boundary), so a later refresh does not re-attach to finished work.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(
+      getDurableTaskSnapshot("registry-session"),
+      undefined,
+      "settled tasks must leave the registry"
+    );
   } finally {
     delete process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS;
     fetch.mock.restore();

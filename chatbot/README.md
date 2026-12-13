@@ -90,15 +90,19 @@ user-facing task-state handling.
 > keeps working correctly — the interface reads as "sleepy" precisely when the
 > work is most substantial. **This is the main open issue.**
 >
-> Fixed 2026-12-12 (see the doc's D2/D4): concurrent delegations now render as
-> separate live cards (keyed by tool-call id) instead of overwriting one shared
-> line, and each card shows a ticking elapsed counter plus a "still working, no
-> new output for Xm" hint so a quiet-but-alive run no longer looks frozen. The
-> 31-minute visibility cap (D1/D3) and one-blob final report (D5) are still open.
+> Fixed 2026-12-12 (see the doc's D1–D4): concurrent delegations render as
+> separate live cards (keyed by tool-call id) with a ticking elapsed counter
+> and a "still working, no new output for Xm" hint. `/durable` requests are now
+> fire-and-reply -- the response closes promptly and the final report is
+> persisted to the chat when the task finishes -- and a browser-owned channel
+> (`GET /api/tasks/progress`, polled by `use-durable-task-progress.ts` against
+> an in-process registry) keeps the delegation card alive past the 31-minute
+> response budget, across refreshes and navigation (single-replica scope). The
+> one-blob final report (D5) is still open.
 >
-> The diagnosis and the open design decisions (decoupling progress from the chat
-> stream, per-task identity, resolving `maxDuration` vs 24h, liveness heartbeats,
-> streamed final reports) are in
+> The diagnosis and the design decisions (progress decoupled from the chat
+> stream, per-task identity, `maxDuration` vs 24h resolution, liveness
+> heartbeats, streamed final reports) are in
 > [`../docs/durable-progress-streaming.md`](../docs/durable-progress-streaming.md).
 > Do not "fix" this by shortening poll intervals; that does not address any of
 > the five structural causes.

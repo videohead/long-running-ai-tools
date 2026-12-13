@@ -327,6 +327,106 @@ async function watchBusySession(
   return "timed_out";
 }
 
+// --- Durable-task snapshot (browser-owned progress channel, D1) ---
+
+/**
+ * One snapshot of a chat's durable-task state, shaped for browser consumption.
+ * This is the payload of both the server-side submit write (D3 fire-and-reply)
+ * and GET /api/tasks/progress (D1 re-attach after refresh). Fields are
+ * omitted while unknown so the client can tell "no platform task yet" from
+ * "platform task registered but pre-first-poll".
+ */
+export type DurableTaskSnapshot = {
+  delegationId?: string;
+  elapsedS?: number;
+  history?: string[];
+  iteration?: number;
+  maxIterations?: number;
+  message?: string;
+  silentSinceS?: number;
+  status?: string;
+  taskId?: string;
+  terminal?: boolean;
+};
+
+// The live view's budget. Deliberately much shorter than TASK_MAX_WAIT_MS
+// (24h): once this window closes the chatbot stops reporting, but the
+// harness task keeps running server-side (D3). Extending it past the route's
+// maxDuration (~31 min) is pointless anyway -- the response stream dies there.
+const DURABLE_VIEW_BUDGET_MS = 25 * 60 * 1000;
+
+// Process-level registry of durable tasks this chatbot instance owns. The
+// D1 progress endpoint reads it so a refreshed page can re-attach to a
+// still-running delegation without the browser knowing execution ids; the
+// tool's execute() writes into it on registration and completion.
+//
+// Scope limits (accepted for now, see docs/durable-progress-streaming.md D1):
+// the registry is per-process and in-memory. Multiple chatbot replicas or a
+// process restart lose entries; the endpoint answers 404 then and the client
+// falls back to the last status it received. Full fix is persistence in the
+// database, tracked as a follow-up.
+const durableTaskRegistry = new Map<
+  string,
+  {
+    chatId: string;
+    promise: Promise<string>;
+    snapshot: DurableTaskSnapshot;
+  }
+>();
+
+export function getDurableTaskSnapshot(chatId: string) {
+  return durableTaskRegistry.get(chatId)?.snapshot;
+}
+
+/**
+ * Register a durable task so the browser can re-attach to it via
+ * GET /api/tasks/progress even after the originating /api/chat response has
+ * closed (refresh, navigation, or the ~31-minute route budget expiring).
+ * `chatId` is the durable session identity: durable delegations are keyed by
+ * session on the harness side, so a new delegation for the same chat
+ * replaces the previous registration.
+ *
+ * Returns true when this call registered a task (the caller should then
+ * stop its own in-stream poll loop -- the browser gets updates from the D1
+ * channel instead), false when a task for this chat was already registered
+ * (the caller keeps its in-stream loop so the existing card keeps working).
+ */
+export function registerDurableTask(
+  chatId: string,
+  delegationId: string,
+  promise: Promise<string>,
+  onSnapshot: (snapshot: DurableTaskSnapshot) => void
+): boolean {
+  if (durableTaskRegistry.has(chatId)) {
+    return false;
+  }
+  const entry: {
+    chatId: string;
+    promise: Promise<string>;
+    snapshot: DurableTaskSnapshot;
+  } = {
+    chatId,
+    promise,
+    snapshot: { delegationId },
+  };
+  durableTaskRegistry.set(chatId, entry);
+  // Mirror the browser-visible snapshot and drop the registration once the
+  // task settles, so a later refresh does not re-attach to finished work.
+  void promise
+    .catch(() => undefined)
+    .finally(() => {
+      durableTaskRegistry.delete(chatId);
+    });
+  entry.snapshot = {
+    ...entry.snapshot,
+    message:
+      "Durable task registered -- this card stays live across refreshes; the chat reply follows when the task finishes.",
+    status: "submitted",
+  };
+  onSnapshot(entry.snapshot);
+  return true;
+}
+
 // --- Long-running task functions (async request-reply pattern) ---
 
 /**
@@ -987,6 +1087,15 @@ export function createAgentFrameworkTool(
             progress?.runId ?? "",
             onProgress
           );
+      // D1/D3: register this delegation in the process-level durable-task
+      // registry keyed by chat id. The registry entry backs
+      // GET /api/tasks/progress, so a refreshed page can re-attach to a
+      // still-running task after the originating /api/chat response is gone
+      // (route budget expiry, navigation, refresh). The entry self-removes
+      // when the promise settles.
+      if (progress) {
+        registerDurableTask(sessionId, toolCallId, execution, () => {});
+      }
       return execution;
     },
     inputSchema: z.object({
