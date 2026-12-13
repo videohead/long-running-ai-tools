@@ -10,9 +10,13 @@ export const isTestEnvironment = Boolean(
 
 export const DUMMY_PASSWORD = generateDummyPassword();
 
+// Empty-chat suggestion chips. These teach the product's two core affordances
+// (project taxonomy tags and durable execution) instead of generic demo
+// prompts, so they match the greeting's framing. Keep in sync with
+// components/chat/greeting.tsx and agent-framework-service's PROJECT_PROFILES.
 export const suggestions = [
-  "What are the advantages of using Next.js?",
-  "Write code to demonstrate Dijkstra's algorithm",
-  "Help me write an essay about Silicon Valley",
-  "What is the weather in San Francisco?",
+  "@worldgraphstudio review the documentation and summarize the architecture",
+  "/durable refactor the audio pipeline with validation",
+  "@morphazoid explain how the AudioWorklet DSP graph is structured",
+  "What can the Agent Framework harness do for me?",
 ];
