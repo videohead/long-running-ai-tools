@@ -13,8 +13,10 @@ import { getDurableTaskSnapshot } from "@/lib/ai/tools/delegate-agent-framework"
 // so after a restart or behind multiple replicas this returns 404 and the
 // client falls back to the last status it received. Durable persistence of
 // the registry is a tracked follow-up.
-export const dynamic = "force-dynamic";
-
+// No route-segment config (`dynamic`, `revalidate`) here: this Next config
+// enables cacheComponents, which rejects segment config at build time. The
+// route is dynamic by construction anyway -- it reads searchParams and
+// awaits auth(), neither of which is cacheable.
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const chatId = searchParams.get("chatId");
