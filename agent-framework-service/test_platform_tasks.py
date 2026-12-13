@@ -61,6 +61,10 @@ class FakeGateway:
             "error": None,
         }
 
+    async def cancel(self, **kwargs):
+        self.cancelled_with = kwargs
+        return {"status": "cancelled"}
+
     async def trace(self, **kwargs):
         return self.trace_payload
 
@@ -173,6 +177,87 @@ class PlatformTaskCoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(state.status, "failed")
         self.assertEqual(self.evaluator.calls, 0)
+
+    async def test_poll_mirrors_live_tool_activity_from_inner_task(self):
+        # The chatbot's delegation card shows what the run actually did
+        # (tool calls, failures) via the platform poll response. That data
+        # lives on the inner task_runner TaskState and must be mirrored by
+        # _enrich_with_live_progress while the gateway reports running.
+        async def lookup(session_id):
+            return SimpleNamespace(
+                step_status=lambda: {
+                    "current_step": 1,
+                    "total_steps": 2,
+                    "steps": [],
+                    "completed": 0,
+                    "failed": 0,
+                },
+                progress_pct=10,
+                history=["[5s] executing step 1"],
+                token_usage={"total_token_count": 1234},
+                model_calls=2,
+                tool_activity=[
+                    {"step": 1, "tool": "list_directory", "error": False},
+                    {"step": 1, "tool": "read_file", "error": True},
+                ],
+            )
+
+        coordinator = PlatformTaskCoordinator(
+            gateway=self.gateway,
+            session_store=self.store,
+            planner_agent=self.planner,
+            evaluator_agent=self.evaluator,
+            task_state_lookup=lookup,
+        )
+        await coordinator.submit(
+            message="Perform durable work",
+            subject_id="user-a",
+            session_id="session-a",
+            correlation_id="run-1",
+            model="model-a",
+        )
+
+        state = await coordinator.poll("session-a")
+
+        self.assertEqual(state.status, "executing")
+        self.assertEqual(
+            state.tool_activity,
+            [
+                {"step": 1, "tool": "list_directory", "error": False},
+                {"step": 1, "tool": "read_file", "error": True},
+            ],
+        )
+        self.assertEqual(state.model_calls, 2)
+
+    async def test_cancel_projects_cancelled_and_calls_gateway(self):
+        # The user-facing "stop" control: cancel must call the gateway and
+        # project the state to "cancelled" immediately, so the chatbot's poll
+        # loop and delegation card see the terminal state without waiting for
+        # a gateway round-trip.
+        await self.submit()
+
+        state = await self.coordinator.cancel("session-a")
+
+        self.assertEqual(state.status, "cancelled")
+        self.assertEqual(state.gateway_status, "cancelled")
+        self.assertEqual(
+            self.gateway.cancelled_with,
+            {"subject_id": "user-a", "platform_task_id": "platform-1"},
+        )
+        # A later poll must not resurrect or re-evaluate a cancelled task.
+        repoll = await self.coordinator.poll("session-a")
+        self.assertEqual(repoll.status, "cancelled")
+
+    async def test_cancel_is_idempotent_on_terminal_state(self):
+        await self.submit()
+        self.gateway.status = "completed"
+        await self.coordinator.poll("session-a")
+
+        state = await self.coordinator.cancel("session-a")
+
+        # Already verified: cancel is a no-op and must not call the gateway.
+        self.assertEqual(state.status, "verified")
+        self.assertFalse(hasattr(self.gateway, "cancelled_with"))
 
     def test_platform_failure_summary_extracts_actionable_marker(self):
         summary = _platform_failure_summary(

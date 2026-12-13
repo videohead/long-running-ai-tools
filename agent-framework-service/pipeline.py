@@ -1057,6 +1057,100 @@ def _extract_text_and_tool_results(result: AgentResponse | None) -> str:
     return f"{final_text}\n\n## Raw tool output from this step\n{tool_output}"
 
 
+def extract_tool_activity(result: AgentResponse | None) -> list[dict[str, Any]]:
+    """List the tool calls a single agent turn made, in order.
+
+    The generator's turn carries everything the run actually did -- which
+    tools it invoked, how many times, and which calls failed -- but until now
+    all of that was folded into the final report and invisible while the task
+    ran. This extracts one entry per ``function_call`` content item so the
+    task_runner can mirror live tool activity into the progress endpoints and
+    the chatbot's delegation card can show real work instead of only step
+    titles and elapsed time.
+
+    Each entry: ``{"tool": str, "error": bool}``. ``error`` is True when the
+    matching function_result for the same call_id carried an error payload
+    (the shapes ``_final_tool_error`` already understands).
+    """
+    if result is None:
+        return []
+    errors_by_call_id: dict[str, bool] = {}
+    calls: list[dict[str, Any]] = []
+    for msg in result.messages:
+        for content in getattr(msg, "contents", None) or []:
+            ctype = (
+                content.get("type")
+                if isinstance(content, dict)
+                else getattr(content, "type", None)
+            )
+            if ctype == "function_call":
+                name = (
+                    content.get("name")
+                    if isinstance(content, dict)
+                    else getattr(content, "name", None)
+                )
+                call_id = (
+                    content.get("call_id")
+                    if isinstance(content, dict)
+                    else getattr(content, "call_id", None)
+                )
+                if not name:
+                    continue
+                calls.append({"tool": str(name)[:80], "error": False})
+                if call_id is not None:
+                    # Placeholder until the matching result is seen; results
+                    # can arrive before or after the call in message order.
+                    errors_by_call_id.setdefault(str(call_id), False)
+                    if calls:
+                        calls[-1]["_call_id"] = str(call_id)
+            elif ctype == "function_result":
+                call_id = (
+                    content.get("call_id")
+                    if isinstance(content, dict)
+                    else getattr(content, "call_id", None)
+                )
+                raw = (
+                    content.get("result")
+                    if isinstance(content, dict)
+                    else getattr(content, "result", None)
+                )
+                if call_id is None or raw is None:
+                    continue
+                failed = _tool_result_failed(raw)
+                if failed:
+                    errors_by_call_id[str(call_id)] = True
+    for call in calls:
+        call_id = call.pop("_call_id", None)
+        if call_id is not None:
+            call["error"] = errors_by_call_id.get(call_id, False)
+    return calls
+
+
+def _tool_result_failed(raw: Any) -> bool:
+    """True when a raw function_result payload indicates failure.
+
+    Mirrors the error detection in ``_final_tool_error`` (explicit
+    ``error: True`` payload, non-zero return_code) without requiring the
+    full string-parsing there -- enough signal for a progress indicator.
+    """
+    if isinstance(raw, dict):
+        if raw.get("error") is True:
+            return True
+        return_code = raw.get("return_code")
+        return isinstance(return_code, int) and return_code != 0
+    text = raw if isinstance(raw, str) else json.dumps(raw, default=str)
+    try:
+        decoded = json.loads(text)
+    except (TypeError, ValueError):
+        return False
+    if isinstance(decoded, dict):
+        if decoded.get("error") is True:
+            return True
+        return_code = decoded.get("return_code")
+        return isinstance(return_code, int) and return_code != 0
+    return False
+
+
 def _final_tool_error(result: AgentResponse | None) -> str | None:
     """Return an actionable error when the final tool result was not recovered."""
     if result is None:

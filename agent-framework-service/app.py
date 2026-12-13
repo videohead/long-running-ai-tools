@@ -1688,6 +1688,14 @@ class PlatformTaskResponse(BaseModel):
     progress_pct: int = 0
     eta_seconds: float | None = None
     history: list[str] = Field(default_factory=list)
+    # What the generator actually did while running: one entry per tool call
+    # ({"step": int, "tool": str, "error": bool}). Mirrored from the
+    # underlying task_runner state; empty for older persisted states.
+    tool_activity: list[dict[str, Any]] = Field(default_factory=list)
+    # Model usage mirrors (already tracked on the platform state, previously
+    # only internal): lets the chatbot card show token/call metrics.
+    token_usage: dict[str, int] = Field(default_factory=dict)
+    model_calls: int = 0
     created_at: str
     updated_at: str
 
@@ -1785,6 +1793,40 @@ async def poll_platform_task(session_id: str, subject_id: str) -> PlatformTaskRe
             raise HTTPException(status_code=404, detail="Platform task not found.")
         coordinator = _platform_coordinator(data.get("model") or None)
         state = await coordinator.poll(session_id)
+    except SessionStoreError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "session_store_unavailable", "message": str(exc)},
+        ) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Platform task not found.") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "task_gateway_unavailable", "message": str(exc)[:300]},
+        ) from exc
+    return _platform_response(state)
+
+
+@app.post("/platform/tasks/{session_id}/cancel", response_model=PlatformTaskResponse)
+async def cancel_platform_task(session_id: str, subject_id: str) -> PlatformTaskResponse:
+    """Abort a running platform task (the user-facing "stop" control).
+
+    Cancels the gateway task, which cancels the underlying task_runner task
+    at its next step boundary, and projects the state to "cancelled" so
+    clients see the terminal state immediately. A failed step now also stops
+    the run fail-fast (task_runner.fail_fast), so an aborted run after a
+    failure does not keep burning time on doomed steps.
+    """
+    try:
+        existing_session = await session_store.get(session_id)
+        if existing_session is None:
+            raise HTTPException(status_code=404, detail="Platform task not found.")
+        data = existing_session.state.get("_platform_task")
+        if not isinstance(data, dict) or data.get("subject_id") != subject_id:
+            raise HTTPException(status_code=404, detail="Platform task not found.")
+        coordinator = _platform_coordinator(data.get("model") or None)
+        state = await coordinator.cancel(session_id)
     except SessionStoreError as exc:
         raise HTTPException(
             status_code=503,
@@ -2155,6 +2197,7 @@ async def get_task_by_session(session_id: str) -> dict[str, Any]:
         "total_steps": task_state.total_steps,
         "last_event": task_state.last_event,
         "history": task_state.history,
+        "tool_activity": task_state.tool_activity[-60:],
         "step_status": task_state.step_status(),
         "verdict": task_state.verdict,
         "verdict_summary": task_state.verdict_summary,

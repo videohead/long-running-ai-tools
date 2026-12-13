@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -46,6 +47,7 @@ from agent_framework import (
 from pipeline import (
     Plan,
     PlanStep,
+    extract_tool_activity,
     parse_plan,
     run_planner_stage,
     _extract_text,
@@ -57,6 +59,24 @@ from context_manager import context_manager
 from project_profiles import profiles_to_prompt
 
 logger = logging.getLogger(__name__)
+
+
+def fail_fast() -> bool:
+    """Whether a failed step should stop the whole task.
+
+    Default: yes. A failed step means later steps build on a broken premise
+    -- observed live: "Map the repository and operational docs (failed)" at
+    step 1, then the run ground through every remaining step anyway while
+    the user had no way to stop it. HARNESS_FAIL_FAST=0 restores the old
+    continue-anyway behavior for callers that want best-effort partials.
+    Read per call (not cached at import) so tests can flip it.
+    """
+    return os.environ.get("HARNESS_FAIL_FAST", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+    }
+
 
 # How much of a completed step's output is carried forward into later steps'
 # prompts (_build_step_prompt) and into the evaluator's view of the task
@@ -167,6 +187,14 @@ class TaskState:
     progress_pct: int = 0
     last_event: str = ""
     history: list[str] = field(default_factory=list)
+    # What the agents actually DID, not just which step they are on. Each
+    # entry is one generator tool call: {"step": int, "tool": str,
+    # "error": bool}. Populated per step by _execute_step and mirrored into
+    # the polling endpoints so the chatbot's delegation card can show real
+    # activity (which tools ran, how many, whether any failed) instead of
+    # only step titles and elapsed time. Bounded like the other progress
+    # lists: this is display material, not an audit log.
+    tool_activity: list[dict[str, Any]] = field(default_factory=list)
     # Stage timings
     stage_timings: dict[str, float] = field(default_factory=dict)
     # Evaluator
@@ -210,6 +238,7 @@ class TaskState:
             "progress_pct": self.progress_pct,
             "last_event": self.last_event,
             "history": self.history[-50:],  # cap history
+            "tool_activity": self.tool_activity[-200:],
             "stage_timings": self.stage_timings,
             "verdict": self.verdict,
             "verdict_summary": self.verdict_summary,
@@ -252,6 +281,7 @@ class TaskState:
             progress_pct=data.get("progress_pct", 0),
             last_event=data.get("last_event", ""),
             history=data.get("history", []),
+            tool_activity=data.get("tool_activity", []),
             stage_timings=data.get("stage_timings", {}),
             verdict=data.get("verdict"),
             verdict_summary=data.get("verdict_summary"),
@@ -473,7 +503,27 @@ class TaskRunner:
 
                 if step_result.status == "failed":
                     task.add_event(f"step {step.step} failed: {step_result.error}")
-                    # Continue to next step if possible
+                    # Fail fast by default. Continuing after a failed step
+                    # burned real time on runs whose step 1 already failed:
+                    # every later step built on a broken premise, and the
+                    # user could not stop the run from the UI (no abort
+                    # control existed) while it ground through doomed steps.
+                    # HARNESS_FAIL_FAST=0 restores the old continue-anyway
+                    # behavior for callers that want best-effort partials.
+                    if fail_fast():
+                        task.status = FAILED
+                        task.error = f"step {step.step} failed: {step_result.error}"
+                        task.finish_reason = "step_failed"
+                        task.add_event(
+                            f"task stopped: step {step.step} failed "
+                            f"(fail-fast; set HARNESS_FAIL_FAST=0 to continue)"
+                        )
+                        self._trace(
+                            "task_failed_fast",
+                            step=step.step,
+                            error=str(step_result.error)[:200],
+                        )
+                        break
                 else:
                     task.add_event(f"step {step.step} completed")
 
@@ -668,6 +718,34 @@ class TaskRunner:
                 )
             self._record_usage(gen_result, f"step:{step.step}")
             result.output = _extract_text_and_tool_results(gen_result)
+            # Record what this step actually DID (tool calls, failures) so
+            # the progress endpoints and the chatbot's delegation card can
+            # show real activity between step boundaries -- the model's
+            # announcements (Qwen4-style narration) plus its tool usage are
+            # the most informative signal the run produces, and until now
+            # all of it was discarded until the final report.
+            step_activity = extract_tool_activity(gen_result)
+            if step_activity:
+                tool_counts: dict[str, int] = {}
+                for call in step_activity:
+                    tool_counts[call["tool"]] = tool_counts.get(call["tool"], 0) + 1
+                    task.tool_activity.append(
+                        {
+                            "step": step.step,
+                            "tool": call["tool"],
+                            "error": call.get("error", False),
+                        }
+                    )
+                del task.tool_activity[:-200]
+                summary = ", ".join(
+                    f"{name} x{count}" for name, count in tool_counts.items()
+                )
+                failed = sum(1 for call in step_activity if call.get("error"))
+                failed_suffix = f", {failed} failed" if failed else ""
+                task.add_event(
+                    f"step {step.step} used {len(step_activity)} tool calls: "
+                    f"{summary}{failed_suffix}"
+                )
             final_tool_error = _final_tool_error(gen_result)
             if final_tool_error:
                 result.status = "failed"

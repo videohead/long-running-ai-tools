@@ -56,6 +56,13 @@ export type WaitingStatusData = {
   // and several running agents render as a single changing line. Plain-chat
   // waiting status leaves this undefined; only delegation cards key on it.
   delegationId?: string;
+  // What the run actually DID (tool calls per step, failures) plus model
+  // usage mirrors, for durable delegations. The card renders a metrics
+  // strip from these; absent for plain-chat waiting status and for the
+  // direct /chat path, which has no equivalent data.
+  toolActivity?: Array<{ error: boolean; step: number; tool: string }>;
+  modelCalls?: number;
+  tokensUsed?: number;
 };
 
 export type CustomUIDataTypes = {

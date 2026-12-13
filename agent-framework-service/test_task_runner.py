@@ -7,6 +7,7 @@ runner advertised but did not previously enforce, plus a happy-path completion.
 from __future__ import annotations
 
 import asyncio
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -41,6 +42,13 @@ def _tool_result(result) -> SimpleNamespace:
     )
 
 
+def _function_call(name: str, call_id: str) -> SimpleNamespace:
+    """Minimal assistant-message content item for a tool invocation."""
+    return SimpleNamespace(
+        type="function_call", name=name, call_id=call_id, arguments="{}"
+    )
+
+
 class FakeAgent:
     """Stand-in for a MAF Agent: async run() -> object with .messages.
 
@@ -58,6 +66,38 @@ class FakeAgent:
         if self._side_effect is not None:
             self._side_effect(self.calls)
         return SimpleNamespace(messages=[_assistant(self._text)])
+
+
+class ToolCallAgent(FakeAgent):
+    """Generator stand-in whose turn includes real tool-call content items."""
+
+    def __init__(self, text: str, calls: list[tuple[str, str]], results: list) -> None:
+        super().__init__(text)
+        self._calls = calls
+        self._results = results
+
+    async def run(self, prompt, session=None):
+        self.calls += 1
+        messages = [
+            SimpleNamespace(
+                role="assistant",
+                text=None,
+                contents=[_function_call(name, call_id) for name, call_id in self._calls],
+            )
+        ]
+        for (name, call_id), result in zip(self._calls, self._results):
+            messages.append(
+                SimpleNamespace(
+                    role="tool",
+                    contents=[
+                        SimpleNamespace(
+                            type="function_result", call_id=call_id, result=result
+                        )
+                    ],
+                )
+            )
+        messages.append(_assistant(self._text))
+        return SimpleNamespace(messages=messages)
 
 
 async def _wait_for(predicate, timeout_s: float = 5.0) -> None:
@@ -127,6 +167,60 @@ class TaskRunnerTests(unittest.TestCase):
 
         self.assertTrue(all(step["status"] == "failed" for step in task.step_results))
         self.assertIn("Final tool call failed", task.step_results[0]["error"])
+
+    def test_failed_step_stops_the_run_fail_fast(self):
+        # A failed step must stop the whole task by default: continuing
+        # burned real time on runs whose step 1 already failed (every later
+        # step builds on a broken premise) while the user had no abort
+        # control. The plan has 2 steps; only step 1 may run.
+        class FailingFirstAgent:
+            calls = 0
+
+            async def run(self, prompt, session=None):
+                self.calls += 1
+                return SimpleNamespace(messages=[
+                    _tool_result({
+                        "error": True,
+                        "message": "working directory does not exist",
+                    }),
+                    _assistant("I could not proceed."),
+                ])
+
+        generator = FailingFirstAgent()
+        runner, task = _make_runner(generator=generator, max_total_seconds=3600)
+        asyncio.run(runner.run())
+
+        self.assertEqual(task.status, FAILED)
+        self.assertEqual(task.finish_reason, "step_failed")
+        # Only step 1 ran -- step 2 was never attempted.
+        self.assertEqual(generator.calls, 1)
+        self.assertEqual(len(task.step_results), 1)
+        self.assertTrue(
+            any("task stopped: step 1 failed" in event for event in task.history),
+            task.history,
+        )
+
+    def test_fail_fast_can_be_disabled_via_env(self):
+        # HARNESS_FAIL_FAST=0 restores the old continue-anyway behavior for
+        # callers that want best-effort partials.
+        class FailingFirstAgent:
+            calls = 0
+
+            async def run(self, prompt, session=None):
+                self.calls += 1
+                return SimpleNamespace(messages=[
+                    _tool_result({"error": True, "message": "boom"}),
+                    _assistant("I could not proceed."),
+                ])
+
+        generator = FailingFirstAgent()
+        runner, task = _make_runner(generator=generator, max_total_seconds=3600)
+        with patch.dict(os.environ, {"HARNESS_FAIL_FAST": "0"}):
+            asyncio.run(runner.run())
+
+        # Both steps were attempted despite step 1 failing.
+        self.assertEqual(generator.calls, 2)
+        self.assertEqual(len(task.step_results), 2)
 
     def test_successful_retry_after_tool_error_completes_step(self):
         class RecoveredAgent:
@@ -402,6 +496,50 @@ class TaskRunnerTests(unittest.TestCase):
         self.assertEqual(generator.calls, 2)
         step_2_prompt = captured_prompts[1]
         self.assertIn(long_output, step_2_prompt)
+
+    def test_tool_activity_records_what_each_step_actually_did(self):
+        # The generator's turn carries everything the run did (which tools
+        # it invoked, how many, which failed), but it was previously
+        # discarded until the final report -- the progress UI could only
+        # show step titles and elapsed time. Each completed step must now
+        # record its tool calls on TaskState.tool_activity (per-step, with
+        # failure flags) and emit a summary history event, so the polling
+        # endpoints and the chatbot's delegation card can show real work.
+        # All calls succeed here: a failed tool call that fails the STEP
+        # would now trip fail-fast (see the fail-fast tests) and stop the run
+        # before step 2, which is not what this test is about.
+        generator = ToolCallAgent(
+            "Mapped the repository and docs.",
+            calls=[
+                ("list_directory", "call-1"),
+                ("read_file", "call-2"),
+                ("read_file", "call-3"),
+            ],
+            results=["ok", "ok", "ok"],
+        )
+        runner, task = _make_runner(generator=generator, max_total_seconds=3600)
+        asyncio.run(runner.run())
+
+        self.assertEqual(task.status, COMPLETED)
+        # Both plan steps ran with the same fake agent, so activity covers
+        # both; filter to step 1 for the per-step shape.
+        step_1_activity = [c for c in task.tool_activity if c["step"] == 1]
+        self.assertEqual(
+            [(c["tool"], c["error"]) for c in step_1_activity],
+            [
+                ("list_directory", False),
+                ("read_file", False),
+                ("read_file", False),
+            ],
+        )
+        # The summary event must name the tools and their counts.
+        self.assertTrue(
+            any(
+                "3 tool calls" in event and "read_file x2" in event
+                for event in task.history
+            ),
+            task.history,
+        )
 
     def test_step_status_lists_the_currently_running_step(self):
         # Regression: TaskState.step_status()'s "steps" list previously only

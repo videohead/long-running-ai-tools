@@ -173,6 +173,30 @@ These are the choices that actually move the symptom. D1, D2, D3 and D4
 shipped 2026-12-12; D5 (streamed final report) remains open (implement it and
 record the outcome here).
 
+**Shipped the same day, after D1–D4 (metrics + abort):**
+
+- **Run metrics on the card.** The harness now records what each generator
+  step actually did — every tool call (`pipeline.extract_tool_activity`),
+  grouped per step on `TaskState.tool_activity` — and mirrors it (plus
+  `model_calls` / `token_usage`) through `/platform/tasks/{id}` and
+  `/tasks/session/{id}`. The chatbot card renders a compact metrics strip
+  (tool-call counts with per-tool breakdown and failure flags, model calls,
+  tokens), and the D1 re-attach channel carries the same fields so a
+  refreshed page shows them too. The silence signature now includes tool
+  activity, so an actively-tooling run is never labeled "no new output".
+- **Fail-fast on step failure.** A failed step stops the task by default
+  (`finish_reason: "step_failed"`); `HARNESS_FAIL_FAST=0` restores the old
+  continue-anyway behavior. Rationale: a failed step means later steps build
+  on a broken premise, and observed live a step-1 failure ground through
+  every remaining step while the user could not stop it.
+- **User abort control.** Running delegation cards carry a "Stop task"
+  button: `POST /api/tasks/cancel?chatId=...` (chatbot, owner-only) proxies
+  to the harness's new `POST /platform/tasks/{id}/cancel`, which cancels the
+  gateway task, cancels the inner task_runner task at its next step boundary,
+  and projects the state to `cancelled` immediately. The chatbot poll loop
+  treats `cancelled` as terminal and reports it as a deliberate stop (host
+  changes before the abort may already be applied), not a failure.
+
 ### D1 — Decouple durable progress from the chat response stream (DONE 2026-12-12)
 
 > **Status 2026-12-12: shipped (subscribe-endpoint shape).**

@@ -100,6 +100,14 @@ user-facing task-state handling.
 > response budget, across refreshes and navigation (single-replica scope). The
 > one-blob final report (D5) is still open.
 >
+> Also shipped 2026-12-12: the card shows live run metrics (tool calls with
+> per-tool counts and failures, model calls, tokens) mirrored from the
+> harness's `tool_activity`; a failed step now stops the run fail-fast
+> (`HARNESS_FAIL_FAST=0` restores continue-anyway); and running cards carry a
+> "Stop task" button that cancels the durable task via
+> `POST /api/tasks/cancel` (owner-only, proxied to the harness platform
+> cancel).
+>
 > The diagnosis and the design decisions (progress decoupled from the chat
 > stream, per-task identity, `maxDuration` vs 24h resolution, liveness
 > heartbeats, streamed final reports) are in

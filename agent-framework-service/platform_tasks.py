@@ -99,6 +99,12 @@ class PlatformTaskState:
     history: list[str] = field(default_factory=list)
     token_usage: dict[str, int] = field(default_factory=dict)
     model_calls: int = 0
+    # What the generator actually did (tool calls per step, failures),
+    # mirrored from the underlying task_runner TaskState by
+    # _enrich_with_live_progress. Each entry: {"step": int, "tool": str,
+    # "error": bool}. Empty on older persisted states (from_dict tolerates
+    # the missing key).
+    tool_activity: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -283,7 +289,7 @@ class PlatformTaskCoordinator:
         prior_context = ""
         if isinstance(existing, dict):
             state = PlatformTaskState.from_dict(existing)
-            if state.status not in {"failed", "partial", "verified"}:
+            if state.status not in {"failed", "partial", "verified", "cancelled"}:
                 # Don't trust a cached non-terminal snapshot blindly: it was
                 # only ever updated by the chatbot's own polling loop, and
                 # that loop dies (connection reset, browser closed, harness
@@ -293,7 +299,12 @@ class PlatformTaskCoordinator:
                 # self-heals on the next delegation attempt instead of
                 # silently returning that same stale state forever.
                 refreshed = await self.poll(session_id)
-                if refreshed.status not in {"failed", "partial", "verified"}:
+                if refreshed.status not in {
+                    "failed",
+                    "partial",
+                    "verified",
+                    "cancelled",
+                }:
                     return refreshed
                 # The gateway has since resolved; re-fetch the session poll()
                 # just persisted so the history/replan logic below operates
@@ -351,7 +362,7 @@ class PlatformTaskCoordinator:
             if not isinstance(data, dict):
                 raise LookupError(f"Session {session_id} has no platform task.")
             state = PlatformTaskState.from_dict(data)
-            if state.status in {"failed", "partial", "verified"}:
+            if state.status in {"failed", "partial", "verified", "cancelled"}:
                 return state
 
             gateway_view = await self.gateway.get(
@@ -362,7 +373,13 @@ class PlatformTaskCoordinator:
             if state.gateway_status in {"queued", "running"}:
                 state.status = "executing"
                 await self._enrich_with_live_progress(state)
-            elif state.gateway_status in {"failed", "cancelled"}:
+            elif state.gateway_status == "cancelled":
+                # A user-requested abort (or a supervising workflow cancel)
+                # is not an execution failure: keep it distinct so the card
+                # and the final report do not read "failed".
+                state.status = "cancelled"
+                state.error = state.error or "Task was cancelled."
+            elif state.gateway_status == "failed":
                 state.status = "failed"
                 state.error = _platform_failure_summary(
                     gateway_view.get("error") or state.gateway_status
@@ -419,6 +436,10 @@ class PlatformTaskCoordinator:
         state.history = inner.history[-20:]
         state.token_usage = inner.token_usage
         state.model_calls = inner.model_calls
+        # Mirror live tool activity so the chatbot's delegation card can show
+        # what the run is actually doing (which tools, how many, any failures)
+        # instead of only step titles and elapsed time.
+        state.tool_activity = list(getattr(inner, "tool_activity", []) or [])[-60:]
         total_steps = step_status.get("total_steps") or 0
         # BUG FIXED: this previously used `current_step` (the step number the
         # runner is CURRENTLY executing, set the instant that step starts --
@@ -445,6 +466,51 @@ class PlatformTaskCoordinator:
                 else self.default_step_seconds
             )
             state.eta_seconds = round(avg_step_seconds * remaining, 1)
+
+    async def cancel(self, session_id: str) -> PlatformTaskState:
+        """Request cancellation of a running platform task.
+
+        Cancels the gateway task (which cancels the underlying task_runner
+        task at its next step boundary) and projects the local state to
+        "cancelled" so the chatbot's poll loop and the delegation card see
+        the terminal state immediately instead of waiting for the gateway
+        round-trip. No-op for tasks that already reached a terminal state.
+        """
+        lock = self._locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            session = await self.session_store.get(session_id)
+            if session is None:
+                raise LookupError(f"Session {session_id} was not found.")
+            data = session.state.get(PLATFORM_TASK_STATE_KEY)
+            if not isinstance(data, dict):
+                raise LookupError(f"Session {session_id} has no platform task.")
+            state = PlatformTaskState.from_dict(data)
+            if state.status in {"failed", "partial", "verified", "cancelled"}:
+                return state
+            try:
+                await self.gateway.cancel(
+                    subject_id=state.subject_id,
+                    platform_task_id=state.platform_task_id,
+                )
+            except Exception as error:  # noqa: BLE001 - best-effort cancel
+                # The gateway cancel is best-effort: the inner task_runner
+                # task may also be cancelled directly (session-scoped), and
+                # a gateway blip must not leave the user's abort request
+                # unanswered. Project the local state regardless and let the
+                # poll loop reconcile against the gateway's real status.
+                self._trace(
+                    state,
+                    "platform_task_cancel_gateway_error",
+                    error=str(error)[:200],
+                )
+            state.status = "cancelled"
+            state.gateway_status = "cancelled"
+            state.error = state.error or "Cancelled by user request."
+            state.updated_at = utc_now()
+            session.state[PLATFORM_TASK_STATE_KEY] = state.to_dict()
+            await self.session_store.set(session_id, session)
+            self._trace(state, "platform_task_cancel_requested")
+            return state
 
     async def _author_plan(
         self,

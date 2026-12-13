@@ -44,8 +44,11 @@ export function useDurableTaskReattach(chatId: string, enabled: boolean) {
             iteration?: number;
             maxIterations?: number;
             message?: string;
+            modelCalls?: number;
             silentSinceS?: number;
             status?: string;
+            tokensUsed?: number;
+            toolActivity?: Array<{ error: boolean; step: number; tool: string }>;
           };
           if (snapshot.delegationId && snapshot.message) {
             recordDelegationStatus({
@@ -55,10 +58,13 @@ export function useDurableTaskReattach(chatId: string, enabled: boolean) {
               iteration: snapshot.iteration,
               maxIterations: snapshot.maxIterations,
               message: snapshot.message,
+              modelCalls: snapshot.modelCalls,
               modelId: "",
               modelName: "",
               phase: "thinking",
               silentSinceS: snapshot.silentSinceS,
+              tokensUsed: snapshot.tokensUsed,
+              toolActivity: snapshot.toolActivity,
             });
           }
         }

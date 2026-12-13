@@ -6,8 +6,7 @@ import { classifyUpstreamErrorMessage } from "@/lib/ai/classify-upstream-error";
 import { logger } from "@/lib/logger";
 import type { ChatMessage } from "@/lib/types";
 
-const AGENT_FRAMEWORK_URL =
-  process.env.AGENT_FRAMEWORK_URL ?? "http://agent-framework:8000";
+import { AGENT_FRAMEWORK_URL } from "@/lib/ai/harness-url";
 
 // The harness holds POST /chat open without sending response headers until the
 // entire agent run completes (up to MAX_RUN_SECONDS=1800 on the server, see
@@ -145,7 +144,15 @@ const platformTaskSchema = z.object({
   session_id: z.string(),
   platform_task_id: z.string(),
   correlation_id: z.string(),
-  status: z.enum(["admitted", "executing", "evaluating", "verified", "partial", "failed"]),
+  status: z.enum([
+    "admitted",
+    "executing",
+    "evaluating",
+    "verified",
+    "partial",
+    "failed",
+    "cancelled",
+  ]),
   gateway_status: z.string(),
   plan: z.array(z.object({
     step: z.number(),
@@ -182,6 +189,19 @@ const platformTaskSchema = z.object({
   progress_pct: z.number().default(0),
   eta_seconds: z.number().nullable().optional(),
   history: z.array(z.string()).default([]),
+  // What the run actually did (tool calls per step) plus model usage
+  // mirrors. Defaults keep older/unrebuilt harness instances valid.
+  tool_activity: z
+    .array(
+      z.object({
+        error: z.boolean().default(false),
+        step: z.number(),
+        tool: z.string(),
+      })
+    )
+    .default([]),
+  token_usage: z.record(z.string(), z.number()).default({}),
+  model_calls: z.number().default(0),
 });
 
 // How often to poll the task status endpoint while a long-running task is in
@@ -211,6 +231,15 @@ function platformPollIntervalMs() {
 // run for hours or days with user interventions.
 const TASK_MAX_WAIT_MS = 24 * 60 * 60 * 1000; // 24 hours
 
+// A single tool call the harness generator made during a plan step.
+// Mirrors the harness's tool_activity entries (see agent-framework-service's
+// pipeline.extract_tool_activity).
+type ToolActivityEntry = {
+  error: boolean;
+  step: number;
+  tool: string;
+};
+
 // A single poll result from GET /runs/{session_id}/progress, shaped for
 // rendering: a short human-readable summary plus the harness's deduped event
 // log so the UI can show a turn-by-turn timeline instead of only the latest
@@ -222,6 +251,13 @@ type AgentFrameworkProgressUpdate = {
   iteration: number;
   maxIterations: number;
   message: string;
+  // What the run actually DID: tool calls grouped per step, model call and
+  // token counts. Optional so the direct /chat progress path (which has no
+  // equivalent data) can omit it; the card renders the metrics strip only
+  // when these are present.
+  modelCalls?: number;
+  tokensUsed?: number;
+  toolActivity?: ToolActivityEntry[];
   // Seconds since the harness last reported a NEW event (as opposed to our
   // own poll tick). The UI uses this to tell "working quietly on step N" from
   // "nothing new for a long time" -- without it a stable snapshot and a hung
@@ -343,10 +379,13 @@ export type DurableTaskSnapshot = {
   iteration?: number;
   maxIterations?: number;
   message?: string;
+  modelCalls?: number;
   silentSinceS?: number;
   status?: string;
   taskId?: string;
   terminal?: boolean;
+  tokensUsed?: number;
+  toolActivity?: ToolActivityEntry[];
 };
 
 // The live view's budget. Deliberately much shorter than TASK_MAX_WAIT_MS
@@ -425,6 +464,31 @@ export function registerDurableTask(
   };
   onSnapshot(entry.snapshot);
   return true;
+}
+
+/**
+ * Feed live metrics into a registered durable task's snapshot so the D1
+ * progress endpoint serves them to re-attached browsers. No-op when the chat
+ * has no registration (the in-stream card still gets the metrics directly).
+ */
+export function recordDurableTaskMetrics(
+  chatId: string,
+  metrics: {
+    modelCalls?: number;
+    tokensUsed?: number;
+    toolActivity?: ToolActivityEntry[];
+  }
+) {
+  const entry = durableTaskRegistry.get(chatId);
+  if (!entry) {
+    return;
+  }
+  entry.snapshot = {
+    ...entry.snapshot,
+    modelCalls: metrics.modelCalls,
+    tokensUsed: metrics.tokensUsed,
+    toolActivity: metrics.toolActivity,
+  };
 }
 
 // --- Long-running task functions (async request-reply pattern) ---
@@ -780,7 +844,11 @@ export async function callAgentFrameworkPlatformTask(
     const etaSuffix = etaMinutes
       ? ` \u2014 about ${etaMinutes}m remaining, check back soon`
       : "";
-    const signature = `${state.status}|${state.gateway_status}|${state.step_status?.current_step ?? 0}|${stepLines.join("|")}`;
+    // Include the tool-activity tail in the silence signature: a run whose
+    // step title is unchanged but which is actively making tool calls is NOT
+    // silent, and labeling it "no new output" would be wrong.
+    const activityTail = state.tool_activity.at(-1);
+    const signature = `${state.status}|${state.gateway_status}|${state.step_status?.current_step ?? 0}|${stepLines.join("|")}|${state.tool_activity.length}|${activityTail?.tool ?? ""}|${activityTail?.error ?? ""}`;
     if (signature !== lastSignature) {
       lastSignature = signature;
       lastChangeAtMs = Date.now();
@@ -791,9 +859,19 @@ export async function callAgentFrameworkPlatformTask(
       iteration: state.step_status?.current_step ?? (state.status === "evaluating" ? 2 : 1),
       maxIterations: state.step_status?.total_steps || 2,
       message: `Durable task: ${state.status} (execution: ${state.gateway_status})${etaSuffix}`,
+      modelCalls: state.model_calls,
       silentSinceS: Math.round((Date.now() - lastChangeAtMs) / 1000),
+      tokensUsed: state.token_usage.total_token_count ?? 0,
+      toolActivity: state.tool_activity,
     });
-    if (["verified", "partial", "failed"].includes(state.status)) {
+    if (["verified", "partial", "failed", "cancelled"].includes(state.status)) {
+      if (state.status === "cancelled") {
+        // User-requested abort (the card's stop control) or a supervising
+        // workflow cancel: report it as cancelled, not failed -- the work
+        // stopped on purpose, and host changes made before the abort may
+        // already be applied.
+        return `The durable task was cancelled at the user's request (last status: ${state.gateway_status}). Work may already have been applied to the host before the cancel; check the session before retrying. Partial report:\n${state.response || state.error || "No partial report was produced."}`;
+      }
       if (state.status === "verified") {
         return `The durable task completed and MAF verified the evidence (verdict: ${state.verdict ?? "PASS"}).\n${state.response}`;
       }
@@ -1050,6 +1128,14 @@ export function createAgentFrameworkTool(
       }
       const onProgress = progress
         ? (update: AgentFrameworkProgressUpdate) => {
+            // Also merge metrics into the D1 registry snapshot so a
+            // re-attached browser (refreshed page) gets the same live
+            // metrics the in-stream card shows.
+            recordDurableTaskMetrics(sessionId, {
+              modelCalls: update.modelCalls,
+              tokensUsed: update.tokensUsed,
+              toolActivity: update.toolActivity,
+            });
             progress.dataStream.write({
               data: {
                 delegationId: toolCallId,
@@ -1058,10 +1144,13 @@ export function createAgentFrameworkTool(
                 iteration: update.iteration,
                 maxIterations: update.maxIterations,
                 message: update.message,
+                modelCalls: update.modelCalls,
                 modelId: modelId ?? "",
                 modelName: progress.modelName,
                 phase: "thinking",
                 silentSinceS: update.silentSinceS,
+                tokensUsed: update.tokensUsed,
+                toolActivity: update.toolActivity,
               },
               transient: true,
               type: "data-waiting-status",

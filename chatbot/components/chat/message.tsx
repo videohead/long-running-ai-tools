@@ -6,6 +6,8 @@ import {
   CheckCircleIcon,
   CircleDashedIcon,
   ClockIcon,
+  OctagonXIcon,
+  WrenchIcon,
   XCircleIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -127,6 +129,144 @@ function parseStepStatus(entry: string): string | undefined {
   return entry.match(STEP_STATUS_SUFFIX_RE)?.[1]?.toLowerCase();
 }
 
+// Compact "what is the run actually doing" metrics strip for a running
+// durable delegation: tool calls made (with per-tool counts and any
+// failures), model calls, and token usage. These come from the harness's
+// tool_activity mirror (pipeline.extract_tool_activity) and answer the
+// questions a bare step list cannot: how much work happened, which tools
+// ran, and whether anything failed -- without expanding into the full
+// timeline. Renders only when the harness reports the data (durable
+// delegations); the direct /chat path has none.
+function DelegationMetrics({
+  liveStatus,
+}: {
+  liveStatus: {
+    modelCalls?: number;
+    tokensUsed?: number;
+    toolActivity?: Array<{ error: boolean; step: number; tool: string }>;
+  } | undefined;
+}) {
+  if (!liveStatus) {
+    return null;
+  }
+  const activity = liveStatus.toolActivity ?? [];
+  if (activity.length === 0 && !liveStatus.modelCalls && !liveStatus.tokensUsed) {
+    return null;
+  }
+  const toolCounts = new Map<string, { count: number; failed: number }>();
+  for (const call of activity) {
+    const entry = toolCounts.get(call.tool) ?? { count: 0, failed: 0 };
+    entry.count += 1;
+    if (call.error) {
+      entry.failed += 1;
+    }
+    toolCounts.set(call.tool, entry);
+  }
+  const topTools = [...toolCounts.entries()]
+    .sort((a, b) => b[1].count - a[1].count)
+    .slice(0, 4);
+  const failedCalls = activity.filter((call) => call.error).length;
+  const tokens = liveStatus.tokensUsed ?? 0;
+  return (
+    <div
+      className="ml-5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground/80"
+      data-testid="agent-framework-metrics"
+    >
+      <span className="flex items-center gap-1">
+        <WrenchIcon className="size-3 shrink-0" />
+        {activity.length} tool call{activity.length === 1 ? "" : "s"}
+        {failedCalls > 0 ? (
+          <span className="text-destructive">({failedCalls} failed)</span>
+        ) : null}
+      </span>
+      {topTools.map(([tool, counts]) => (
+        <span className="flex items-center gap-1" key={tool}>
+          <span className="max-w-[160px] truncate" title={tool}>
+            {tool}
+          </span>
+          <span className="text-muted-foreground/60">
+            &times;{counts.count}
+            {counts.failed > 0 ? (
+              <span className="text-destructive"> ({counts.failed} err)</span>
+            ) : null}
+          </span>
+        </span>
+      ))}
+      {typeof liveStatus.modelCalls === "number" && liveStatus.modelCalls > 0 ? (
+        <span>
+          {liveStatus.modelCalls} model call{liveStatus.modelCalls === 1 ? "" : "s"}
+        </span>
+      ) : null}
+      {tokens > 0 ? (
+        <span>
+          {tokens >= 1000 ? `${Math.round(tokens / 100) / 10}k` : tokens} tokens
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+// Stop control for a running durable delegation. Posts to the chatbot's
+// abort route, which cancels the harness platform task (gateway cancel +
+// inner task_runner cancel at the next step boundary). Without this, a run
+// whose step 1 failed kept grinding through every remaining step and the
+// user had no way to halt it -- a failed chat run is a large time sink, so
+// stopping one must be a first-class action.
+function AbortDelegationButton({
+  chatId,
+  onStopped,
+}: {
+  chatId: string;
+  onStopped: () => void;
+}) {
+  const [stopping, setStopping] = useState(false);
+
+  const handleAbort = useCallback(async () => {
+    if (stopping) {
+      return;
+    }
+    setStopping(true);
+    try {
+      const response = await fetch(
+        `${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/api/tasks/cancel?chatId=${encodeURIComponent(chatId)}`,
+        { method: "POST" }
+      );
+      if (response.ok) {
+        onStopped();
+        return;
+      }
+      const body = (await response.json().catch(() => null)) as {
+        error?: string;
+      } | null;
+      // 404 = nothing was running to stop; treat as already stopped.
+      if (response.status === 404) {
+        onStopped();
+        return;
+      }
+      window.alert(body?.error ?? "Could not stop the task. Try again.");
+    } catch {
+      window.alert("Could not reach the server to stop the task.");
+    } finally {
+      setStopping(false);
+    }
+  }, [chatId, onStopped, stopping]);
+
+  return (
+    <button
+      aria-label="Stop this delegated task"
+      className="flex items-center gap-1.5 rounded-md border border-border/60 px-2 py-1 text-xs text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-50"
+      data-testid="agent-framework-abort"
+      disabled={stopping}
+      onClick={handleAbort}
+      title="Cancel the durable task. It stops after the current step; changes already applied to the host remain."
+      type="button"
+    >
+      <OctagonXIcon className="size-3 shrink-0" />
+      {stopping ? "Stopping..." : "Stop task"}
+    </button>
+  );
+}
+
 function WaitingText() {
   const { waitingStatus } = useDataStream();
   const waitingText = waitingStatus?.message ?? "Waiting...";
@@ -213,7 +353,7 @@ const PurePreviewMessage = ({
     (part) => part.type === "file"
   );
 
-  const { delegationStatuses } = useDataStream();
+  const { delegationStatuses, setDelegationStatuses } = useDataStream();
 
   const isUser = message.role === "user";
   const isAssistant = message.role === "assistant";
@@ -430,6 +570,23 @@ const PurePreviewMessage = ({
               <Shimmer as="span" className="min-w-0 font-medium" duration={1}>
                 {liveStatus?.message ?? "Working on the delegated task..."}
               </Shimmer>
+              <span className="ml-auto shrink-0">
+                <AbortDelegationButton
+                  chatId={chatId}
+                  onStopped={() => {
+                    // Drop this card's live status so the card settles
+                    // instead of polling a task that is being cancelled.
+                    setDelegationStatuses((current) => {
+                      if (!(toolCallId in current)) {
+                        return current;
+                      }
+                      const next = { ...current };
+                      delete next[toolCallId];
+                      return next;
+                    });
+                  }}
+                />
+              </span>
             </div>
             {showSilenceHint ? (
               <div
@@ -444,6 +601,7 @@ const PurePreviewMessage = ({
                 </span>
               </div>
             ) : null}
+            <DelegationMetrics liveStatus={liveStatus} />
             {timelineEntries.length > 0 && (
               <div className="ml-5 border-border/60 border-l pl-3">
                 {stepCaption ? (

@@ -254,6 +254,67 @@ test("operator delegation uses platform submit and poll until verified", async (
   }
 });
 
+test("a cancelled durable task settles as cancelled, not failed", async () => {
+  // The card's stop control cancels via the harness; the poll loop must
+  // recognize the terminal "cancelled" status and report it as a deliberate
+  // stop (host changes may already be applied), not as an execution failure.
+  process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS = "0";
+  const fetch = mock.method(
+    globalThis,
+    "fetch",
+    (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.endsWith("/platform/tasks")) {
+        return Promise.resolve(
+          Response.json({
+            correlation_id: "platform-run",
+            gateway_status: "queued",
+            plan: [{ step: 1, title: "Normalize", detail: "Normalize", tools: [] }],
+            platform_task_id: "platform-task",
+            response: "",
+            session_id: "platform-session",
+            status: "admitted",
+            verdict: null,
+            verdict_summary: null,
+          })
+        );
+      }
+      return Promise.resolve(
+        Response.json({
+          correlation_id: "platform-run",
+          gateway_status: "cancelled",
+          plan: [{ step: 1, title: "Normalize", detail: "Normalize", tools: [] }],
+          platform_task_id: "platform-task",
+          response: "Partial work was applied.",
+          session_id: "platform-session",
+          status: "cancelled",
+          verdict: null,
+          verdict_summary: null,
+        })
+      );
+    }
+  );
+  try {
+    const tool = createAgentFrameworkTool(
+      "platform-session",
+      "remote-test-model",
+      { dataStream: { write() {} } as never, modelName: "test", runId: "platform-run" },
+      { subjectId: "user-a" }
+    );
+    assert.ok(tool.execute);
+    const result = await tool.execute(
+      { request: "Normalize this" },
+      { context: {}, messages: [], toolCallId: "platform" }
+    );
+    assert.match(String(result), /cancelled at the user's request/);
+    assert.doesNotMatch(String(result), /failed/i);
+    assert.match(String(result), /Partial work was applied\./);
+  } finally {
+    delete process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS;
+    fetch.mock.restore();
+  }
+});
+
 // Regression test: a fresh /platform/tasks submission (and some terminal
 // polls) carry PlatformTaskState's literal dataclass default for
 // step_status -- an EMPTY object `{}`, not an absent/undefined field.
