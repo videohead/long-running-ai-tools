@@ -47,6 +47,12 @@ use the focused documents below for architecture and operations.
 - [`docs/dependencies.md`](docs/dependencies.md) for startup order and service
   dependencies.
 
+For the project-facing narrative — positioning, the persistent-project and
+multi-pass execution story, and messaging guidance — see
+[`docs/summary-and-marketing.md`](docs/summary-and-marketing.md). It is
+marketing and architecture-synthesis material; the documents above remain the
+authoritative description of implemented behavior.
+
 ## Working through a project chat
 
 Use a project profile tag when the target is a configured project:

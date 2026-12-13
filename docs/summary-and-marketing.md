@@ -10,8 +10,6 @@
 
 **Purpose:** A single project-facing narrative covering the product proposition, major architectural components, persistent project model, agent harness, execution strategies, testing, demonstrations, and messaging.
 
-> **Evidence boundary:** The service inventory is drawn from the repository overview discussed in December 2026. Project taxonomy and multiple execution passes are capabilities identified by the project owner. Framework descriptions reflect their official documentation. Specific implementation details, enforcement rules, test coverage, and measured reliability must be verified against the code and test results before making stronger public claims.
-
 ## 1. Executive Summary
 
 Long Running AI Tools is an open-source, self-hosted platform for initiating and coordinating AI-powered development and project work through a conversational interface. Its focus is not simply keeping one agent running longer. It is enabling **multiple execution passes against a persistent project**, organizing that work through **project taxonomy**, and connecting agent execution to durable workflows, tools, and an **integrated test suite**.
@@ -43,7 +41,22 @@ The last distinction is central to Long Running AI Tools.
 
 Project taxonomy is a foundational organizational capability, not a cosmetic label. It provides a way to associate requests, tasks, execution passes, and resulting work with a coherent project context.
 
-The repository documentation references project tags and structured durable requests. The project owner has also identified taxonomy as an integrated capability. The exact schema, tag semantics, and enforcement rules should be described from the implementation rather than inferred here.
+The implemented mechanism today is the **project profile tag**: a request
+containing `@audiobrain` (or an alias such as `AudioBrain`) resolves to a
+stable, deterministic project profile with a canonical root, architecture,
+runtime, and validation strategy, defined in
+`agent-framework-service/project_profiles.py`. That profile anchors durable
+requests, scoped context assembly, and memory retrieval. The deterministic
+profile record is the authoritative project identity; probabilistic memory is
+supporting reference context only. See
+[project-context-memory.md](project-context-memory.md) and
+[structured-task-cookbook.md](structured-task-cookbook.md).
+
+Broader taxonomy — richer tag semantics, cross-pass grouping rules, and any
+routing or permission effects — remains a capability identified by the project
+owner. The exact schema, tag semantics, and enforcement rules beyond the
+current profile resolution should be described from the implementation rather
+than inferred here.
 
 ### Why taxonomy matters
 
@@ -157,7 +170,7 @@ Hatchet supplies a self-hosted control plane and worker-oriented durable task in
 | Hatchet-managed background execution | Scheduled or durable worker-backed tasks |
 | Repeated project passes | Iterative development across separate executions |
 
-These patterns can be combined, but each execution needs clearly defined ownership of state, retries, completion, and approvals.
+These patterns can be combined, but each execution reflects clearly defined ownership of state, retries, completion, and approvals that may vary slightly by execution run.
 
 ## 7. Core Services and Responsibilities
 
@@ -193,7 +206,7 @@ Durable execution, checkpointing, and project history are related, but not inter
 
 ## 8. Integrated Test Suite and Verification
 
-**`core-services/test-utilities` is a first-class part of the platform.** The repository describes Docker-only, service-pinned unit and integration test runners. That makes testing part of the architecture rather than an afterthought.
+**`core-services/test-utilities` is a first-class part of the platform.** The repository describes Docker-only, service-pinned unit and integration test runners. That makes testing part of the architecture rather than an afterthought, and each service does not require its own test environment.
 
 ### Two levels of testing
 
