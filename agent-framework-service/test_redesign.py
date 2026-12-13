@@ -174,8 +174,14 @@ class ContextManagerTests(unittest.TestCase):
 
         asyncio.run(run_middleware())
         self.assertLess(observed_tokens, 2100)
+        # The oversized tool payload is truncated (not discarded) and the
+        # genuine user turn is preserved: compaction must never remove the
+        # prompt the model is answering (see the user-turn regression tests
+        # below for the 400 this prevents on templates that require a user
+        # query).
         self.assertIn("… context compacted …", chat_context.messages[-1].text)
-        self.assertEqual(len(chat_context.messages), 2)
+        self.assertEqual(len(chat_context.messages), 3)
+        self.assertEqual(chat_context.messages[1].role, "user")
 
     def test_stage_input_preserves_tail_when_over_model_budget(self):
         manager = ContextManager(threshold_tokens=12000)
@@ -190,6 +196,100 @@ class ContextManagerTests(unittest.TestCase):
         self.assertTrue(compacted.startswith("prefix"))
         self.assertTrue(compacted.endswith("preset.json"))
         self.assertIn("request compacted", compacted)
+
+    def test_compaction_never_drops_the_genuine_user_turn(self):
+        # Regression: compaction popped messages from the front, removing the
+        # original user prompt first. A conversation left with only
+        # assistant/tool turns has no genuine user message, and chat
+        # templates that require a user query (the Qwen4 basalt runner raises
+        # "No user query found in messages." when every user turn is a
+        # <tool_response> block) reject the request with a 400. Observed live
+        # on long tool-heavy runs whose prompt crossed the compaction
+        # threshold mid-tool-loop.
+        manager = ContextManager(
+            threshold_tokens=1500,
+            keep_recent_messages=2,
+        )
+        messages = [
+            Message("system", ["Core instructions."]),
+            Message("user", ["Map the repository and review the docs."]),
+            Message("assistant", ["I will start by listing the directory." * 400]),
+            Message("tool", ["<tool_response>" + "dir listing " * 400 + "</tool_response>"]),
+        ]
+        chat_context = SimpleNamespace(
+            messages=messages,
+            options={"tools": [{"type": "function"}]},
+            stream=False,
+            result=None,
+        )
+
+        async def next_call():
+            pass
+
+        async def run_middleware():
+            async with manager.bind(
+                "session-a",
+                "run-a",
+                context_window_tokens=10000,
+                max_output_tokens=500,
+            ):
+                await manager.middleware.process(chat_context, next_call)
+
+        asyncio.run(run_middleware())
+
+        roles = [getattr(m, "role", None) for m in chat_context.messages]
+        genuine_user = [
+            m
+            for m in chat_context.messages
+            if getattr(m, "role", None) == "user"
+            and not str(getattr(m, "text", "")).strip().startswith("<tool_response>")
+        ]
+        self.assertTrue(
+            genuine_user,
+            f"compaction removed the genuine user turn; roles={roles}",
+        )
+
+    def test_compaction_injects_continuation_when_no_user_turn_remains(self):
+        # Even when the incoming conversation genuinely has no user turn
+        # (unusual shape), the compacted request must stay valid for templates
+        # that require one: a minimal continuation prompt is appended rather
+        # than sending a user-less request the model rejects with a 400.
+        manager = ContextManager(
+            threshold_tokens=1500,
+            keep_recent_messages=2,
+        )
+        messages = [
+            Message("system", ["Core instructions."]),
+            Message("assistant", ["Working on it." * 400]),
+            Message("tool", ["<tool_response>" + "result " * 400 + "</tool_response>"]),
+        ]
+        chat_context = SimpleNamespace(
+            messages=messages,
+            options={"tools": [{"type": "function"}]},
+            stream=False,
+            result=None,
+        )
+
+        async def next_call():
+            pass
+
+        async def run_middleware():
+            async with manager.bind(
+                "session-a",
+                "run-a",
+                context_window_tokens=10000,
+                max_output_tokens=500,
+            ):
+                await manager.middleware.process(chat_context, next_call)
+
+        asyncio.run(run_middleware())
+
+        from context_manager import _has_genuine_user_message
+
+        self.assertTrue(
+            _has_genuine_user_message(list(chat_context.messages)),
+            "compacted request has no genuine user message",
+        )
 
     def test_evaluator_has_no_tool_access(self):
         self.assertFalse(EVALUATOR_CONFIG.has_tools)

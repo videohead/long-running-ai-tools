@@ -21,6 +21,69 @@ from agent_framework import (
 
 logger = logging.getLogger(__name__)
 
+
+def _message_role(message: Any) -> str:
+    if isinstance(message, dict):
+        return str(message.get("role", ""))
+    return str(getattr(message, "role", "") or "")
+
+
+def _message_text(message: Any) -> str:
+    """Best-effort text of a message's user-visible content."""
+    if isinstance(message, dict):
+        content = message.get("content", message.get("text", ""))
+    else:
+        content = getattr(message, "text", None)
+        if content is None:
+            content = getattr(message, "contents", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(
+            str(part.get("text", "") if isinstance(part, dict) else part)
+            for part in content
+        )
+    return str(content or "")
+
+
+def _is_genuine_user_message(message: Any) -> bool:
+    """True for a user-role message that is real user input.
+
+    Tool results that the harness re-injects as user-role messages wrapped in
+    <tool_response>...</tool_response> do NOT count: chat templates that scan
+    for "the last genuine user query" (e.g. the Qwen4 basalt runner) treat
+    those as non-queries and reject a conversation containing nothing else.
+    """
+    if _message_role(message) != "user":
+        return False
+    text = _message_text(message).strip()
+    return not (text.startswith("<tool_response>") and text.endswith("</tool_response>"))
+
+
+def _has_genuine_user_message(messages: list[Any]) -> bool:
+    return any(_is_genuine_user_message(message) for message in messages)
+
+
+def _with_continuation_user_message(messages: list[Any]) -> list[Any]:
+    """Append a minimal user turn so the request stays template-valid.
+
+    Used only as a last resort: when compaction (or an unusual incoming
+    shape) would leave a model call with no genuine user message, models
+    whose chat template requires one reject it outright. The tool results in
+    the conversation still carry the real context; this turn just tells the
+    model to continue from where the tool output left off.
+    """
+    from agent_framework import Message
+
+    continuation = Message(
+        role="user",
+        contents=[
+            "Continue from the tool results above: complete the current step "
+            "using the information already gathered."
+        ],
+    )
+    return [*messages, continuation]
+
 HookName = Literal[
     "before_tool_call",
     "after_tool_call",
@@ -301,19 +364,23 @@ class ContextManager:
         original_count = len(messages)
         system_messages = [message for message in messages if getattr(message, "role", None) == "system"]
         request_messages = [message for message in messages if getattr(message, "role", None) != "system"]
-        while request_messages and self.estimate_tokens(system_messages + request_messages) > target:
-            if len(request_messages) == 1:
-                break
-            request_messages.pop(0)
+        # Shrink oversized payloads (tool results, long assistant turns) BEFORE
+        # dropping any messages, so a large tool result is truncated rather
+        # than discarded. Truncation protects the keys that carry structure
+        # (role/type/call_id/name/id), never the message list itself.
         compacted_messages = system_messages + request_messages
-
         over = self.estimate_tokens(compacted_messages) - target
         if over > 0:
             payloads = [
                 message.to_dict() if callable(getattr(message, "to_dict", None)) else message
                 for message in compacted_messages
             ]
-            needed_chars = over * 4
+            # Undershoot slightly: estimate_tokens is a rough chars/4 heuristic,
+            # so truncating to exactly `over` can land a token or two above the
+            # target, and the drop pass below would then discard a message that
+            # truncation had already shrunk. A small margin keeps the truncated
+            # payload instead.
+            needed_chars = int(over * 4 * 1.05) + 64
             self._truncate_longest_string(
                 payloads,
                 needed_chars=needed_chars,
@@ -325,6 +392,53 @@ class ContextManager:
                 Message.from_dict(payload) if isinstance(payload, dict) else payload
                 for payload in payloads
             ]
+            # Re-slice the working lists from the truncated result: the drop
+            # pass below must estimate what truncation actually produced, not
+            # the oversized pre-truncation payloads.
+            system_messages = [
+                message
+                for message in compacted_messages
+                if getattr(message, "role", None) == "system"
+            ]
+            request_messages = [
+                message
+                for message in compacted_messages
+                if getattr(message, "role", None) != "system"
+            ]
+
+        # Only if truncation alone cannot reach the target, drop messages --
+        # and never a genuine user turn. Compaction used to pop from the
+        # front, which removed the original user prompt first; a conversation
+        # left with only assistant/tool turns has no genuine user message, and
+        # chat templates that require a user query (the Qwen4 basalt runner
+        # raises "No user query found in messages." when every user turn is a
+        # <tool_response> block) reject the request with a 400. Observed live
+        # on long tool-heavy runs whose prompt crossed the compaction threshold
+        # mid-tool-loop.
+        while (
+            request_messages
+            and self.estimate_tokens(system_messages + request_messages) > target
+        ):
+            if len(request_messages) == 1:
+                break
+            droppable = [
+                message
+                for message in request_messages
+                if not _is_genuine_user_message(message)
+            ]
+            if not droppable:
+                # Every remaining message is a genuine user turn; trimming
+                # further would remove the prompt the model is answering.
+                break
+            # Drop the oldest non-genuine-user message.
+            for index, message in enumerate(request_messages):
+                if not _is_genuine_user_message(message):
+                    request_messages.pop(index)
+                    break
+            compacted_messages = system_messages + request_messages
+
+        if not _has_genuine_user_message(compacted_messages):
+            compacted_messages = _with_continuation_user_message(compacted_messages)
 
         context.messages = compacted_messages
         tokens_after = self.estimate_tokens(compacted_messages)

@@ -136,3 +136,41 @@ its latency scales with model count — ~19s at 187 models).
    work genuinely needs more total time.
 4. After changing any env-based value, rebuild/restart the affected service;
    the harness image bakes its code and reads env at container start.
+
+## Failure mode: "No user query found in messages." (400 from the model)
+
+Observed 2026-12-12 on `local/spark-qwen4-35b-a3b-basalt` during long
+tool-heavy durable runs: a step failed at step 1 with
+
+```
+LiteLLM: model group 'local/spark-qwen4-35b-a3b-basalt' failed: Error code: 400
+- OpenAIException - No user query found in messages.
+```
+
+**Root cause.** The basalt runner's embedded chat template raises this error
+when a conversation contains no genuine user turn — every user-role message is
+a `<tool_response>` block (tool results the harness re-injects as user turns).
+The harness's live-context compaction (`context_manager.compact_chat_context`)
+popped messages from the FRONT to fit the token budget, which removed the
+original user prompt first. Once a long tool loop crossed the compaction
+threshold (~98k tokens, `CONTEXT_COMPACTION_THRESHOLD_TOKENS`), the outgoing
+request had only assistant/tool turns and the template rejected it. This was
+intermittent by design: it only fired on runs whose conversation grew past the
+threshold mid-tool-loop, which is why short repro tasks succeeded.
+
+**Fix (2026-12-12).** `compact_chat_context` now (1) truncates oversized
+payloads BEFORE dropping any messages, with a small undershoot margin so a
+truncated message is kept rather than discarded by an off-by-one; (2) never
+drops a genuine (non-`<tool_response>`) user turn; and (3) appends a minimal
+continuation user turn if trimming would otherwise leave the request with no
+user message. Regression tests:
+`test_redesign.ContextManagerTests.test_compaction_never_drops_the_genuine_user_turn`
+and
+`test_compaction_injects_continuation_when_no_user_turn_remains`.
+
+**If it recurs.** Check `litellm` logs for the `litellm_call_id` and the
+harness trace for the failing step's message roles. A request whose only user
+turns are `<tool_response>` blocks means compaction (or an unusual incoming
+shape) removed the real prompt again — inspect `compact_chat_context` first.
+Models with permissive templates (no user-query guard) will not surface this;
+the basalt/Qwen4 template does.
