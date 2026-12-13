@@ -107,6 +107,19 @@ class HookRegistry:
     def register(self, event: HookName, callback: Hook) -> None:
         self._hooks[event].append(callback)
 
+    def unregister(self, event: HookName, callback: Hook) -> None:
+        """Remove a previously registered callback (no-op if absent).
+
+        Needed by callers that register a per-step hook (e.g. the task
+        runner's stall-detection tool-activity clock) and must remove it when
+        the step ends so repeated steps don't stack duplicate callbacks on
+        the shared, process-wide registry.
+        """
+        try:
+            self._hooks[event].remove(callback)
+        except ValueError:
+            pass
+
     async def dispatch(self, event: HookName, payload: dict[str, Any]) -> None:
         for callback in tuple(self._hooks[event]):
             result = callback(payload)

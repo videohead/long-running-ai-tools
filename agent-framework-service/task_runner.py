@@ -28,6 +28,7 @@ Design constraints
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -76,6 +77,44 @@ def fail_fast() -> bool:
         "false",
         "no",
     }
+
+
+def step_stall_timeout_seconds() -> float:
+    """How long a step may go with NO tool activity before it is killed.
+
+    The absolute step budget (TASK_MAX_STEP_SECONDS, 600s default) only
+    fires when the step runs the full wall -- a hung or circling model
+    burned all 600s before the harness admitted anything, and the outer
+    caller then burned ANOTHER full 600s retrying the same scope before
+    reporting "timed out twice". Observed live 2026-12-13.
+
+    This is the complementary liveness budget: the context manager's
+    ``before_tool_call`` hook (see _StepProgress) records the timestamp of
+    every tool call a step makes; a watchdog cancels the step's generator
+    run once this window passes with no tool call. A genuinely working step
+    keeps calling tools and is never cut short; a stuck one dies in
+    minutes, not 10+.
+
+    HARNESS_STEP_STALL_SECONDS overrides; 0 disables (pure wall behavior).
+    """
+    raw = os.environ.get("HARNESS_STEP_STALL_SECONDS", "180")
+    try:
+        value = float(raw)
+    except ValueError:
+        return 180.0
+    return max(value, 0.0)
+
+
+class _StepStalledError(Exception):
+    """Raised internally when a step's liveness budget is exceeded.
+
+    Carries the stall window so the step failure message can distinguish a
+    liveness stall (no tool progress) from the absolute wall-time budget.
+    """
+
+    def __init__(self, stall_seconds: float) -> None:
+        super().__init__(f"step stalled: no tool progress for {stall_seconds}s")
+        self.stall_seconds = stall_seconds
 
 
 # How much of a completed step's output is carried forward into later steps'
@@ -195,6 +234,14 @@ class TaskState:
     # only step titles and elapsed time. Bounded like the other progress
     # lists: this is display material, not an audit log.
     tool_activity: list[dict[str, Any]] = field(default_factory=list)
+    # The generator's live narration: the most recent streamed text fragments
+    # of the currently-running step. Populated by _execute_step when the
+    # generator streams (stream=True) and mirrored into the polling endpoints
+    # so the chatbot's delegation card can show "thinking out loud" progress
+    # -- a stream of short fragments like normal chat -- instead of a static
+    # step title for minutes. Cleared at each step boundary; bounded to the
+    # most recent fragments (display material, not an audit log).
+    narration: list[str] = field(default_factory=list)
     # Stage timings
     stage_timings: dict[str, float] = field(default_factory=dict)
     # Evaluator
@@ -239,6 +286,7 @@ class TaskState:
             "last_event": self.last_event,
             "history": self.history[-50:],  # cap history
             "tool_activity": self.tool_activity[-200:],
+            "narration": self.narration[-40:],
             "stage_timings": self.stage_timings,
             "verdict": self.verdict,
             "verdict_summary": self.verdict_summary,
@@ -282,6 +330,7 @@ class TaskState:
             last_event=data.get("last_event", ""),
             history=data.get("history", []),
             tool_activity=data.get("tool_activity", []),
+            narration=data.get("narration", []),
             stage_timings=data.get("stage_timings", {}),
             verdict=data.get("verdict"),
             verdict_summary=data.get("verdict_summary"),
@@ -421,6 +470,11 @@ class TaskRunner:
         self._pause_event = asyncio.Event()
         self._pause_event.set()  # not paused initially
         self._deadline: float | None = None
+        # Stall detection: last wall-clock time this task's generator made a
+        # tool call, plus the cancel event the step watchdog sets when the
+        # stall window is exceeded. See step_stall_timeout_seconds().
+        self._last_tool_activity: float = time.monotonic()
+        self._step_stall_cancel: asyncio.Event | None = None
 
     # ------------------------------------------------------------------
     # Public API
@@ -706,16 +760,176 @@ class TaskRunner:
             context_window_tokens=self.context_window_tokens,
         )
 
+        # Stall-aware execution: the absolute step budget only fires when the
+        # step runs the full wall, so a hung or circling model burned all 600s
+        # before the harness admitted anything -- and the outer caller then
+        # burned ANOTHER full budget retrying the same scope. Run the step
+        # under BOTH budgets: the wall (max_step_seconds) and a liveness
+        # watchdog that cancels the step when no tool call happens for
+        # step_stall_timeout_seconds(). A genuinely working step keeps calling
+        # tools and is never cut short.
+        stall_seconds = step_stall_timeout_seconds()
+        self._last_tool_activity = time.monotonic()
+        self._step_stall_cancel = asyncio.Event()
+
+        def _record_tool_activity(payload: dict[str, Any]) -> None:
+            if payload.get("task_id") != task.task_id:
+                return
+            self._last_tool_activity = time.monotonic()
+
+        hook_registered = False
+        if stall_seconds > 0:
+            context_manager.hooks.register("before_tool_call", _record_tool_activity)
+            hook_registered = True
+
+        async def _stall_watchdog() -> None:
+            """Cancel the step's generator run once the stall window passes."""
+            assert self._step_stall_cancel is not None
+            while not self._step_stall_cancel.is_set():
+                await asyncio.sleep(5)
+                idle = time.monotonic() - self._last_tool_activity
+                if idle >= stall_seconds:
+                    self._step_stall_cancel.set()
+                    return
+
+        stall_task: asyncio.Task | None = None
+        if stall_seconds > 0:
+            stall_task = asyncio.create_task(_stall_watchdog())
+
+        # Clear the previous step's narration at the step boundary so the card
+        # shows the CURRENT step's thinking, not a stale transcript.
+        task.narration = []
+
+        # Narration capture: when the generator streams, accumulate its text
+        # fragments into task.narration so the chatbot card can show the model
+        # "thinking out loud" (like normal chat) instead of a static step title
+        # for minutes. Bounded to the most recent fragments; cleared per step.
+        def _capture_narration(update: Any) -> None:
+            for content in getattr(update, "contents", None) or []:
+                ctype = getattr(content, "type", None)
+                if ctype != "text":
+                    continue
+                text = (getattr(content, "text", None) or "").strip()
+                if not text:
+                    continue
+                task.narration.append(text)
+                del task.narration[:-40]
+
+        async def _run_generator_streaming() -> AgentResponse:
+            """Run the generator with streaming and capture narration live.
+
+            Mirrors the real MAF API: ``run(stream=True)`` returns a
+            ResponseStream synchronously (not a coroutine) -- await it to
+            resolve, async-iterate the text-delta updates to capture
+            narration, then take the final aggregated response.
+            """
+            prompt = context_manager.compact_text(
+                step_prompt,
+                context_window_tokens=self.context_window_tokens,
+                max_output_tokens=self.max_output_tokens,
+            )
+            stream = self.generator_agent.run(prompt, session=generator_session, stream=True)
+            # ResponseStream is awaitable (resolves deferred streams) AND
+            # async-iterable. Await first when possible, then iterate.
+            if hasattr(stream, "__await__"):
+                try:
+                    stream = await stream
+                except TypeError:
+                    pass
+            final_response: Any = None
+            async for update in stream:
+                _capture_narration(update)
+                final_response = update
+            # The aggregated response carries .messages for the downstream
+            # extraction helpers; the last streamed update may not. Fall back
+            # to the finalizer when available.
+            if getattr(final_response, "messages", None) is None and hasattr(
+                stream, "get_final_response"
+            ):
+                try:
+                    final_response = await stream.get_final_response()
+                except Exception:  # noqa: BLE001 - narration already captured
+                    pass
+            if final_response is None:
+                return await self.generator_agent.run(prompt, session=generator_session)
+            return final_response
+
+        async def _run_generator_blocking() -> AgentResponse:
+            return await self.generator_agent.run(
+                context_manager.compact_text(
+                    step_prompt,
+                    context_window_tokens=self.context_window_tokens,
+                    max_output_tokens=self.max_output_tokens,
+                ),
+                session=generator_session,
+            )
+
+        # Prefer streaming so narration is visible live; fall back to a single
+        # blocking call if the agent does not support streaming. Probe the
+        # run() signature rather than assuming: test fakes and some agent
+        # variants do not accept stream=.
+        def _agent_supports_streaming() -> bool:
+            run_method = getattr(self.generator_agent, "run", None)
+            if run_method is None:
+                return False
+            try:
+                params = inspect.signature(run_method).parameters
+            except (TypeError, ValueError):
+                return False
+            return "stream" in params
+
+        use_streaming = _agent_supports_streaming()
+
         try:
-            async with asyncio.timeout(self.max_step_seconds):
-                gen_result: AgentResponse = await self.generator_agent.run(
-                    context_manager.compact_text(
-                        step_prompt,
-                        context_window_tokens=self.context_window_tokens,
-                        max_output_tokens=self.max_output_tokens,
-                    ),
-                    session=generator_session,
-                )
+            try:
+                if stall_seconds > 0 and self._step_stall_cancel is not None:
+                    # Race the generator run against the stall event: whichever
+                    # fires first wins. The generator run is wrapped so the
+                    # stall cancellation cancels only the inner run, not the
+                    # outer step handling.
+                    runner = _run_generator_streaming if use_streaming else _run_generator_blocking
+
+                    gen_task = asyncio.create_task(runner())
+                    stall_wait = asyncio.create_task(
+                        self._step_stall_cancel.wait()
+                    )
+                    done, _pending = await asyncio.wait(
+                        {gen_task, stall_wait},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if stall_wait in done and not gen_task.done():
+                        gen_task.cancel()
+                        try:
+                            await gen_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                        raise _StepStalledError(stall_seconds)
+                    stall_wait.cancel()
+                    try:
+                        await stall_wait
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    gen_result = gen_task.result()
+                else:
+                    async with asyncio.timeout(self.max_step_seconds):
+                        if use_streaming:
+                            gen_result: AgentResponse = await _run_generator_streaming()
+                        else:
+                            gen_result: AgentResponse = await _run_generator_blocking()
+            finally:
+                if hook_registered:
+                    # Remove this step's hook so repeated steps don't stack
+                    # duplicate callbacks on the shared registry.
+                    context_manager.hooks.unregister(
+                        "before_tool_call", _record_tool_activity
+                    )
+                self._step_stall_cancel = None
+                if stall_task is not None:
+                    stall_task.cancel()
+                    try:
+                        await stall_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
             self._record_usage(gen_result, f"step:{step.step}")
             result.output = _extract_text_and_tool_results(gen_result)
             # Record what this step actually DID (tool calls, failures) so
@@ -767,9 +981,34 @@ class TaskRunner:
                     "treat it as incomplete, not as the full intended content.]"
                 )
                 self._trace("step_output_truncated", step=step.step)
+        except _StepStalledError as exc:
+            result.status = "failed"
+            result.error = (
+                f"TIMEOUT: step {step.step} made no tool progress for "
+                f"{int(exc.stall_seconds)}s and was stopped by the liveness "
+                f"budget (the absolute step budget is {int(self.max_step_seconds)}s). "
+                f"This is a timeout, NOT a service outage or a filesystem problem. "
+                f"Do NOT retry this request -- a retry with the same scope will "
+                f"time out the same way. Report this timeout to the user verbatim "
+                f"so they can decide whether to abort, narrow the scope, or "
+                f"continue, and wait for their direction."
+            )
+            self._trace(
+                "step_stalled",
+                step=step.step,
+                stall_s=exc.stall_seconds,
+                wall_budget_s=self.max_step_seconds,
+            )
         except asyncio.TimeoutError:
             result.status = "failed"
-            result.error = f"Step timed out after {self.max_step_seconds}s"
+            result.error = (
+                f"TIMEOUT: step {step.step} exceeded the {int(self.max_step_seconds)}s "
+                f"wall-time budget and was stopped. This is a timeout, NOT a service "
+                f"outage or a filesystem problem. Do NOT retry this request -- a "
+                f"retry with the same scope will time out the same way. Report this "
+                f"timeout to the user verbatim so they can decide whether to abort, "
+                f"narrow the scope, or continue, and wait for their direction."
+            )
             self._trace("step_timeout", step=step.step, timeout_s=self.max_step_seconds)
         except Exception as exc:
             result.status = "failed"

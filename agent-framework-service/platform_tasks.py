@@ -105,6 +105,14 @@ class PlatformTaskState:
     # "error": bool}. Empty on older persisted states (from_dict tolerates
     # the missing key).
     tool_activity: list[dict[str, Any]] = field(default_factory=list)
+    # The generator's live narration: the most recent text-delta fragments of
+    # the currently-running step, mirrored from the underlying task_runner
+    # TaskState.narration by _enrich_with_live_progress. This is the
+    # "thinking out loud" signal the durable path lacked -- a stream of short
+    # fragments the chatbot card can render incrementally, like normal chat,
+    # instead of a static step title for minutes. Empty on older persisted
+    # states and while no step is running.
+    narration: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -440,6 +448,10 @@ class PlatformTaskCoordinator:
         # what the run is actually doing (which tools, how many, any failures)
         # instead of only step titles and elapsed time.
         state.tool_activity = list(getattr(inner, "tool_activity", []) or [])[-60:]
+        # Mirror the generator's live narration (streamed text fragments of
+        # the running step) so the card can show "thinking out loud" progress
+        # instead of a static title for minutes.
+        state.narration = list(getattr(inner, "narration", []) or [])[-40:]
         total_steps = step_status.get("total_steps") or 0
         # BUG FIXED: this previously used `current_step` (the step number the
         # runner is CURRENTLY executing, set the instant that step starts --

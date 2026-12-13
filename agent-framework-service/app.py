@@ -1692,6 +1692,10 @@ class PlatformTaskResponse(BaseModel):
     # ({"step": int, "tool": str, "error": bool}). Mirrored from the
     # underlying task_runner state; empty for older persisted states.
     tool_activity: list[dict[str, Any]] = Field(default_factory=list)
+    # The generator's live narration: the most recent streamed text fragments
+    # of the running step, so the chatbot card can show "thinking out loud"
+    # progress instead of a static step title. Empty for older states.
+    narration: list[str] = Field(default_factory=list)
     # Model usage mirrors (already tracked on the platform state, previously
     # only internal): lets the chatbot card show token/call metrics.
     token_usage: dict[str, int] = Field(default_factory=dict)
@@ -2198,6 +2202,7 @@ async def get_task_by_session(session_id: str) -> dict[str, Any]:
         "last_event": task_state.last_event,
         "history": task_state.history,
         "tool_activity": task_state.tool_activity[-60:],
+        "narration": task_state.narration[-40:],
         "step_status": task_state.step_status(),
         "verdict": task_state.verdict,
         "verdict_summary": task_state.verdict_summary,

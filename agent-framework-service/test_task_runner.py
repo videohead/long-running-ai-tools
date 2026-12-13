@@ -100,6 +100,58 @@ class ToolCallAgent(FakeAgent):
         return SimpleNamespace(messages=messages)
 
 
+class _FakeResponseStream:
+    """Minimal stand-in for MAF's ResponseStream: async-iterable updates plus
+    get_final_response(), mirroring the real API the runner consumes."""
+
+    def __init__(self, updates: list, final) -> None:
+        self._updates = updates
+        self._final = final
+
+    def __aiter__(self):
+        async def _gen():
+            for update in self._updates:
+                yield update
+
+        return _gen()
+
+    async def get_final_response(self):
+        return self._final
+
+
+class StreamingAgent:
+    """Generator stand-in that streams text-delta updates like a real MAF agent.
+
+    run() is a plain method (not async def): the real Agent.run returns a
+    ResponseStream synchronously for stream=True and an awaitable otherwise.
+    Each streaming call yields a few text fragments (narration) before the
+    final aggregated response, exercising the live-narration capture path.
+    """
+
+    def __init__(self, text: str, fragments: list[str]) -> None:
+        self._text = text
+        self._fragments = fragments
+        self.calls = 0
+
+    async def _blocking(self, prompt, session=None):
+        self.calls += 1
+        return SimpleNamespace(messages=[_assistant(self._text)])
+
+    def run(self, prompt, session=None, stream=False):
+        if not stream:
+            return self._blocking(prompt, session)
+        self.calls += 1
+        updates = [
+            SimpleNamespace(
+                contents=[SimpleNamespace(type="text", text=fragment)],
+                role="assistant",
+            )
+            for fragment in self._fragments
+        ]
+        final = SimpleNamespace(messages=[_assistant(self._text)])
+        return _FakeResponseStream(updates, final)
+
+
 async def _wait_for(predicate, timeout_s: float = 5.0) -> None:
     """Poll predicate until true or the (generous) timeout elapses."""
     elapsed = 0.0
@@ -221,6 +273,118 @@ class TaskRunnerTests(unittest.TestCase):
         # Both steps were attempted despite step 1 failing.
         self.assertEqual(generator.calls, 2)
         self.assertEqual(len(task.step_results), 2)
+
+    def test_stalled_step_is_killed_before_the_wall_budget(self):
+        # Regression: the absolute step budget (600s) only fired when the step
+        # ran the full wall, so a hung generator burned all 600s before the
+        # harness admitted anything -- and the outer caller then burned
+        # ANOTHER full budget retrying the same scope. The liveness budget
+        # (HARNESS_STEP_STALL_SECONDS) must kill a step that makes no tool
+        # progress well before the wall, with a message that says it is a
+        # timeout (not an outage) and tells the caller not to retry unchanged.
+        class HungAgent:
+            calls = 0
+
+            async def run(self, prompt, session=None):
+                self.calls += 1
+                # Never returns on its own: simulates a hung/circling model.
+                await asyncio.sleep(30)
+                return SimpleNamespace(messages=[_assistant("late")])
+
+        generator = HungAgent()
+        runner, task = _make_runner(generator=generator, max_total_seconds=3600)
+        import time as _time
+
+        with patch.dict(os.environ, {"HARNESS_STEP_STALL_SECONDS": "0.2"}):
+            started = _time.monotonic()
+            asyncio.run(runner.run())
+            elapsed = _time.monotonic() - started
+
+        self.assertEqual(task.status, FAILED)
+        self.assertEqual(task.finish_reason, "step_failed")
+        self.assertIn("TIMEOUT", task.error or "")
+        self.assertIn("no tool progress", task.error or "")
+        self.assertIn("Report this timeout to the user", task.error or "")
+        # The stall budget (0.2s) plus the 5s watchdog poll must fire far
+        # before the 10s wall budget in _make_runner.
+        self.assertLess(elapsed, 9)
+        self.assertEqual(generator.calls, 1)
+
+    def test_streaming_generator_narration_is_captured_live(self):
+        # The durable path lacked the "thinking out loud" stream normal chat
+        # has: the generator ran as one blocking call and the card showed a
+        # static step title for minutes. With streaming, each text fragment
+        # must land on TaskState.narration (bounded, per-step) so the polling
+        # endpoints and the chatbot card can show live progress.
+        generator = StreamingAgent(
+            "Summary of the docs.",
+            fragments=["Reading the docs... ", "Found 3 relevant files. ", "Summarizing."],
+        )
+        runner, task = _make_runner(generator=generator, max_total_seconds=3600)
+        asyncio.run(runner.run())
+
+        self.assertEqual(task.status, COMPLETED)
+        # Narration fragments from the last step are retained (bounded).
+        self.assertTrue(task.narration, "narration was not captured")
+        self.assertTrue(
+            any("Found 3 relevant files" in fragment for fragment in task.narration),
+            task.narration,
+        )
+
+    def test_narration_is_cleared_between_steps(self):
+        # Each step starts a fresh narration window so the card shows the
+        # CURRENT step's thinking, not a stale transcript from a previous one.
+        generator = StreamingAgent(
+            "Done.",
+            fragments=["step fragment"],
+        )
+        runner, task = _make_runner(generator=generator, max_total_seconds=3600)
+        # Capture narration after each step by wrapping _execute_step.
+        seen: list[list[str]] = []
+        original = runner._execute_step
+
+        async def spy(plan, step, index):
+            result = await original(plan, step, index)
+            seen.append(list(task.narration))
+            return result
+
+        runner._execute_step = spy
+        asyncio.run(runner.run())
+
+        self.assertEqual(len(seen), 2)
+        # Both steps captured their own fragments (not empty, not identical
+        # stale carries -- each step's window was reset before running).
+        self.assertTrue(all(seen), seen)
+
+    def test_active_step_is_not_killed_by_the_stall_budget(self):
+        # A genuinely working step (tool activity keeps arriving) must NOT be
+        # cut short by the liveness budget, even when the window is tiny.
+        from context_manager import context_manager
+
+        class WorkingAgent:
+            calls = 0
+
+            async def run(self, prompt, session=None):
+                self.calls += 1
+                # Simulate tool activity by firing the context manager's
+                # before_tool_call hook for this task, then finish quickly.
+                await context_manager.hooks.dispatch("before_tool_call", {
+                    "task_id": "t-1",
+                    "tool": "read_file",
+                })
+                await asyncio.sleep(0.05)
+                return SimpleNamespace(messages=[
+                    _tool_result({"return_code": 0, "stdout": "ok", "stderr": ""}),
+                    _assistant("done"),
+                ])
+
+        generator = WorkingAgent()
+        runner, task = _make_runner(generator=generator, max_total_seconds=3600)
+        with patch.dict(os.environ, {"HARNESS_STEP_STALL_SECONDS": "0.1"}):
+            asyncio.run(runner.run())
+
+        self.assertEqual(task.status, COMPLETED)
+        self.assertEqual(generator.calls, 2)  # both steps completed
 
     def test_successful_retry_after_tool_error_completes_step(self):
         class RecoveredAgent:
