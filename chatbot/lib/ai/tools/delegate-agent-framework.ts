@@ -200,6 +200,11 @@ const platformTaskSchema = z.object({
       })
     )
     .default([]),
+  // The generator's live narration: streamed text fragments of the running
+  // step, so the card can show "thinking out loud" progress (Option A) in
+  // addition to the tool-call ticker (Option B). Defaults keep older
+  // harness instances valid.
+  narration: z.array(z.string()).default([]),
   token_usage: z.record(z.string(), z.number()).default({}),
   model_calls: z.number().default(0),
 });
@@ -228,8 +233,8 @@ function platformPollIntervalMs() {
 
 // Maximum time to wait for a task to complete before giving up on polling.
 // This is much longer than the synchronous /chat budget because tasks can
-// run for hours or days with user interventions.
-const TASK_MAX_WAIT_MS = 24 * 60 * 60 * 1000; // 24 hours
+// run for hours.
+const TASK_MAX_WAIT_MS = 12 * 60 * 60 * 1000; // 12 hours
 
 // A single tool call the harness generator made during a plan step.
 // Mirrors the harness's tool_activity entries (see agent-framework-service's
@@ -258,6 +263,11 @@ type AgentFrameworkProgressUpdate = {
   modelCalls?: number;
   tokensUsed?: number;
   toolActivity?: ToolActivityEntry[];
+  // The generator's live narration: streamed text fragments of the running
+  // step (Option A). The card renders these as an incrementally-updating
+  // transcript instead of a static step title for minutes. Optional: the
+  // direct /chat path has no equivalent data.
+  narration?: string[];
   // Seconds since the harness last reported a NEW event (as opposed to our
   // own poll tick). The UI uses this to tell "working quietly on step N" from
   // "nothing new for a long time" -- without it a stable snapshot and a hung
@@ -380,6 +390,7 @@ export type DurableTaskSnapshot = {
   maxIterations?: number;
   message?: string;
   modelCalls?: number;
+  narration?: string[];
   silentSinceS?: number;
   status?: string;
   taskId?: string;
@@ -475,6 +486,7 @@ export function recordDurableTaskMetrics(
   chatId: string,
   metrics: {
     modelCalls?: number;
+    narration?: string[];
     tokensUsed?: number;
     toolActivity?: ToolActivityEntry[];
   }
@@ -486,6 +498,7 @@ export function recordDurableTaskMetrics(
   entry.snapshot = {
     ...entry.snapshot,
     modelCalls: metrics.modelCalls,
+    narration: metrics.narration,
     tokensUsed: metrics.tokensUsed,
     toolActivity: metrics.toolActivity,
   };
@@ -769,7 +782,11 @@ export async function callAgentFrameworkTask(
   }
 
   if (result.outcome === "failed") {
-    return `The Agent Framework task failed: ${result.error ?? "unknown error"}. Host changes may already have been applied. Check the session before retrying.\nPartial report:\n${result.response}`;
+    // Keep the human in the loop: report the failure (including a step
+    // timeout) to the user verbatim so they can decide whether to abort,
+    // narrow the scope, or continue. Do not silently retry the same scope.
+    const detail = result.error ?? "unknown error";
+    return `The Agent Framework task FAILED. Report this to the user verbatim so they can decide whether to abort, narrow the scope, or continue -- do NOT retry the same request unchanged. Host changes may already have been applied.\nDetail:\n${detail}${result.response ? `\nPartial report:\n${result.response}` : ""}`;
   }
 
   if (result.outcome === "cancelled") {
@@ -848,18 +865,35 @@ export async function callAgentFrameworkPlatformTask(
     // step title is unchanged but which is actively making tool calls is NOT
     // silent, and labeling it "no new output" would be wrong.
     const activityTail = state.tool_activity.at(-1);
-    const signature = `${state.status}|${state.gateway_status}|${state.step_status?.current_step ?? 0}|${stepLines.join("|")}|${state.tool_activity.length}|${activityTail?.tool ?? ""}|${activityTail?.error ?? ""}`;
+    // Keep the human in the loop live: if the harness has reported a step
+    // failure/timeout in its event history (e.g. "step 1 failed: ... TIMEOUT
+    // ..."), surface it on the card IMMEDIATELY -- while the delegation is
+    // still polling -- instead of only when the whole run settles. A user
+    // watching a silent card for 10 minutes with no signal that step 1
+    // already timed out cannot abort in time.
+    const failureEvent = [...state.history]
+      .reverse()
+      .find((event) => /failed|TIMEOUT|stalled/i.test(event));
+    // Narration (streamed thinking fragments) counts as activity too: a run
+    // that is narrating is NOT silent even if the step title is unchanged.
+    const narrationTail = state.narration.at(-1) ?? "";
+    const signature = `${state.status}|${state.gateway_status}|${state.step_status?.current_step ?? 0}|${stepLines.join("|")}|${state.tool_activity.length}|${activityTail?.tool ?? ""}|${activityTail?.error ?? ""}|${failureEvent ?? ""}|${state.narration.length}|${narrationTail}`;
     if (signature !== lastSignature) {
       lastSignature = signature;
       lastChangeAtMs = Date.now();
     }
+    const baseMessage = `Switching effort to a durable task: ${state.status} (status: ${state.gateway_status})${etaSuffix}`;
+    const message = failureEvent
+      ? `${baseMessage} — ⚠ ${failureEvent.replace(/^\[\d+s\]\s*/, "")}`
+      : baseMessage;
     onProgress?.({
       elapsedS: (Date.now() - startedAt) / 1000,
-      history: stepLines,
+      history: failureEvent ? [...stepLines, failureEvent] : stepLines,
       iteration: state.step_status?.current_step ?? (state.status === "evaluating" ? 2 : 1),
       maxIterations: state.step_status?.total_steps || 2,
-      message: `Durable task: ${state.status} (execution: ${state.gateway_status})${etaSuffix}`,
+      message,
       modelCalls: state.model_calls,
+      narration: state.narration,
       silentSinceS: Math.round((Date.now() - lastChangeAtMs) / 1000),
       tokensUsed: state.token_usage.total_token_count ?? 0,
       toolActivity: state.tool_activity,
@@ -874,6 +908,16 @@ export async function callAgentFrameworkPlatformTask(
       }
       if (state.status === "verified") {
         return `The durable task completed and MAF verified the evidence (verdict: ${state.verdict ?? "PASS"}).\n${state.response}`;
+      }
+      if (state.status === "failed") {
+        // Keep the human in the loop: a failed durable task (including a
+        // step timeout) must be reported to the user VERBATIM so they can
+        // decide whether to abort, narrow the scope, or continue. Do not
+        // silently retry the same scope -- a timeout will time out the same
+        // way (observed live: two consecutive 600s timeouts on identical
+        // scope before the user was told).
+        const detail = state.error || state.response || "No error detail was reported.";
+        return `The durable task FAILED. Report this to the user verbatim so they can decide whether to abort, narrow the scope, or continue -- do NOT retry the same request unchanged:\n${detail}`;
       }
       return `The durable task completed without a passing verification (status: ${state.status}, verdict: ${state.verdict ?? "not reported"}).\n${state.response || state.error || "No verified result was produced."}`;
     }
@@ -905,7 +949,7 @@ export async function callAgentFrameworkPlatformTask(
       if (consecutivePollFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
         return `Lost contact with the Agent Framework harness while polling a durable task (${consecutivePollFailures} consecutive failed polls). The task may still be running server-side; its session is persisted and can be re-checked later. No new work was started for this request.`;
       }
-      if (consecutivePollFailures === 3) {
+      if (consecutivePollFailures === 2) {
         onProgress?.({
           elapsedS: (Date.now() - startedAt) / 1000,
           history: stepLines,
@@ -1133,6 +1177,7 @@ export function createAgentFrameworkTool(
             // metrics the in-stream card shows.
             recordDurableTaskMetrics(sessionId, {
               modelCalls: update.modelCalls,
+              narration: update.narration,
               tokensUsed: update.tokensUsed,
               toolActivity: update.toolActivity,
             });
@@ -1147,6 +1192,7 @@ export function createAgentFrameworkTool(
                 modelCalls: update.modelCalls,
                 modelId: modelId ?? "",
                 modelName: progress.modelName,
+                narration: update.narration,
                 phase: "thinking",
                 silentSinceS: update.silentSinceS,
                 tokensUsed: update.tokensUsed,

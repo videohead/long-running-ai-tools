@@ -63,6 +63,10 @@ export type WaitingStatusData = {
   toolActivity?: Array<{ error: boolean; step: number; tool: string }>;
   modelCalls?: number;
   tokensUsed?: number;
+  // The generator's live narration: streamed text fragments of the running
+  // step, rendered by the delegation card as an incrementally-updating
+  // transcript (the "thinking out loud" stream the durable path lacked).
+  narration?: string[];
 };
 
 export type CustomUIDataTypes = {

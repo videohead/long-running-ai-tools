@@ -475,6 +475,91 @@ test("delegation progress is keyed by tool-call id and carries a silence timer",
   }
 });
 
+test("a step timeout is surfaced to the user live and not retried", async () => {
+  // Keep the human in the loop: when the harness reports a step failure/
+  // timeout in its event history, the delegation card must show it while the
+  // run is still settling, and the terminal result must instruct the model to
+  // report it verbatim instead of silently retrying the same scope.
+  process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS = "0";
+  const fetch = mock.method(globalThis, "fetch", (url: string | URL | Request) => {
+    const target = String(url);
+    if (target.endsWith("/platform/tasks")) {
+      return Promise.resolve(
+        Response.json({
+          correlation_id: "corr",
+          gateway_status: "queued",
+          plan: [{ step: 1, title: "Review docs", detail: "Review", tools: [] }],
+          platform_task_id: "platform-task",
+          response: "",
+          session_id: "timeout-session",
+          status: "admitted",
+          verdict: null,
+          verdict_summary: null,
+        })
+      );
+    }
+    return Promise.resolve(
+      Response.json({
+        correlation_id: "corr",
+        error:
+          "TIMEOUT: step 1 exceeded the 600s wall-time budget and was stopped. " +
+          "This is a timeout, NOT a service outage.",
+        gateway_status: "failed",
+        history: [
+          "[12s] executing step 1: Review docs",
+          "[612s] step 1 failed: TIMEOUT: step 1 exceeded the 600s wall-time budget",
+        ],
+        plan: [{ step: 1, title: "Review docs", detail: "Review", tools: [] }],
+        platform_task_id: "platform-task",
+        response: "",
+        session_id: "timeout-session",
+        status: "failed",
+        verdict: null,
+        verdict_summary: null,
+      })
+    );
+  });
+  const writes: Array<{ data?: Record<string, unknown>; type?: string }> = [];
+  try {
+    const tool = createAgentFrameworkTool(
+      "timeout-session",
+      "remote-test-model",
+      {
+        dataStream: {
+          write(part: { data?: Record<string, unknown>; type?: string }) {
+            writes.push(part);
+          },
+        } as never,
+        modelName: "test",
+        runId: "timeout-run",
+      },
+      { subjectId: "user-a" }
+    );
+    assert.ok(tool.execute);
+    const result = await tool.execute(
+      { request: "Review the docs" },
+      { context: {}, messages: [], toolCallId: "call-timeout" }
+    );
+    // The card must have shown the failure event live.
+    const statuses = writes.filter(
+      (w) => w.type === "data-waiting-status" && w.data
+    );
+    const sawFailureOnCard = statuses.some((status) =>
+      String(status.data?.message ?? "").includes("TIMEOUT")
+    );
+    assert.ok(
+      sawFailureOnCard,
+      "the delegation card must surface the step timeout live"
+    );
+    // The terminal result must tell the model to report it, not retry.
+    assert.match(String(result), /FAILED/);
+    assert.match(String(result), /do NOT retry the same request unchanged/);
+  } finally {
+    delete process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS;
+    fetch.mock.restore();
+  }
+});
+
 test("durable-task registry backs the browser re-attach channel", async () => {
   // D1/D3: while a delegation runs, GET /api/tasks/progress reads the
   // process-level registry so a refreshed page can re-attach. The entry

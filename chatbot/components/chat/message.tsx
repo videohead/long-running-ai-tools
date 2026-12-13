@@ -25,6 +25,10 @@ import {
   ToolOutput,
 } from "../ai-elements/tool";
 import { useDataStream } from "./data-stream-provider";
+import {
+  buildStreamCards,
+  DelegationStreamCards,
+} from "./delegation-stream-cards";
 import { DocumentToolResult } from "./document";
 import { DocumentPreview } from "./document-preview";
 import { SparklesIcon } from "./icons";
@@ -558,6 +562,62 @@ const PurePreviewMessage = ({
           ? part.output
           : undefined;
       if (isRunning) {
+        // When the harness is streaming rich data (narration fragments,
+        // tool activity, failures), render the horizontal card carousel
+        // instead of the single-column timeline: the user gets several
+        // scannable cards (precedence-ordered, alt-row colored, individually
+        // hideable) instead of one long list. Falls back to the classic
+        // single-column view when there is nothing card-shaped yet.
+        const streamCards = buildStreamCards(liveStatus);
+        if (streamCards.length > 0) {
+          return (
+            <div
+              aria-live="polite"
+              className="my-1 flex w-full max-w-[720px] flex-col gap-2 py-1"
+              data-testid="agent-framework-progress"
+              key={toolCallId}
+            >
+              <div className="flex min-w-0 items-center gap-2 text-[13px] leading-[1.65] text-muted-foreground">
+                <ClockIcon className="size-3.5 shrink-0 animate-pulse" />
+                <Shimmer as="span" className="min-w-0 font-medium" duration={1}>
+                  {liveStatus?.message ?? "Working on the delegated task..."}
+                </Shimmer>
+                {typeof liveStatus?.elapsedS === "number" ? (
+                  <span className="ml-auto shrink-0 text-xs">
+                    <LiveCounter serverSeconds={liveStatus.elapsedS} /> elapsed
+                  </span>
+                ) : null}
+              </div>
+              <DelegationStreamCards
+                chatId={chatId}
+                liveStatus={liveStatus}
+                onAbort={() => {
+                  setDelegationStatuses((current) => {
+                    if (!(toolCallId in current)) {
+                      return current;
+                    }
+                    const next = { ...current };
+                    delete next[toolCallId];
+                    return next;
+                  });
+                }}
+              />
+              {showSilenceHint ? (
+                <div
+                  className="ml-5 flex items-center gap-1.5 text-xs text-muted-foreground/70"
+                  data-testid="agent-framework-silence-hint"
+                >
+                  <ActivityIcon className="size-3 shrink-0 animate-pulse" />
+                  <span>
+                    Still working &mdash; no new output for{" "}
+                    <LiveCounter serverSeconds={silentSinceS ?? 0} />. Long
+                    tool calls and model thinking can be quiet.
+                  </span>
+                </div>
+              ) : null}
+            </div>
+          );
+        }
         return (
           <div
             aria-live="polite"

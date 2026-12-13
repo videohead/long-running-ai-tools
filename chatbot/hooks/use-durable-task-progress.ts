@@ -45,6 +45,7 @@ export function useDurableTaskReattach(chatId: string, enabled: boolean) {
             maxIterations?: number;
             message?: string;
             modelCalls?: number;
+            narration?: string[];
             silentSinceS?: number;
             status?: string;
             tokensUsed?: number;
@@ -61,6 +62,7 @@ export function useDurableTaskReattach(chatId: string, enabled: boolean) {
               modelCalls: snapshot.modelCalls,
               modelId: "",
               modelName: "",
+              narration: snapshot.narration,
               phase: "thinking",
               silentSinceS: snapshot.silentSinceS,
               tokensUsed: snapshot.tokensUsed,

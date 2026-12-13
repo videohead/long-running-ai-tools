@@ -8,6 +8,18 @@ import { authConfig } from "./auth.config";
 const AUTH_SERVICE_URL =
   process.env.AUTH_SERVICE_URL ?? "http://127.0.0.1:8002";
 
+// Test-only dummy login (Playwright/e2e and local UI testing). Active ONLY
+// when both env vars are set AND this is not a production build; in
+// production these vars are ignored entirely and the real auth service is
+// the only path. Credentials live in .env.local (E2E_AUTH_EMAIL /
+// E2E_AUTH_PASSWORD) so they never land in the image or git.
+const E2E_AUTH_EMAIL = process.env.E2E_AUTH_EMAIL?.trim().toLowerCase() ?? "";
+const E2E_AUTH_PASSWORD = process.env.E2E_AUTH_PASSWORD ?? "";
+const dummyLoginEnabled =
+  process.env.NODE_ENV !== "production" &&
+  E2E_AUTH_EMAIL.length > 0 &&
+  E2E_AUTH_PASSWORD.length > 0;
+
 export type UserType = "regular";
 
 declare module "next-auth" {
@@ -64,6 +76,21 @@ export const {
           .trim()
           .toLowerCase();
         const password = String(credentials.password ?? "");
+
+        // Test-only dummy login: checked BEFORE the real auth service so e2e
+        // runs do not depend on it. Never active in production (see the
+        // dummyLoginEnabled guard above).
+        if (
+          dummyLoginEnabled &&
+          email === E2E_AUTH_EMAIL &&
+          password === E2E_AUTH_PASSWORD
+        ) {
+          return {
+            id: `e2e-${E2E_AUTH_EMAIL}`,
+            email: E2E_AUTH_EMAIL,
+            type: "regular" as const,
+          };
+        }
 
         try {
           const res = await fetch(
