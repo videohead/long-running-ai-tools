@@ -100,6 +100,21 @@ class AgentFrameworkClient:
                         else f"{detail} Review partial changes before retrying."
                     ),
                 )
+            elif "made no tool progress" in detail_lower:
+                # Step killed by the liveness budget (HARNESS_STEP_STALL_SECONDS):
+                # the generator made no tool calls for the whole stall window.
+                # The step failed before finishing, so no host work from this
+                # step was applied, and retrying the same scope stalls again.
+                classification = FailureClassification(
+                    category="timeout",
+                    code="agent_framework.step_stalled",
+                    retryable=False,
+                    outcome_ambiguous=False,
+                    summary=(
+                        f"{detail} Retry only with a narrower scope or after "
+                        "the underlying stall is fixed."
+                    ),
+                )
             elif finish_reason == "timeout" or "timed out" in detail_lower:
                 classification = FailureClassification(
                     category="timeout",

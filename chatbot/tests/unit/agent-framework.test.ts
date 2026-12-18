@@ -560,6 +560,95 @@ test("a step timeout is surfaced to the user live and not retried", async () => 
   }
 });
 
+test("delegation progress carries the model's live tok/s", async () => {
+  // A long step can look silent while the model is actually decoding. The
+  // harness mirrors LiteLLM throughput into runner_status; the
+  // waiting-status writes must carry a numeric runnerTokensPerS while a
+  // positive rate is reported, and stay absent when it is null/unreachable.
+  process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS = "0";
+  const fetch = mock.method(globalThis, "fetch", (url: string | URL | Request) => {
+    const target = String(url);
+    if (target.endsWith("/platform/tasks")) {
+      return Promise.resolve(
+        Response.json({
+          correlation_id: "corr",
+          gateway_status: "queued",
+          plan: [{ step: 1, title: "Long job", detail: "Work", tools: [] }],
+          platform_task_id: "platform-task",
+          response: "",
+          runner_status: {
+            tokens_per_s: 51.2,
+            model: "openai/qwen4-35b-a3b",
+            source: "recent",
+          },
+          session_id: "rate-session",
+          status: "admitted",
+          verdict: null,
+          verdict_summary: null,
+        })
+      );
+    }
+    return Promise.resolve(
+      Response.json({
+        correlation_id: "corr",
+        gateway_status: "completed",
+        plan: [{ step: 1, title: "Long job", detail: "Work", tools: [] }],
+        platform_task_id: "platform-task",
+        response: "Done.",
+        runner_status: null,
+        session_id: "rate-session",
+        status: "verified",
+        verdict: "PASS",
+        verdict_summary: "Done.",
+      })
+    );
+  });
+  const writes: Array<{ data?: Record<string, unknown>; type?: string }> = [];
+  try {
+    const tool = createAgentFrameworkTool(
+      "rate-session",
+      "local-test-model",
+      {
+        dataStream: {
+          write(part: { data?: Record<string, unknown>; type?: string }) {
+            writes.push(part);
+          },
+        } as never,
+        modelName: "test",
+        runId: "rate-run",
+      },
+      { subjectId: "user-a" }
+    );
+    assert.ok(tool.execute);
+    await tool.execute(
+      { request: "Do the long job" },
+      { context: {}, messages: [], toolCallId: "call-rate" }
+    );
+    const statuses = writes.filter(
+      (w) => w.type === "data-waiting-status" && w.data
+    );
+    assert.ok(statuses.length > 0, "expected at least one waiting-status");
+    const withRate = statuses.filter(
+      (status) => typeof status.data?.runnerTokensPerS === "number"
+    );
+    assert.ok(
+      withRate.length > 0,
+      "progress must carry the runner's live tok/s while it is generating"
+    );
+    for (const status of withRate) {
+      assert.equal(
+        status.data?.runnerTokensPerS,
+        51.2,
+        "runner rate must be the harness-reported value"
+      );
+      assert.equal(status.data?.runnerBusy, true);
+    }
+  } finally {
+    delete process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS;
+    fetch.mock.restore();
+  }
+});
+
 test("durable-task registry backs the browser re-attach channel", async () => {
   // D1/D3: while a delegation runs, GET /api/tasks/progress reads the
   // process-level registry so a refreshed page can re-attach. The entry

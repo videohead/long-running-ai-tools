@@ -116,6 +116,51 @@ class AgentFrameworkClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(classification.outcome_ambiguous)
         self.assertIn("No plan was created", classification.summary)
 
+    async def test_execute_classifies_liveness_stall_as_non_retryable_timeout(self) -> None:
+        client = AgentFrameworkClient(poll_interval_seconds=0)
+        responses = iter(
+            [
+                {"task_id": "maf-stall"},
+                {
+                    "error": (
+                        "step 1 failed: TIMEOUT: step 1 made no tool progress "
+                        "for 180s and was stopped by the liveness budget (the "
+                        "absolute step budget is 600s). This is a timeout, NOT "
+                        "a service outage or a filesystem problem."
+                    ),
+                    "finish_reason": "step_failed",
+                    "last_event": "step 1 failed",
+                    "status": "failed",
+                    "total_steps": 3,
+                },
+            ]
+        )
+
+        async def request(method, path, payload=None, subject_id=None):
+            return next(responses)
+
+        client._request = request
+        with self.assertRaises(AgentFrameworkTaskError) as caught:
+            await client.execute(
+                SmokeTaskInput(
+                    request_id="run-stall",
+                    message="Perform durable work",
+                    workflow="agent_v1",
+                    session_id="session-stall",
+                    subject_id="user-1",
+                )
+            )
+
+        classification = caught.exception.failure_classification
+        self.assertEqual(classification.code, "agent_framework.step_stalled")
+        self.assertEqual(classification.category, "timeout")
+        self.assertFalse(classification.retryable)
+        self.assertFalse(classification.outcome_ambiguous)
+        self.assertIn("narrower scope", classification.summary)
+        # The chatbot presents retry guidance from the classification, so the
+        # summary must not imply the request is safe to retry as-is.
+        self.assertNotIn("Safe to retry", classification.summary)
+
 
 if __name__ == "__main__":
     unittest.main()

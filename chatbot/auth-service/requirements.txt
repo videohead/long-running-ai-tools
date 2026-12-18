@@ -2,7 +2,7 @@ fastapi
 uvicorn[standard]
 asyncpg
 pydantic[dotenv]
-python-jwt[crypto]
+pyjwt
 bcrypt
 python-dotenv
 python-multipart

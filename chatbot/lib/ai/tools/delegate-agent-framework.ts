@@ -205,6 +205,23 @@ const platformTaskSchema = z.object({
   // addition to the tool-call ticker (Option B). Defaults keep older
   // harness instances valid.
   narration: z.array(z.string()).default([]),
+  // Model throughput from LiteLLM (daily-activity + spend-logs), sampled
+  // each harness poll while the task runs. Works for local AND remote models
+  // (supersedes the basalt-only /status probe). The whole key can be absent
+  // or null when LiteLLM is unreachable or has no data for the model -- the
+  // card only renders it when a real tokens_per_s is present. `source` is
+  // "recent" (spend-logs over the last few minutes), "delta" (daily counters
+  // diffed across polls), or "window" (day-to-date aggregate); every inner
+  // field is optional/defaulted so older harness instances and partial
+  // payloads still parse.
+  runner_status: z
+    .object({
+      tokens_per_s: z.number().nullable().optional(),
+      model: z.string().optional(),
+      source: z.enum(["recent", "delta", "window"]).optional(),
+    })
+    .nullable()
+    .optional(),
   token_usage: z.record(z.string(), z.number()).default({}),
   model_calls: z.number().default(0),
 });
@@ -276,6 +293,13 @@ type AgentFrameworkProgressUpdate = {
   // there), so it stays undefined and the UI only shows the silence hint when
   // a real value is present.
   silentSinceS?: number;
+  // Live decode rate from the local model runner (Basalt /status). When the
+  // runner is actively generating, the UI shows this instead of (or next
+  // to) the silence hint so a slow-but-healthy generation is not mistaken
+  // for a stall. Optional: remote models and the direct /chat path have no
+  // equivalent rate.
+  runnerTokensPerS?: number;
+  runnerBusy?: boolean;
 };
 
 // A live per-tick heartbeat: elapsed seconds since the delegation started.
@@ -391,6 +415,12 @@ export type DurableTaskSnapshot = {
   message?: string;
   modelCalls?: number;
   narration?: string[];
+  // Live decode rate from the local model runner (Basalt /status): the
+  // card shows "generating at N tok/s" while the runner is busy, so a
+  // long quiet stretch can be read as healthy generation rather than a
+  // hang. Undefined for remote models or unreachable runners.
+  runnerTokensPerS?: number;
+  runnerBusy?: boolean;
   silentSinceS?: number;
   status?: string;
   taskId?: string;
@@ -487,6 +517,8 @@ export function recordDurableTaskMetrics(
   metrics: {
     modelCalls?: number;
     narration?: string[];
+    runnerBusy?: boolean;
+    runnerTokensPerS?: number;
     tokensUsed?: number;
     toolActivity?: ToolActivityEntry[];
   }
@@ -499,6 +531,8 @@ export function recordDurableTaskMetrics(
     ...entry.snapshot,
     modelCalls: metrics.modelCalls,
     narration: metrics.narration,
+    runnerBusy: metrics.runnerBusy,
+    runnerTokensPerS: metrics.runnerTokensPerS,
     tokensUsed: metrics.tokensUsed,
     toolActivity: metrics.toolActivity,
   };
@@ -894,6 +928,18 @@ export async function callAgentFrameworkPlatformTask(
       message,
       modelCalls: state.model_calls,
       narration: state.narration,
+      // Live model throughput (LiteLLM): the card uses this to distinguish
+      // "the model is generating (slowly) right now" from "nothing has
+      // happened for a while" during long single steps. Any positive rate
+      // counts as active generation.
+      runnerTokensPerS:
+        typeof state.runner_status?.tokens_per_s === "number" &&
+        state.runner_status.tokens_per_s > 0
+          ? state.runner_status.tokens_per_s
+          : undefined,
+      runnerBusy:
+        typeof state.runner_status?.tokens_per_s === "number" &&
+        state.runner_status.tokens_per_s > 0,
       silentSinceS: Math.round((Date.now() - lastChangeAtMs) / 1000),
       tokensUsed: state.token_usage.total_token_count ?? 0,
       toolActivity: state.tool_activity,
@@ -1178,6 +1224,8 @@ export function createAgentFrameworkTool(
             recordDurableTaskMetrics(sessionId, {
               modelCalls: update.modelCalls,
               narration: update.narration,
+              runnerBusy: update.runnerBusy,
+              runnerTokensPerS: update.runnerTokensPerS,
               tokensUsed: update.tokensUsed,
               toolActivity: update.toolActivity,
             });
@@ -1194,6 +1242,8 @@ export function createAgentFrameworkTool(
                 modelName: progress.modelName,
                 narration: update.narration,
                 phase: "thinking",
+                runnerBusy: update.runnerBusy,
+                runnerTokensPerS: update.runnerTokensPerS,
                 silentSinceS: update.silentSinceS,
                 tokensUsed: update.tokensUsed,
                 toolActivity: update.toolActivity,

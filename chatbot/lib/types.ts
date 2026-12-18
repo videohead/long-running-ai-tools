@@ -51,6 +51,12 @@ export type WaitingStatusData = {
   // of leaving it visually identical to a hang. Absent for plain-chat waiting
   // status and for the direct /chat path, which cannot measure it.
   silentSinceS?: number;
+  // Live decode rate from the local model runner (Basalt /status): set while
+  // the runner is actively generating, so a long quiet stretch reads as
+  // "model is generating at N tok/s" instead of a suspected stall. Absent
+  // for remote models, idle runners, and the direct /chat path.
+  runnerTokensPerS?: number;
+  runnerBusy?: boolean;
   // Identity of the specific delegation this status belongs to (its tool-call
   // id). Without it, concurrent delegations overwrite one shared global slot
   // and several running agents render as a single changing line. Plain-chat

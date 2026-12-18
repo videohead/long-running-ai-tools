@@ -544,7 +544,16 @@ const PurePreviewMessage = ({
       // ("a summary of each step and witness the progression").
       const timelineEntries = liveStatus?.history ?? [];
       const silentSinceS = liveStatus?.silentSinceS;
+      // Live runner decode rate (local Basalt /status): while the runner is
+      // actively generating, a long quiet stretch is healthy generation, not
+      // a suspected stall -- show the rate instead of the silence hint.
+      const runnerTokensPerS = liveStatus?.runnerTokensPerS;
+      const runnerGenerating =
+        liveStatus?.runnerBusy === true &&
+        typeof runnerTokensPerS === "number" &&
+        runnerTokensPerS > 0;
       const showSilenceHint =
+        !runnerGenerating &&
         typeof silentSinceS === "number" &&
         silentSinceS >= SILENCE_HINT_THRESHOLD_S;
       const stepCaption =
@@ -615,6 +624,18 @@ const PurePreviewMessage = ({
                   </span>
                 </div>
               ) : null}
+              {runnerGenerating ? (
+                <div
+                  className="ml-5 flex items-center gap-1.5 text-xs text-muted-foreground/70"
+                  data-testid="agent-framework-runner-rate"
+                >
+                  <ActivityIcon className="size-3 shrink-0 animate-pulse" />
+                  <span>
+                    Model is generating &mdash;{" "}
+                    {runnerTokensPerS.toFixed(0)} tok/s.
+                  </span>
+                </div>
+              ) : null}
             </div>
           );
         }
@@ -658,6 +679,18 @@ const PurePreviewMessage = ({
                   Still working &mdash; no new output for{" "}
                   <LiveCounter serverSeconds={silentSinceS ?? 0} />. Long
                   tool calls and model thinking can be quiet.
+                </span>
+              </div>
+            ) : null}
+            {runnerGenerating ? (
+              <div
+                className="ml-5 flex items-center gap-1.5 text-xs text-muted-foreground/70"
+                data-testid="agent-framework-runner-rate"
+              >
+                <ActivityIcon className="size-3 shrink-0 animate-pulse" />
+                <span>
+                  Model is generating &mdash;{" "}
+                  {runnerTokensPerS.toFixed(0)} tok/s.
                 </span>
               </div>
             ) : null}

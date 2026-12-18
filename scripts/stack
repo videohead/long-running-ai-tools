@@ -22,6 +22,12 @@ task_platform() {
     --env-file /opt/core-services/task-platform/.env.local \
     "$@"
 }
+agent_api_edge() {
+  docker compose \
+    -p agent-api-edge \
+    -f /opt/core-services/agent-api-edge/docker-compose.yml \
+    "$@"
+}
 
 start_stack() {
   /opt/core-services/hatchet-control/scripts/init-env.sh
@@ -51,10 +57,12 @@ start_stack() {
   chatbot up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 auth-postgres
   chatbot up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 auth-fastapi
   chatbot up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 web
+  agent_api_edge up -d --no-deps --build --wait --wait-timeout 120
 }
 
 stop_stack() {
   failed=0
+  agent_api_edge stop agent-api-edge || failed=1
   chatbot stop web || failed=1
   chatbot stop auth-fastapi || failed=1
   chatbot stop auth-postgres || failed=1
@@ -75,7 +83,8 @@ stop_stack() {
   fi
 }
 
-status_stack() {
+stagent_api_edge ps --all
+  atus_stack() {
   chatbot ps --all
   agent_framework ps --all
   browser_mcp ps --all
@@ -105,6 +114,7 @@ doctor_stack() {
   check "Session store" "http://127.0.0.1:8012/health"
   check "Task Gateway" "http://127.0.0.1:8020/health"
   check "Browser MCP" "http://127.0.0.1:8010/health"
+  check "Agent API edge" "http://127.0.0.1:8030/health"
   check "Agent Framework MCP" "http://127.0.0.1:8642/health"
   if ! curl -fsS --max-time 15 --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:8001/policy >/dev/null; then
     echo "Ubuntu MCP policy: failed (http://127.0.0.1:8001/policy)" >&2

@@ -124,6 +124,196 @@ def apply_function_invocation_budget(client: OpenAIChatCompletionClient) -> Open
     return client
 
 
+# ---------------------------------------------------------------------------
+# Truncated tool-call argument repair
+# ---------------------------------------------------------------------------
+# A local model whose output hits the token cap *inside* a tool call emits
+# partial arguments (e.g. `{"file_path": "...", "content": "# Doc\n\n...` cut
+# off mid-string). The client passes a non-mapping ``arguments`` string through
+# verbatim, and OpenAI-compatible servers that re-parse historical tool calls
+# (the basalt runner does, to feed its chat template) reject the whole request
+# with a 400 whose text is the raw JSON error -- e.g. "Unterminated string
+# starting at: line 1 column 85 (char 84)", which names a position in the
+# ASSISTANT'S OWN historical arguments, not in anything the caller sent. The
+# task then fails at a later step because one truncated call from an earlier
+# step replays in every subsequent request.
+#
+# Sanitize at serialization time: any assistant tool call whose string
+# arguments are not valid JSON gets a valid-JSON stand-in that preserves the
+# call id and tool name, so the request stays parseable and the model can see
+# the call was incomplete and retry it. The tool never executes (the call was
+# never legitimately complete), and the harness's own step history is
+# untouched -- only the outgoing request is repaired.
+_TRUNCATED_ARGS_MARKER = "[truncated by output token limit]"
+
+
+def _is_complete_json_arguments(arguments: Any) -> bool:
+    """True when ``arguments`` is a non-string value or valid JSON.
+
+    Non-strings (mappings) are what the client serializes with ``json.dumps``
+    itself and are always safe; strings must parse as JSON objects.
+    """
+    if not isinstance(arguments, str):
+        return True
+    try:
+        json.loads(arguments)
+    except ValueError:
+        return False
+    return True
+
+
+def sanitize_truncated_tool_calls(messages: Any) -> int:
+    """Repair truncated tool-call arguments in outgoing messages, in place.
+
+    ``messages`` is the list of OpenAI-shaped dicts produced by the client's
+    message preparation (per-message ``message_preparer`` hook). For every
+    assistant ``tool_calls`` entry whose ``function.arguments`` string is not
+    valid JSON, replace it with a minimal valid JSON object noting the
+    truncation. Returns the number of repaired calls.
+    """
+    repaired = 0
+    for message in messages or []:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            function = call.get("function")
+            if not isinstance(function, dict):
+                continue
+            name = str(function.get("name") or "unknown")
+            args = function.get("arguments")
+            if _is_complete_json_arguments(args):
+                continue
+            function["arguments"] = json.dumps(
+                {
+                    "_truncated": True,
+                    "_note": (
+                        f"Arguments for tool '{name}' were cut off by the output "
+                        f"token limit mid-generation and are not usable. Re-issue "
+                        "this tool call with smaller output, or split the work "
+                        "into multiple calls."
+                    ),
+                }
+            )
+            repaired += 1
+    return repaired
+
+
+def _prepared_dict_has_genuine_user_message(message: Any) -> bool:
+    """True when a prepared OpenAI dict is a user turn that is real input.
+
+    Tool results the harness re-injects as user-role messages wrapped in
+    ``<tool_response>...</tool_response>`` do NOT count: chat templates that
+    scan for the last genuine user query (the Qwen4 basalt runner) reject a
+    conversation whose only user turns are those, with a 400 "No user query
+    found in messages.". Mirrors context_manager._is_genuine_user_message but
+    operates on the serialized OpenAI dict shape.
+    """
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return False
+    content = message.get("content")
+    if isinstance(content, list):
+        content = " ".join(
+            str(part.get("text", "") if isinstance(part, dict) else part)
+            for part in content
+        )
+    text = str(content or "").strip()
+    return not (text.startswith("<tool_response>") and text.endswith("</tool_response>"))
+
+
+def _with_continuation_user_dict(messages: list[Any]) -> list[Any]:
+    """Append a minimal genuine user turn so the request stays template-valid.
+
+    Last resort for the same constraint as
+    context_manager._with_continuation_user_message, expressed in the
+    prepared OpenAI dict shape: the tool results above still carry the real
+    context; this turn just tells the model to continue from them.
+    """
+    return [
+        *messages,
+        {
+            "role": "user",
+            "content": (
+                "Continue from the tool results above: complete the current "
+                "step using the information already gathered."
+            ),
+        },
+    ]
+
+
+def apply_truncated_tool_call_repair(client: OpenAIChatCompletionClient) -> OpenAIChatCompletionClient:
+    """Attach the truncated-tool-call sanitizer to ``client`` and return it.
+
+    Installed via the per-message ``message_preparer`` hook at the single
+    client-construction chokepoint, so every agent in the service benefits.
+    The hook sees each framework ``Message`` plus its prepared OpenAI dicts;
+    repairs are applied to the prepared dicts and a warning is logged with the
+    tool name so the underlying truncation is visible in traces.
+    """
+    previous = client.message_preparer
+
+    def _message_preparer(message: Any, prepared: Any) -> Any:
+        prepared = list(prepared)
+        truncated_names = [
+            str(call.get("function", {}).get("name") or "?")
+            for item in prepared
+            if isinstance(item, dict)
+            for call in item.get("tool_calls") or []
+            if isinstance(call, dict)
+            and isinstance(call.get("function"), dict)
+            and not _is_complete_json_arguments(call["function"].get("arguments"))
+        ]
+        repaired = sanitize_truncated_tool_calls(prepared)
+        if repaired:
+            logger.warning(
+                "repaired %d truncated tool-call argument(s) before sending "
+                "(model output hit the token limit mid tool call); tools: %s",
+                repaired,
+                ", ".join(truncated_names) or "unknown",
+            )
+        if previous is not None:
+            return previous(message, prepared)
+        return prepared
+
+    client.message_preparer = _message_preparer
+    return client
+
+
+def apply_user_query_guard(client: OpenAIChatCompletionClient) -> OpenAIChatCompletionClient:
+    """Guarantee every outgoing request carries a genuine user turn.
+
+    The compaction guard in context_manager.compact_chat_context keeps user
+    turns alive, but that is only one of several paths a message list takes
+    before serialization (session replay, instruction prepending, future
+    edits). Chat templates that require a user query -- the Qwen4 basalt
+    runner raises "No user query found in messages." otherwise -- then fail
+    the WHOLE step with a 400 (observed live after "Compaction applied" on a
+    long tool-heavy run). This patches the per-REQUEST aggregate prep
+    (``_prepare_messages_for_openai``, the single place the full OpenAI
+    message list is built) as a last-line defense: if no user dict is a
+    genuine query, append a continuation user turn and log it, so the model
+    continues from the tool results instead of the run dying.
+    """
+    original = client._prepare_messages_for_openai
+
+    def _prepare_messages_with_user_guard(*args: Any, **kwargs: Any) -> Any:
+        prepared = original(*args, **kwargs)
+        if not isinstance(prepared, list):
+            return prepared
+        if any(_prepared_dict_has_genuine_user_message(message) for message in prepared):
+            return prepared
+        logger.warning(
+            "outgoing request had no genuine user message (only tool "
+            "responses); appending a continuation user turn to keep the "
+            "request valid for chat templates that require one"
+        )
+        return _with_continuation_user_dict(list(prepared))
+
+    client._prepare_messages_for_openai = _prepare_messages_with_user_guard
+    return client
+
+
 def stop_on_invocation_limit(inner: Any) -> Any:
     """Wrap a ``should_continue`` predicate so it stops on inner-budget exhaustion.
 

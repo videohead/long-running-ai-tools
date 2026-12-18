@@ -113,6 +113,15 @@ class PlatformTaskState:
     # instead of a static step title for minutes. Empty on older persisted
     # states and while no step is running.
     narration: list[str] = field(default_factory=list)
+    # Model throughput sampled from LiteLLM's daily-activity API while the
+    # gateway reports queued/running: {"tokens_per_s": float|None,
+    # "model": str, "source": "delta"|"window"}. The delta source is the
+    # rate over the recent poll window (reflects current activity); window
+    # is the day-to-date aggregate fallback. None when LiteLLM is
+    # unreachable or has no data for the model, so the chatbot card can show
+    # a real tok/s instead of only a silence hint. Works for local AND
+    # remote models (supersedes the basalt-only /status probe).
+    runner_status: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -255,6 +264,156 @@ class TaskGatewayClient:
         return response.json()
 
 
+class LiteLLMActivityClient:
+    """Reads per-model token throughput from LiteLLM's daily-activity API.
+
+    ``GET /user/daily/activity?start_date=...&end_date=...&model=<model>``
+    returns day-to-date aggregates: ``completion_tokens``,
+    ``total_response_time_ms``, and ``timed_requests``. Dividing completion
+    tokens by the timed window gives a real aggregate throughput (tokens per
+    second) that works for EVERY model routed through LiteLLM -- local
+    basalt, TensorFold, and remote providers alike -- superseding the
+    basalt-only ``/status`` probe this replaces.
+
+    The API is a post-hoc aggregate (it updates when a request completes),
+    not a live gauge. To reflect *recent* activity rather than the whole
+    day, callers sample it on each poll and diff against the previous
+    sample (see PlatformTaskCoordinator._sample_model_throughput): the delta
+    over the poll window is the meaningful "what is happening now" rate,
+    falling back to the window aggregate when no request completed in the
+    delta window.
+
+    Best-effort by contract: any non-200, unparseable, or unreachable
+    response yields None and the poll proceeds without a rate.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        *,
+        timeout_seconds: float = 3.0,
+    ) -> None:
+        # Accept a full OpenAI-style ".../v1" base or a bare host URL;
+        # /user/daily/activity lives at the proxy root.
+        self.base_url = base_url.rstrip("/").removesuffix("/v1").rstrip("/")
+        self.api_key = api_key
+        self.timeout = timeout_seconds
+
+    @staticmethod
+    def _today() -> str:
+        from datetime import UTC, datetime
+
+        return datetime.now(UTC).date().isoformat()
+
+    async def fetch(self, model: str) -> dict[str, Any] | None:
+        """Return this model's day-to-date activity aggregates, or None."""
+        if not model:
+            return None
+        day = self._today()
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.get(
+                    f"{self.base_url}/user/daily/activity",
+                    params={
+                        "start_date": day,
+                        "end_date": day,
+                        "model": model,
+                    },
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                )
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError):
+            return None
+        results = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(results, list) or not results:
+            return None
+        metrics = results[0].get("metrics")
+        return metrics if isinstance(metrics, dict) else None
+
+    async def fetch_recent_rate(
+        self, model: str, *, window_seconds: int = 300
+    ) -> float | None:
+        """Tokens/sec over the last ``window_seconds`` for ``model``.
+
+        Uses ``GET /spend/logs/v2`` (per-request logs, filterable by a tight
+        start/end window and model) rather than the day-to-date daily
+        aggregate: this reflects what the model did RECENTLY regardless of
+        poll timing, which is exactly the "is it generating right now" signal
+        the stall hint needs. Sums completion_tokens across the window's rows
+        and divides by the window's wall-clock duration.
+
+        Returns None when there are no logged requests in the window (the
+        model was idle, or LiteLLM is unreachable) so the caller can fall
+        back to the daily aggregate.
+        """
+        if not model:
+            return None
+        from datetime import UTC, datetime, timedelta
+
+        now = datetime.now(UTC)
+        start = now - timedelta(seconds=window_seconds)
+        fmt = "%Y-%m-%d %H:%M:%S"
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.get(
+                    f"{self.base_url}/spend/logs/v2",
+                    params={
+                        "start_date": start.strftime(fmt),
+                        "end_date": now.strftime(fmt),
+                        "model": model,
+                        "page": 1,
+                        "page_size": 1000,
+                    },
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                )
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError):
+            return None
+        rows = payload if isinstance(payload, list) else None
+        if rows is None and isinstance(payload, dict):
+            rows = payload.get("data") or payload.get("values")
+        if not isinstance(rows, list) or not rows:
+            return None
+        completion_tokens = 0
+        for row in rows:
+            if isinstance(row, dict):
+                value = row.get("completion_tokens")
+                if isinstance(value, (int, float)):
+                    completion_tokens += value
+        if completion_tokens <= 0:
+            return None
+        # Divide by the ACTUAL span of logged requests, not the full window,
+        # so a burst at the start of a 5-minute window isn't diluted across
+        # the idle tail. Fall back to the window if timestamps are missing.
+        earliest: datetime | None = None
+        latest: datetime | None = None
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for field, bucket in (("startTime", "start"), ("endTime", "end")):
+                raw = row.get(field)
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if bucket == "start":
+                    earliest = moment if earliest is None else min(earliest, moment)
+                else:
+                    latest = moment if latest is None else max(latest, moment)
+        if earliest is not None and latest is not None:
+            span_seconds = (latest - earliest).total_seconds()
+        else:
+            span_seconds = window_seconds
+        if span_seconds <= 0:
+            return None
+        return completion_tokens / span_seconds
+
+
 class PlatformTaskCoordinator:
     def __init__(
         self,
@@ -266,6 +425,8 @@ class PlatformTaskCoordinator:
         trace_fn: Callable[..., None] | None = None,
         task_state_lookup: Callable[[str], Awaitable[Any]] | None = None,
         default_step_seconds: float = 600.0,
+        activity_client: LiteLLMActivityClient | None = None,
+        throughput_observer: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.gateway = gateway
         self.session_store = session_store
@@ -279,6 +440,20 @@ class PlatformTaskCoordinator:
         # (e.g. in unit tests that don't exercise the real task_runner).
         self.task_state_lookup = task_state_lookup
         self.default_step_seconds = default_step_seconds
+        # Optional LiteLLM daily-activity probe for per-model throughput.
+        # None disables rate sampling (e.g. unit tests, or deployments
+        # without a reachable LiteLLM master key).
+        self.activity_client = activity_client
+        # Optional callback(model, sample) invoked with each throughput
+        # sample so app.py can cache the latest per-model rate for the
+        # /diagnostics health screen. Best-effort; never raises into the poll.
+        self.throughput_observer = throughput_observer
+        # Previous activity sample per "model" key, used to compute the
+        # delta over the poll window: {"completion_tokens": int,
+        # "total_response_time_ms": int, "timed_requests": int}. Keyed by
+        # (session_id, model) so concurrent tasks on the same model don't
+        # clobber each other's baseline.
+        self._activity_baseline: dict[tuple[str, str], dict[str, int]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
     async def submit(
@@ -413,6 +588,12 @@ class PlatformTaskCoordinator:
                         authoritative_source="agent_v1",
                     )
 
+            # Terminal state: drop the activity baseline so it doesn't leak
+            # across the coordinator's lifetime (one entry per live session).
+            if state.status in {"failed", "partial", "verified", "cancelled"}:
+                self._activity_baseline.pop((state.session_id, state.model or ""), None)
+                state.runner_status = None
+
             state.updated_at = utc_now()
             session.state[PLATFORM_TASK_STATE_KEY] = state.to_dict()
             await self.session_store.set(session_id, session)
@@ -452,6 +633,10 @@ class PlatformTaskCoordinator:
         # the running step) so the card can show "thinking out loud" progress
         # instead of a static title for minutes.
         state.narration = list(getattr(inner, "narration", []) or [])[-40:]
+        # Sample the local runner's live decode rate while the task runs, so
+        # a long step that looks silent still shows "generating at N tok/s"
+        # (healthy) versus nothing at all (possibly stalled).
+        await self._sample_runner_status(state)
         total_steps = step_status.get("total_steps") or 0
         # BUG FIXED: this previously used `current_step` (the step number the
         # runner is CURRENTLY executing, set the instant that step starts --
@@ -478,6 +663,90 @@ class PlatformTaskCoordinator:
                 else self.default_step_seconds
             )
             state.eta_seconds = round(avg_step_seconds * remaining, 1)
+
+    async def _sample_runner_status(self, state: PlatformTaskState) -> None:
+        """Sample the task model's throughput from LiteLLM into runner_status.
+
+        Source: LiteLLM, which supersedes the basalt-only /status probe --
+        it works for every model routed through the proxy (local basalt,
+        TensorFold, remote providers), not just the one local runner. Three
+        sources, in order of preference:
+
+        1. "recent" -- /spend/logs/v2 over the last few minutes: the true
+           "what is the model doing right now" rate, independent of poll
+           timing. This is the primary signal for stall detection.
+        2. "delta" -- day-to-date daily-activity counters diffed against
+           this (session, model)'s previous sample: recent activity when the
+           spend-log window happens to be empty (e.g. a long tool call just
+           finished and no NEW request has completed yet).
+        3. "window" -- the day-to-date aggregate throughput, as a last
+           resort so the card still shows a meaningful number.
+
+        Best-effort: a missing client, unreachable LiteLLM, or no data for
+        the model leaves runner_status None rather than failing the poll.
+        """
+        state.runner_status = None
+        if self.activity_client is None:
+            return
+        model = state.model or ""
+        if not model:
+            return
+
+        tokens_per_s: float | None = None
+        source = "window"
+
+        # 1. Recent window from per-request spend logs (primary).
+        try:
+            recent = await self.activity_client.fetch_recent_rate(model)
+        except Exception:  # noqa: BLE001 - rate sampling must never fail the poll
+            recent = None
+        if recent is not None and recent > 0:
+            tokens_per_s = recent
+            source = "recent"
+
+        # 2/3. Daily-activity aggregate + poll delta (fallbacks).
+        try:
+            metrics = await self.activity_client.fetch(model)
+        except Exception:  # noqa: BLE001 - rate sampling must never fail the poll
+            metrics = None
+        if metrics and tokens_per_s is None:
+            def _int(value: Any) -> int:
+                return value if isinstance(value, (int, float)) else 0
+
+            completion = _int(metrics.get("completion_tokens"))
+            response_ms = _int(metrics.get("total_response_time_ms"))
+            timed = _int(metrics.get("timed_requests"))
+            baseline_key = (state.session_id, model)
+            baseline = self._activity_baseline.get(baseline_key)
+            self._activity_baseline[baseline_key] = {
+                "completion_tokens": completion,
+                "total_response_time_ms": response_ms,
+                "timed_requests": timed,
+            }
+            # Prefer the delta over the poll window: it reflects what the
+            # model did RECENTLY rather than diluting it across the whole day.
+            if baseline is not None:
+                delta_completion = completion - baseline["completion_tokens"]
+                delta_ms = response_ms - baseline["total_response_time_ms"]
+                if delta_completion > 0 and delta_ms > 0:
+                    tokens_per_s = delta_completion / (delta_ms / 1000.0)
+                    source = "delta"
+            if tokens_per_s is None and timed > 0 and response_ms > 0:
+                # Fallback: day-to-date aggregate throughput for this model.
+                tokens_per_s = completion / (response_ms / 1000.0)
+                source = "window"
+        if tokens_per_s is None or tokens_per_s <= 0:
+            return
+        state.runner_status = {
+            "tokens_per_s": round(tokens_per_s, 1),
+            "model": model,
+            "source": source,
+        }
+        if self.throughput_observer is not None:
+            try:
+                self.throughput_observer(model, dict(state.runner_status))
+            except Exception:  # noqa: BLE001 - observer must never fail the poll
+                pass
 
     async def cancel(self, session_id: str) -> PlatformTaskState:
         """Request cancellation of a running platform task.
@@ -534,10 +803,13 @@ class PlatformTaskCoordinator:
             steps=[
                 PlanStep(
                     step=1,
-                    title="Supervise Agent Framework execution",
+                    title="Submit task to Hatchet queue for Agent Framework execution",
                     detail=(
-                        "Hatchet supervises the durable Microsoft Agent Framework task for "
-                        "the complete user request and projects its final evaluator evidence."
+                        "The request is submitted to the task platform gateway (the Hatchet "
+                        "task queue), where a worker executes it through the Agent Framework "
+                        "(MAF) task runner's step loop until the work completes or fails. "
+                        "This service polls the gateway and reports the run's progress and "
+                        "final evaluator evidence."
                     ),
                     tools=[],
                 )

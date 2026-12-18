@@ -51,6 +51,7 @@ from memory_client import MemoryServiceClient
 from project_profiles import PROJECT_PROFILES, resolve_project_profiles
 from session_store_client import RemoteSessionStore, SessionStoreError
 from platform_tasks import (
+    LiteLLMActivityClient,
     PlatformTaskCoordinator,
     PlatformTaskState,
     TaskGatewayClient,
@@ -65,6 +66,8 @@ from pipeline import (
     HARNESS_MAX_FUNCTION_ITERATIONS,
     INVOCATION_LIMIT_FALLBACK_TEXT,
     apply_function_invocation_budget,
+    apply_truncated_tool_call_repair,
+    apply_user_query_guard,
     build_stage_agent,
     is_invocation_limit_text,
     run_pipeline,
@@ -762,7 +765,17 @@ def build_client(model: str | None = None) -> OpenAIChatCompletionClient:
     # (harness, all three pipeline stages, task runner), so the inner
     # tool-calling budget is pinned exactly once instead of inherited from a
     # library default. See docs/harness-invocation-budget.md.
-    return apply_function_invocation_budget(client)
+    apply_function_invocation_budget(client)
+    # Also repairs truncated tool-call arguments so a token-capped tool call
+    # from an earlier step cannot poison every later request with a 400 from
+    # servers that re-parse historical calls (e.g. the basalt runner).
+    apply_truncated_tool_call_repair(client)
+    # Last-line defense against the basalt runner's "No user query found in
+    # messages." 400: any outgoing request whose only user turns are
+    # <tool_response> blocks gets a continuation user turn appended. The
+    # compaction guard covers the live-context path; this covers every other
+    # route to serialization.
+    return apply_user_query_guard(client)
 
 
 def build_agent(
@@ -1507,6 +1520,10 @@ async def diagnostics() -> dict[str, Any]:
         "mcp_runtime": mcp_runtime,
         "active_runs": len(active_sessions),
         "recent_issues": recent_issues,
+        # Latest per-model generation rates captured while platform tasks
+        # polled LiteLLM (daily-activity / spend-logs). Empty until a
+        # platform task has run; "source" is recent|delta|window.
+        "model_throughput": _model_throughput,
         "alerting": {
             "webhook_configured": bool(ALERT_WEBHOOK_URL),
             "threshold_s": RUN_ALERT_THRESHOLD_SECONDS,
@@ -1700,11 +1717,35 @@ class PlatformTaskResponse(BaseModel):
     # only internal): lets the chatbot card show token/call metrics.
     token_usage: dict[str, int] = Field(default_factory=dict)
     model_calls: int = 0
+    # Model throughput from LiteLLM's daily-activity API, sampled each poll
+    # while the task runs: {"tokens_per_s": float, "model": str,
+    # "source": "delta"|"window"}. Works for local AND remote models
+    # (supersedes the basalt-only /status probe). None when LiteLLM is
+    # unreachable or has no data for the model, so consumers must treat the
+    # field as optional.
+    runner_status: dict[str, Any] | None = None
     created_at: str
     updated_at: str
 
 
 _platform_coordinators: dict[str, PlatformTaskCoordinator] = {}
+
+# Latest per-model throughput sample captured while platform tasks poll
+# LiteLLM (see PlatformTaskCoordinator._sample_runner_status). Keyed by
+# model; value is the most recent {"tokens_per_s", "model", "source",
+# "sampled_at"} dict. Surfaced on /diagnostics so the health screen shows
+# real generation rates without re-querying LiteLLM on every probe.
+_model_throughput: dict[str, dict[str, Any]] = {}
+
+
+def _record_model_throughput(model: str, sample: dict[str, Any]) -> None:
+    """Cache the latest throughput sample for a model (best-effort)."""
+    if not model:
+        return
+    _model_throughput[model] = {
+        **sample,
+        "sampled_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 def _platform_enabled() -> bool:
@@ -1737,6 +1778,15 @@ def _platform_coordinator(model: str | None = None) -> PlatformTaskCoordinator:
             trace_fn=trace_event,
             task_state_lookup=_load_task_state_async,
             default_step_seconds=TASK_MAX_STEP_SECONDS,
+            activity_client=LiteLLMActivityClient(
+                os.environ.get("LITELLM_BASE_URL", BASE_URL),
+                # Dedicated read-only-admin telemetry key (least privilege,
+                # survives master-key rotation); falls back to the master key
+                # only if the dedicated key is not configured.
+                os.environ.get("LITELLM_TELEMETRY_KEY")
+                or os.environ.get("LITELLM_MASTER_KEY", API_KEY),
+            ),
+            throughput_observer=_record_model_throughput,
         )
     return _platform_coordinators[model_key]
 

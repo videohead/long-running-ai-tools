@@ -14,8 +14,10 @@ not owned by any single service directory.
 |---|---|
 | [long-running-project-work.md](long-running-project-work.md) | Canonical session lifecycle, durability levels, request contract, state ownership, and completion evidence |
 | [new-architecture.md](new-architecture.md) | Current component architecture, session durability model, deployed state, security boundaries, and completion observability |
+| [agent-api-client-contract.md](agent-api-client-contract.md) | The shared HTTP contract for external chat-capable clients (songbrain, brains via controlbrain, VSCode): auth, endpoints, request/event shapes, adapter pattern, and client sequencing |
 | [tool-chain-logging.md](tool-chain-logging.md) | Where each service's logs live, the real log-event names per hop, failure signatures, and how to trace one delegated call end to end |
 | [agent-task-routing.md](agent-task-routing.md) | Direct chat vs MAF routing, Hatchet ownership, the LangGraph boundary, and MCP/REST workflow extension rules |
+| [langgraph-capabilities-and-extension.md](langgraph-capabilities-and-extension.md) | What LangGraph graphs exist today (`normalize_text`, `retrieval_answer`), how AF delegates via `langgraph_submit` without burning tokens, the missing web-search/scrape/STAIR gaps, and the step-by-step checklist for authoring a new graph |
 | [structured-task-cookbook.md](structured-task-cookbook.md) | Copy-paste project tags, durable requests, Task Gateway JSON, LangGraph calls, inspection commands, and graph authoring checklist |
 | [project-context-memory.md](project-context-memory.md) | Deterministic project profiles, durable task context, scoped pgvector memory, freshness/purge policy, and trace fields |
 | [dependencies.md](dependencies.md) | Service dependency graph, startup order, and container states across the stack |

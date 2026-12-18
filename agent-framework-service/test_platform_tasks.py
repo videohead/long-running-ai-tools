@@ -114,7 +114,7 @@ class PlatformTaskCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.platform_task_id, "platform-1")
         self.assertEqual(state.subject_id, "user-a")
         self.assertEqual(state.model, "model-a")
-        self.assertEqual(state.plan[0]["title"], "Supervise Agent Framework execution")
+        self.assertEqual(state.plan[0]["title"], "Submit task to Hatchet queue for Agent Framework execution")
         self.assertEqual(self.gateway.last_submission["subject_id"], "user-a")
         self.assertEqual(
             self.gateway.last_submission["session_id"],
@@ -229,6 +229,142 @@ class PlatformTaskCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(state.model_calls, 2)
 
+    async def test_poll_samples_model_throughput_from_litellm(self):
+        # The card distinguishes "generating slowly but healthily" from
+        # "actually stalled" by mirroring the task model's throughput from
+        # LiteLLM's daily-activity API. The first poll establishes the
+        # day-to-date baseline (window source); a later poll with grew
+        # counters reports the recent delta rate; an unreachable LiteLLM
+        # yields None rather than failing the poll.
+        async def lookup(session_id):
+            return SimpleNamespace(
+                step_status=lambda: {
+                    "current_step": 1,
+                    "total_steps": 1,
+                    "steps": [],
+                    "completed": 0,
+                    "failed": 0,
+                },
+                progress_pct=10,
+                history=["[5s] executing step 1"],
+                token_usage={},
+                model_calls=1,
+                tool_activity=[],
+            )
+
+        class FakeActivity:
+            # fetch_recent_rate returns None (no spend-log rows in the window)
+            # so the daily-aggregate fallback path is exercised. Each fetch
+            # returns the model's day-to-date metrics. The second sample adds
+            # 1000 completion tokens over 20000 ms => 50 tok/s delta; the
+            # third is unreachable (None).
+            def __init__(self):
+                self.samples = [
+                    {"completion_tokens": 5000, "total_response_time_ms": 100000, "timed_requests": 10},
+                    {"completion_tokens": 6000, "total_response_time_ms": 120000, "timed_requests": 12},
+                    None,
+                ]
+
+            async def fetch(self, model):
+                return self.samples.pop(0) if self.samples else None
+
+            async def fetch_recent_rate(self, model, *, window_seconds=300):
+                return None
+
+        activity = FakeActivity()
+        coordinator = PlatformTaskCoordinator(
+            gateway=self.gateway,
+            session_store=self.store,
+            planner_agent=self.planner,
+            evaluator_agent=self.evaluator,
+            task_state_lookup=lookup,
+            activity_client=activity,
+        )
+        await coordinator.submit(
+            message="Perform durable work",
+            subject_id="user-a",
+            session_id="session-a",
+            correlation_id="run-1",
+            model="model-a",
+        )
+
+        # First poll: no baseline yet -> day-to-date aggregate (window).
+        # 5000 completion / 100s = 50 tok/s.
+        state = await coordinator.poll("session-a")
+        self.assertEqual(state.runner_status["source"], "window")
+        self.assertEqual(state.runner_status["tokens_per_s"], 50.0)
+        self.assertEqual(state.runner_status["model"], "model-a")
+
+        # Second poll: delta over the window. +1000 tokens / +20s = 50 tok/s.
+        state = await coordinator.poll("session-a")
+        self.assertEqual(state.runner_status["source"], "delta")
+        self.assertEqual(state.runner_status["tokens_per_s"], 50.0)
+
+        # Unreachable LiteLLM: poll still succeeds, rate is None.
+        state = await coordinator.poll("session-a")
+        self.assertIsNone(state.runner_status)
+
+    async def test_poll_prefers_recent_spend_log_rate_over_daily(self):
+        # When /spend/logs/v2 has rows in the recent window, that rate is the
+        # primary "what is happening now" signal and wins over the daily
+        # aggregate, regardless of what the daily counters say.
+        async def lookup(session_id):
+            return SimpleNamespace(
+                step_status=lambda: {
+                    "current_step": 1,
+                    "total_steps": 1,
+                    "steps": [],
+                    "completed": 0,
+                    "failed": 0,
+                },
+                progress_pct=10,
+                history=["[5s] executing step 1"],
+                token_usage={},
+                model_calls=1,
+                tool_activity=[],
+            )
+
+        class FakeActivity:
+            async def fetch(self, model):
+                # Daily aggregate would say 10 tok/s -- must NOT be used.
+                return {
+                    "completion_tokens": 1000,
+                    "total_response_time_ms": 100000,
+                    "timed_requests": 5,
+                }
+
+            async def fetch_recent_rate(self, model, *, window_seconds=300):
+                # Spend logs say 80 tok/s over the recent window -- wins.
+                return 80.0
+
+        coordinator = PlatformTaskCoordinator(
+            gateway=self.gateway,
+            session_store=self.store,
+            planner_agent=self.planner,
+            evaluator_agent=self.evaluator,
+            task_state_lookup=lookup,
+            activity_client=FakeActivity(),
+        )
+        await coordinator.submit(
+            message="Perform durable work",
+            subject_id="user-a",
+            session_id="session-a",
+            correlation_id="run-1",
+            model="model-a",
+        )
+
+        state = await coordinator.poll("session-a")
+        self.assertEqual(state.runner_status["source"], "recent")
+        self.assertEqual(state.runner_status["tokens_per_s"], 80.0)
+
+    async def test_activity_client_strips_v1_suffix_and_filters_by_model(self):
+        from platform_tasks import LiteLLMActivityClient
+
+        client = LiteLLMActivityClient("http://127.0.0.1:4200/v1", "test-key")
+        self.assertEqual(client.base_url, "http://127.0.0.1:4200")
+        # No model -> no request, None (never hits LiteLLM for an empty model).
+        self.assertIsNone(await client.fetch(""))
+
     async def test_cancel_projects_cancelled_and_calls_gateway(self):
         # The user-facing "stop" control: cancel must call the gateway and
         # project the state to "cancelled" immediately, so the chatbot's poll
@@ -298,7 +434,7 @@ class PlatformTaskCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         state = await self.submit()
 
         self.assertEqual(len(state.plan), 1)
-        self.assertEqual(state.plan[0]["title"], "Supervise Agent Framework execution")
+        self.assertEqual(state.plan[0]["title"], "Submit task to Hatchet queue for Agent Framework execution")
         self.assertEqual(state.plan[0]["tools"], [])
         self.assertEqual(self.planner.calls, 0)
 
@@ -312,7 +448,7 @@ class PlatformTaskCoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.gateway.submissions, 1)
         self.assertEqual(len(state.plan), 1)
-        self.assertEqual(state.plan[0]["title"], "Supervise Agent Framework execution")
+        self.assertEqual(state.plan[0]["title"], "Submit task to Hatchet queue for Agent Framework execution")
         self.assertEqual(state.plan[0]["tools"], [])
 
     def test_verdict_parser_accepts_markdown_emphasis(self):

@@ -179,7 +179,13 @@ function Sidebar({
           data-sidebar="sidebar"
           data-slot="sidebar"
           data-mobile="true"
-          className="inset-x-0 bottom-0 top-auto h-[70dvh] w-full rounded-t-2xl border-t border-border/30 bg-sidebar p-0 text-sidebar-foreground [&>button]:hidden"
+          // The base SheetContent applies `data-[side=bottom]:h-auto`, which
+          // Tailwind sorts AFTER a plain `h-[70dvh]` and therefore wins, so
+          // the sheet grew to fit its content (e.g. 15 history items -> a
+          // 1137px sheet on an 844px viewport) and the top scrolled off-screen
+          // with no scrollbar. Bound the height with `max-h` (not contested by
+          // `h-auto`) and let the inner column scroll instead.
+          className="inset-x-0 bottom-0 top-auto h-[70dvh] max-h-[70dvh] w-full rounded-t-2xl border-t border-border/30 bg-sidebar p-0 text-sidebar-foreground [&>button]:hidden"
           showCloseButton={false}
           side="bottom"
         >

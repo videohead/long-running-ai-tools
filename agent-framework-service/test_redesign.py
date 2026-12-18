@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import unittest
 from dataclasses import replace
@@ -8,6 +9,8 @@ from uuid import uuid4
 
 import httpx
 from agent_framework import AgentSession, BaseChatClient, ChatResponse, Message, TodoItem, TodoProvider
+from agent_framework._types import Content
+from agent_framework.openai import OpenAIChatCompletionClient
 from context_manager import ContextManager, HookRegistry
 from memory_client import MAX_MEMORY_QUERY_CHARS, MemoryServiceClient
 from memory_service import (
@@ -26,10 +29,12 @@ from pipeline import (
     _extract_text_and_tool_results,
     _get_stage_session,
     _save_stage_session,
+    apply_truncated_tool_call_repair,
     build_stage_agent,
     parse_plan,
     run_pipeline,
     run_planner_stage,
+    sanitize_truncated_tool_calls,
 )
 from session_service import METADATA_KEY
 from session_store_client import RemoteSessionStore, SessionStoreError
@@ -792,6 +797,228 @@ class ContextManagerTests(unittest.TestCase):
         self.assertEqual(result.status, "failed")
         self.assertIn("planner", result.error)
         self.assertIn("planner", parent.state["_pipeline_stage_contexts"])
+
+
+class TruncatedToolCallRepairTests(unittest.TestCase):
+    """Regressions for the 400 "Unterminated string starting at ..." failure.
+
+    A local model whose output hits the token cap inside a tool call emits
+    partial arguments. The client passes a non-mapping arguments string
+    through verbatim; servers that re-parse historical tool calls (the
+    basalt runner does, to feed its chat template) reject the WHOLE request
+    with a 400 carrying the raw JSON error, so one truncated call from an
+    earlier step poisons every subsequent request of the run. Observed live
+    2026-12-13 on local/spark-qwen4-35b-a3b-basalt (step 2 write_file call
+    cut off at the 4096-token cap; step 3 died with the replayed 400).
+    """
+
+    @staticmethod
+    def _truncated_message() -> dict:
+        return {
+            "role": "assistant",
+            "content": [],
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        # cut off mid-string, exactly like a length-capped
+                        # generation: unterminated JSON string at char 84
+                        "arguments": '{"file_path":"/opt/x/DOCS.md","content":"# Title\\n\\n> text',
+                    },
+                }
+            ],
+        }
+
+    def test_sanitize_replaces_truncated_arguments_with_valid_json(self):
+        messages = [self._truncated_message()]
+        repaired = sanitize_truncated_tool_calls(messages)
+        self.assertEqual(repaired, 1)
+        args = messages[0]["tool_calls"][0]["function"]["arguments"]
+        parsed = json.loads(args)  # must parse: the 400 source is gone
+        self.assertTrue(parsed["_truncated"])
+        self.assertIn("write_file", parsed["_note"])
+        # tool name and call id survive so the model knows what to retry
+        self.assertEqual(messages[0]["tool_calls"][0]["function"]["name"], "write_file")
+        self.assertEqual(messages[0]["tool_calls"][0]["id"], "call_1")
+
+    def test_sanitize_keeps_valid_arguments_untouched(self):
+        messages = [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {
+                            "name": "fs.read",
+                            "arguments": '{"path": "/opt/x/README.md"}',
+                        },
+                    }
+                ],
+            }
+        ]
+        self.assertEqual(sanitize_truncated_tool_calls(messages), 0)
+        self.assertEqual(
+            messages[0]["tool_calls"][0]["function"]["arguments"],
+            '{"path": "/opt/x/README.md"}',
+        )
+
+    def test_message_preparer_hook_repairs_and_chains(self):
+        client = OpenAIChatCompletionClient(
+            model="test-model", api_key="test", base_url="http://localhost:1/v1"
+        )
+        seen: list[list] = []
+
+        def previous(message, prepared):
+            seen.append(list(prepared))
+            return prepared
+
+        client.message_preparer = previous
+        apply_truncated_tool_call_repair(client)
+
+        assistant = Message(
+            "assistant",
+            [
+                Content(
+                    type="function_call",
+                    call_id="call_1",
+                    name="write_file",
+                    arguments='{"file_path":"/opt/x.md","content":"cut',
+                )
+            ],
+        )
+        prepared = client._build_openai_messages(assistant)
+        result = list(client.message_preparer(assistant, prepared))
+        args = result[0]["tool_calls"][0]["function"]["arguments"]
+        json.loads(args)  # parses cleanly now
+        self.assertTrue(json.loads(args)["_truncated"])
+        # the chained previous hook still ran on the repaired message
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(json.loads(seen[0][0]["tool_calls"][0]["function"]["arguments"])["_truncated"])
+
+    def test_build_client_installs_repair_hook(self):
+        from app import build_client
+
+        client = build_client("local/spark-qwen4-35b-a3b-basalt")
+        self.assertIsNotNone(client.message_preparer)
+
+
+class UserQueryGuardTests(unittest.TestCase):
+    """Regressions for the recurring 400 "No user query found in messages.".
+
+    The basalt runner's embedded chat template rejects any conversation
+    whose only user-role turns are <tool_response> blocks. The compaction
+    guard in context_manager keeps genuine user turns alive, but this was
+    observed live AGAIN on 2026-12-13 right after "Compaction applied" --
+    other routes to serialization (session replay, instruction prepending)
+    can still produce a user-less aggregate. apply_user_query_guard patches
+    the per-request aggregate prep as a last-line defense.
+    """
+
+    @staticmethod
+    def _tool_response_message() -> Message:
+        return Message(
+            "user",
+            ['<tool_response>{"result": "ok"}</tool_response>'],
+        )
+
+    def test_guard_appends_continuation_when_only_tool_responses(self):
+        from pipeline import apply_user_query_guard
+
+        client = OpenAIChatCompletionClient(
+            model="test-model", api_key="test", base_url="http://localhost:1/v1"
+        )
+        original = client._prepare_messages_for_openai
+        apply_user_query_guard(client)
+
+        messages = [
+            Message("system", ["You are a careful assistant."]),
+            Message("assistant", "I will run the tool."),
+            self._tool_response_message(),
+        ]
+        result = client._prepare_messages_for_openai(messages)
+        self.assertEqual(
+            result, original(messages) + [
+                {
+                    "role": "user",
+                    "content": (
+                        "Continue from the tool results above: complete the "
+                        "current step using the information already gathered."
+                    ),
+                }
+            ],
+            "guard must append exactly one continuation user turn",
+        )
+        self.assertEqual(result[-1]["role"], "user")
+        self.assertFalse(result[-1]["content"].startswith("<tool_response>"))
+        # The guard appends to a copy; the caller's list is untouched.
+        self.assertEqual(len(messages), 3)
+
+    def test_guard_leaves_requests_with_genuine_user_turn_untouched(self):
+        from pipeline import apply_user_query_guard
+
+        client = OpenAIChatCompletionClient(
+            model="test-model", api_key="test", base_url="http://localhost:1/v1"
+        )
+        original = client._prepare_messages_for_openai
+        apply_user_query_guard(client)
+
+        messages = [
+            Message("user", "Please normalize these files."),
+            Message("assistant", "On it."),
+            self._tool_response_message(),
+        ]
+        result = client._prepare_messages_for_openai(messages)
+        self.assertEqual(result, original(messages))
+
+    def test_guard_recognizes_multicontent_user_turn_as_genuine(self):
+        from pipeline import _prepared_dict_has_genuine_user_message
+
+        self.assertTrue(
+            _prepared_dict_has_genuine_user_message(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Do the thing."},
+                    ],
+                }
+            )
+        )
+        self.assertFalse(
+            _prepared_dict_has_genuine_user_message(
+                {"role": "user", "content": "<tool_response>x</tool_response>"}
+            )
+        )
+        self.assertFalse(
+            _prepared_dict_has_genuine_user_message({"role": "assistant", "content": "hi"})
+        )
+
+    def test_build_client_installs_user_query_guard(self):
+        from app import build_client
+
+        client = build_client("local/spark-qwen4-35b-a3b-basalt")
+        prepared = client._prepare_messages_for_openai(
+            [Message("user", ["<tool_response>x</tool_response>"])]
+        )
+        self.assertEqual(prepared[-1]["role"], "user")
+        self.assertNotIn("<tool_response>", prepared[-1]["content"])
+        prepared = client._build_openai_messages(
+            Message(
+                "assistant",
+                [
+                    Content(
+                        type="function_call",
+                        call_id="call_9",
+                        name="shell.exec",
+                        arguments='{"command":"echo',
+                    )
+                ],
+            )
+        )
+        repaired = list(client.message_preparer(Message("assistant", []), prepared))
+        json.loads(repaired[0]["tool_calls"][0]["function"]["arguments"])
 
 
 class MemoryVectorTests(unittest.TestCase):

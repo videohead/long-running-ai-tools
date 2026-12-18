@@ -168,9 +168,72 @@ user message. Regression tests:
 and
 `test_compaction_injects_continuation_when_no_user_turn_remains`.
 
+**Second defense (2026-12-13).** The error recurred once AFTER the compaction
+fix was committed — the failure log showed "Compaction applied" immediately
+before the 400, yet the guard had preserved a genuine user turn. Some other
+route to serialization (session replay, instruction prepending, an unusual
+incoming shape) can still produce a user-less aggregate, and per-message
+hooks (`message_preparer`) cannot inspect request shape. `pipeline.py` now
+also has `apply_user_query_guard`, installed at the same `build_client`
+chokepoint: it patches the PER-REQUEST aggregate prep
+(`_prepare_messages_for_openai`) and appends a continuation user turn (with a
+warning log) when no prepared user dict is a genuine query. Regression tests:
+`test_redesign.UserQueryGuardTests`. If the warning
+"outgoing request had no genuine user message" appears in harness logs, the
+run survived via the guard — find which path produced the shape by inspecting
+that step's message history.
+
 **If it recurs.** Check `litellm` logs for the `litellm_call_id` and the
 harness trace for the failing step's message roles. A request whose only user
 turns are `<tool_response>` blocks means compaction (or an unusual incoming
-shape) removed the real prompt again — inspect `compact_chat_context` first.
-Models with permissive templates (no user-query guard) will not surface this;
-the basalt/Qwen4 template does.
+shape) removed the real prompt again — inspect `compact_chat_context` first,
+then confirm whether the guard's warning fired. Models with permissive
+templates (no user-query guard) will not surface this; the basalt/Qwen4
+template does.
+
+## Failure mode: "Unterminated string starting at: line 1 column N" (400)
+
+Observed 2026-12-13 on `local/spark-qwen4-35b-a3b-basalt` during a durable
+run: step 2 failed with
+
+```
+Error code: 400 - litellm.BadRequestError: OpenAIException -
+Unterminated string starting at: line 1 column 85 (char 84)
+```
+
+**Root cause.** NOT a messaging bug in the request the harness sent. Step 2's
+model generation hit the output token cap (basalt engine log: `tg=4096 ...
+end=length` at the exact failure time) *in the middle of a tool call's
+arguments JSON* — a `write_file` call carrying a whole document as its
+`content` argument. The truncated call was recorded as an assistant turn.
+The MAF OpenAI client passes a non-mapping `arguments` string through
+verbatim, so every subsequent request replayed the broken call; the basalt
+runner's frontend re-parses historical `tool_calls` arguments (`json.loads`)
+to feed its chat template and returned the raw Python JSON error as a 400.
+The char/column in the message names a position in the ASSISTANT'S OWN
+historical arguments, not in anything new — which is why the error looks
+like a corrupted request but is a poisoned replay.
+
+**Fix (2026-12-13).** `pipeline.py` gained `sanitize_truncated_tool_calls` +
+`apply_truncated_tool_call_repair`, installed via the client's
+`message_preparer` hook at the single `build_client` chokepoint: any
+assistant tool call whose string arguments are not valid JSON is replaced
+with a valid-JSON stand-in (`{"_truncated": true, "_note": ...}`) naming the
+tool, so the request stays parseable and the model can retry the call with
+smaller output. A warning (`repaired N truncated tool-call argument(s)`) is
+logged per affected message. Regression tests:
+`test_redesign.TruncatedToolCallRepairTests` (4 tests).
+
+**Related, still open.** The truncation itself is a symptom of large
+tool-call payloads vs the output budget (see
+agent-framework-output-truncation notes): a `write_file` step whose content
+exceeds `TASK_MAX_OUTPUT_TOKENS`/`GENERATOR_MAX_OUTPUT_TOKENS` will still
+truncate — the repair just keeps that from killing the whole task. If the
+warning fires repeatedly for the same tool, split the work in the plan or
+raise the output budget.
+
+**If it recurs.** Grep the runner logs for `end=length` at the failure
+timestamp to confirm a length-capped generation, and the harness logs for
+`repaired ... truncated tool-call` to confirm the repair fired. If the 400
+still appears with the repair active, the broken arguments are being
+produced outside the `build_client` client path.

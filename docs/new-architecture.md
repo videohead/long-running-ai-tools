@@ -194,3 +194,46 @@ the concrete log path.
 These are platform design boundaries, not reasons to turn every request into a
 new service. New infrastructure should be tied to a demonstrated failure mode
 or requirement.
+## External callers decision (resolved 2026-12-13)
+
+The previously open question (who may call Agent Framework and the MCP mesh
+beyond the chatbot) is resolved: **Option B, extended.** Agent Framework stays
+private, but a shared "Agent API" edge exposes the agentic capabilities to any
+chat-capable client — chatbot today, VSCode via a helper tool or custom
+extension, and applications such as controlbrain or WorldGraphStudio later —
+with one integration built once instead of per-client MCP configuration.
+
+Decisions:
+
+1. **Plain HTTP, one contract.** External clients submit and poll Agent
+   Framework task endpoints (or a thin edge facade over them). The MCP bridge
+   is explicitly NOT the external surface; it stays an internal, selected-client
+   bridge. No "MCP inside Agent Framework" layering.
+2. **Reuse the chatbot auth layer.** The auth FastAPI service
+   (`auth-fastapi`, :8002) is the identity source for external callers: same
+   JWT (HS256) and the same validate-the-token pattern NextAuth already uses.
+   The chatbot flow is unchanged; external callers obtain tokens from the same
+   service using their existing user accounts. No per-client service accounts
+   or client-credentials flow: the user base is small (a handful of accounts),
+   so a real user login is sufficient identity. The only client-specific
+   signal is a `caller` correlation field supplied by the client (e.g.
+   `vscode`, `controlbrain`) for logging and later rate-limit decisions.
+3. **VSCode is a chat client.** The VSCode experience (helper tool or custom
+   extension) targets only the Agent API and requires no MCP or per-service
+   configuration at the editor.
+4. **Chatbot stays untouched.** The chatbot keeps its current delegation path;
+   nothing in this decision changes chatbot code, routes, or deployment.
+
+Known prerequisites before the edge serves real external traffic (from the
+risks above):
+
+- Independent authentication and authorization on Agent Framework routes;
+  loopback placement is not tenant isolation.
+- Trusted subject/actor identity binding into Task Gateway so actor
+  authorization works for non-chat callers.
+- Browser MCP shared tabs/storage require concurrency and tenant review before
+  multi-client use; consider per-caller isolation or serialization.
+
+Build order: (1) authenticated edge + caller identity in correlation logs,
+(2) VSCode client as the pilot consumer, (3) additional applications reuse the
+same contract with no extra platform configuration.

@@ -1,0 +1,27 @@
+services:
+  agent-api-edge:
+    build:
+      context: .
+    image: local/agent-api-edge:latest
+    container_name: agent-api-edge
+    # Loopback placement is the deployment boundary: this service authenticates
+    # every caller against the chatbot auth service and forwards to Agent
+    # Framework over loopback. Do not publish this port without independent
+    # auth review (see docs/new-architecture.md "External callers decision").
+    network_mode: host
+    environment:
+      AF_BASE_URL: "http://127.0.0.1:8000"
+      AUTH_BASE_URL: "http://127.0.0.1:8002"
+      AGENT_API_EDGE_PORT: "8030"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8030/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: local
+      options:
+        max-file: "5"
+        max-size: "25m"
