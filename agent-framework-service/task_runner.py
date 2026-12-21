@@ -54,10 +54,11 @@ from pipeline import (
     _extract_text,
     _extract_text_and_tool_results,
     _final_tool_error,
+    _tool_result_failed,
 )
 from pipeline import parse_verdict
 from context_manager import context_manager
-from project_profiles import profiles_to_prompt
+from project_profiles import ProjectUnresolved, profiles_to_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -253,6 +254,7 @@ class TaskState:
     working_context: dict[str, Any] = field(default_factory=dict)
     memory_events: list[dict[str, Any]] = field(default_factory=list)
     project_profiles: list[dict[str, Any]] = field(default_factory=list)
+    unresolved_projects: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -295,6 +297,7 @@ class TaskState:
             "working_context": self.working_context,
             "memory_events": self.memory_events[-50:],
             "project_profiles": self.project_profiles,
+            "unresolved_projects": self.unresolved_projects,
         }
 
     @classmethod
@@ -339,6 +342,7 @@ class TaskState:
             working_context=data.get("working_context", {}),
             memory_events=data.get("memory_events", []),
             project_profiles=data.get("project_profiles", []),
+            unresolved_projects=data.get("unresolved_projects", []),
         )
 
     def add_event(self, event: str) -> None:
@@ -452,6 +456,7 @@ class TaskRunner:
         max_output_tokens: int = 2048,
         memory_query_fn: Callable[[TaskState, str, str], Awaitable[dict[str, Any]]] | None = None,
         memory_store_fn: Callable[[TaskState], Awaitable[dict[str, Any] | None]] | None = None,
+        project_preflight_fn: Callable[[TaskState], Awaitable[str | None]] | None = None,
     ) -> None:
         self.task = task_state
         self.planner_agent = planner_agent
@@ -466,6 +471,7 @@ class TaskRunner:
         self.max_output_tokens = max_output_tokens
         self.memory_query_fn = memory_query_fn
         self.memory_store_fn = memory_store_fn
+        self.project_preflight_fn = project_preflight_fn
         self._cancel_event = asyncio.Event()
         self._pause_event = asyncio.Event()
         self._pause_event.set()  # not paused initially
@@ -508,6 +514,17 @@ class TaskRunner:
             start_index = 0
 
         try:
+            if self.project_preflight_fn:
+                while True:
+                    blocker = await self.project_preflight_fn(task)
+                    if not blocker:
+                        break
+                    await self._request_intervention(blocker)
+                    await self._wait_while_paused()
+                    if self._cancel_event.is_set():
+                        task.status = CANCELLED
+                        task.finish_reason = "cancelled"
+                        return
             # Stage 1: Plan (skipped on resume)
             if not task.plan:
                 plan = await self._run_planner()
@@ -543,7 +560,6 @@ class TaskRunner:
                     task.add_event(f"user intervention at step {step.step}")
                     self._trace("user_intervention", step=step.step,
                                 input=task.pending_user_input[:200])
-                    task.pending_user_input = None
                     await self._checkpoint()
 
                 task.current_step = step.step
@@ -553,6 +569,18 @@ class TaskRunner:
                 await self._checkpoint()
 
                 step_result = await self._execute_step(plan, step, i)
+                while step_result.status == PAUSED:
+                    await self._wait_while_paused()
+                    if self._cancel_event.is_set():
+                        task.status = CANCELLED
+                        task.finish_reason = "cancelled"
+                        return
+                    if self.project_preflight_fn:
+                        blocker = await self.project_preflight_fn(task)
+                        if blocker:
+                            await self._request_intervention(blocker)
+                            continue
+                    step_result = await self._execute_step(plan, step, i)
                 task.step_results.append(step_result.to_dict())
 
                 if step_result.status == "failed":
@@ -669,6 +697,14 @@ class TaskRunner:
         """Resume a paused task, optionally with user input."""
         if user_input:
             self.task.pending_user_input = user_input
+            self.task.user_interventions.append({
+                "step": self.task.current_step,
+                "input": user_input,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+        self.task.working_context.pop("intervention", None)
+        self.task.error = None
+        self.task.finish_reason = None
         self._pause_event.set()
         if self.task.status == PAUSED:
             self.task.status = RUNNING
@@ -678,6 +714,14 @@ class TaskRunner:
     # ------------------------------------------------------------------
     # Stage execution
     # ------------------------------------------------------------------
+
+    async def _request_intervention(self, reason: str) -> None:
+        self.pause()
+        self.task.finish_reason = "awaiting_user_input"
+        self.task.error = reason
+        self.task.working_context["intervention"] = reason
+        self.task.add_event(f"Intervention required: {reason}")
+        await self._checkpoint()
 
     def _plan_from_state(self) -> Plan:
         """Rebuild a Plan from task.plan persisted before a pause/restart."""
@@ -771,16 +815,61 @@ class TaskRunner:
         stall_seconds = step_stall_timeout_seconds()
         self._last_tool_activity = time.monotonic()
         self._step_stall_cancel = asyncio.Event()
+        failure_counts: dict[str, int] = {}
+        intervention_reason: str | None = None
 
         def _record_tool_activity(payload: dict[str, Any]) -> None:
             if payload.get("task_id") != task.task_id:
                 return
+            if intervention_reason:
+                raise asyncio.CancelledError()
             self._last_tool_activity = time.monotonic()
 
-        hook_registered = False
-        if stall_seconds > 0:
-            context_manager.hooks.register("before_tool_call", _record_tool_activity)
-            hook_registered = True
+        async def _report_tool_failure(payload: dict[str, Any]) -> None:
+            nonlocal intervention_reason
+            if payload.get("task_id") != task.task_id:
+                return
+            tool = str(payload.get("tool") or "unknown")[:80]
+            raw = payload.get("result")
+            if payload.get("success") is not False and not _tool_result_failed(raw):
+                failure_counts[tool] = 0
+                return
+            detail = payload.get("error")
+            if not detail:
+                items = raw if isinstance(raw, (list, tuple)) else [raw]
+                details = []
+                for item in items:
+                    if not _tool_result_failed(item):
+                        continue
+                    text = item.get("text", item) if isinstance(item, dict) else getattr(item, "text", item)
+                    if isinstance(text, str):
+                        try:
+                            text = json.loads(text)
+                        except ValueError:
+                            pass
+                    if isinstance(text, dict):
+                        text = text.get("message") or text.get("stderr") or text.get("error_type") or "Tool failed"
+                    details.append(str(text))
+                detail = "; ".join(details) or "Tool failed"
+            tool = str(payload.get("tool") or "unknown")[:80]
+            message = f"step {step.step} tool {tool} failed: {str(detail)[:500]}"
+            task.add_event(message)
+            task.narration.append(message)
+            del task.narration[:-40]
+            self._trace("step_tool_failed", step=step.step, tool=tool, error=str(detail)[:500])
+            await self._checkpoint()
+            failure_counts[tool] = failure_counts.get(tool, 0) + 1
+            if failure_counts[tool] >= 2:
+                intervention_reason = (
+                    f"{tool} failed twice without recovery: {str(detail)[:500]}. "
+                    "Provide a corrected project path or instructions to resume this step, or cancel. "
+                    "Earlier operations may already have changed files."
+                )
+                self._step_stall_cancel.set()
+
+        context_manager.hooks.register("after_tool_call", _report_tool_failure)
+        context_manager.hooks.register("before_tool_call", _record_tool_activity)
+        hook_registered = True
 
         async def _stall_watchdog() -> None:
             """Cancel the step's generator run once the stall window passes."""
@@ -882,7 +971,7 @@ class TaskRunner:
 
         try:
             try:
-                if stall_seconds > 0 and self._step_stall_cancel is not None:
+                if self._step_stall_cancel is not None:
                     # Race the generator run against the stall event: whichever
                     # fires first wins. The generator run is wrapped so the
                     # stall cancellation cancels only the inner run, not the
@@ -893,23 +982,28 @@ class TaskRunner:
                     stall_wait = asyncio.create_task(
                         self._step_stall_cancel.wait()
                     )
-                    done, _pending = await asyncio.wait(
-                        {gen_task, stall_wait},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    if stall_wait in done and not gen_task.done():
-                        gen_task.cancel()
-                        try:
-                            await gen_task
-                        except (asyncio.CancelledError, Exception):
-                            pass
-                        raise _StepStalledError(stall_seconds)
-                    stall_wait.cancel()
                     try:
-                        await stall_wait
-                    except (asyncio.CancelledError, Exception):
-                        pass
-                    gen_result = gen_task.result()
+                        done, _pending = await asyncio.wait(
+                            {gen_task, stall_wait},
+                            timeout=self.max_step_seconds,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if not done:
+                            raise asyncio.TimeoutError
+                        if intervention_reason:
+                            result.status = PAUSED
+                            result.error = intervention_reason
+                            await self._request_intervention(intervention_reason)
+                            self._save_stage_session("generator", generator_session)
+                            return result
+                        if stall_wait in done and not gen_task.done():
+                            raise _StepStalledError(stall_seconds)
+                        gen_result = gen_task.result()
+                    finally:
+                        for pending_task in (gen_task, stall_wait):
+                            if not pending_task.done():
+                                pending_task.cancel()
+                        await asyncio.gather(gen_task, stall_wait, return_exceptions=True)
                 else:
                     async with asyncio.timeout(self.max_step_seconds):
                         if use_streaming:
@@ -917,6 +1011,7 @@ class TaskRunner:
                         else:
                             gen_result: AgentResponse = await _run_generator_blocking()
             finally:
+                context_manager.hooks.unregister("after_tool_call", _report_tool_failure)
                 if hook_registered:
                     # Remove this step's hook so repeated steps don't stack
                     # duplicate callbacks on the shared registry.
@@ -1100,7 +1195,15 @@ class TaskRunner:
 
     def _with_context(self, prompt: str, memory_context: str) -> str:
         sections = [prompt]
-        profile_context = profiles_to_prompt(self.task.project_profiles)
+        unresolved = [
+            ProjectUnresolved(
+                token=str(item.get("token", "")),
+                suggestions=tuple(str(s) for s in item.get("suggestions", ())),
+            )
+            for item in self.task.unresolved_projects
+            if item.get("token")
+        ]
+        profile_context = profiles_to_prompt(self.task.project_profiles, unresolved or None)
         if profile_context:
             sections.extend(["", profile_context])
         if memory_context:

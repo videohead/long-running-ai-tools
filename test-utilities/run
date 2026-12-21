@@ -55,8 +55,22 @@ run_agent_framework() {
 run_chatbot() {
   service="$1"
   shift
-  build_suite "$service"
+  prepare_chatbot_dependencies "$service"
   compose run --rm "$service" "$@"
+}
+
+prepare_chatbot_dependencies() {
+  CHATBOT_TEST_DEPS_TAG="deps-$(
+    sha256sum "$root/chatbot/Dockerfile" "$root/chatbot/package.json" \
+      "$root/chatbot/pnpm-lock.yaml" "$root/chatbot/.dockerignore" |
+      sha256sum | cut -d ' ' -f 1
+  )"
+  export CHATBOT_TEST_DEPS_TAG
+  if docker image inspect "local/core-services-chatbot-tests:$CHATBOT_TEST_DEPS_TAG" >/dev/null 2>&1; then
+    printf '%s\n' 'Reusing chatbot test dependencies; mounting current source read-only.'
+  else
+    build_suite "$1"
+  fi
 }
 
 command="${1:-}"
@@ -88,7 +102,8 @@ case "$command" in
     run_chatbot chatbot-unit
     ;;
   build)
-    compose build task-platform agent-framework chatbot-unit chatbot-e2e
+    compose build task-platform agent-framework
+    prepare_chatbot_dependencies chatbot-unit
     ;;
   -h|--help|help|"")
     usage

@@ -77,9 +77,29 @@ services:
     build:
       context: ../chatbot
       dockerfile: Dockerfile
-      target: test
-    image: local/core-services-chatbot-tests:latest
+      target: test-dependencies
+    image: local/core-services-chatbot-tests:${CHATBOT_TEST_DEPS_TAG:-latest}
     entrypoint: ["pnpm", "test:unit"]
+    volumes: &chatbot-source
+      - ../chatbot/app:/app/app:ro
+      - ../chatbot/artifacts:/app/artifacts:ro
+      - ../chatbot/components:/app/components:ro
+      - ../chatbot/config:/app/config:ro
+      - ../chatbot/hooks:/app/hooks:ro
+      - ../chatbot/lib:/app/lib:ro
+      - ../chatbot/public:/app/public:ro
+      - ../chatbot/tests:/app/tests:ro
+      - ../chatbot/package.json:/app/package.json:ro
+      - ../chatbot/tsconfig.json:/app/tsconfig.json:ro
+      - ../chatbot/playwright.config.ts:/app/playwright.config.ts:ro
+      - ../chatbot/next.config.ts:/app/next.config.ts:ro
+      - ../chatbot/next-env.d.ts:/app/next-env.d.ts:ro
+      - ../chatbot/postcss.config.mjs:/app/postcss.config.mjs:ro
+      - ../chatbot/proxy.ts:/app/proxy.ts:ro
+      - ../chatbot/instrumentation.ts:/app/instrumentation.ts:ro
+      - ../chatbot/instrumentation-node.ts:/app/instrumentation-node.ts:ro
+      - ../chatbot/instrumentation-client.ts:/app/instrumentation-client.ts:ro
+      - ../chatbot/model-catalog.json:/app/model-catalog.json:ro
     environment:
       CI: "true"
       NEXT_TELEMETRY_DISABLED: "1"
@@ -95,9 +115,10 @@ services:
     build:
       context: ../chatbot
       dockerfile: Dockerfile
-      target: test
-    image: local/core-services-chatbot-tests:latest
+      target: test-dependencies
+    image: local/core-services-chatbot-tests:${CHATBOT_TEST_DEPS_TAG:-latest}
     entrypoint: ["pnpm", "test"]
+    volumes: *chatbot-source
     environment:
       CI: "true"
       NEXT_TELEMETRY_DISABLED: "1"
@@ -107,5 +128,6 @@ services:
       - /tmp:size=256m,mode=1777
       - /app/test-results:size=256m,mode=1777
       - /app/playwright-report:size=128m,mode=1777
+      - /app/.next:size=512m,mode=1777
     security_opt:
       - no-new-privileges:true

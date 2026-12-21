@@ -16,13 +16,21 @@ Each suite uses the service's pinned dependency source:
 | `task-platform` | Python 3.13 plus `requirements-dev.txt` and production requirements |
 | `agent-framework` | The current `agent-framework-service:latest` image |
 | `langgraph-e2e` | Live Agent Framework tool -> Gateway -> Hatchet -> LangGraph canary |
-| `chatbot-unit` | The chatbot Dockerfile's Playwright `test` stage |
+| `chatbot-unit` | The chatbot Dockerfile's Playwright `test-dependencies` stage |
 | `chatbot-e2e` | The same pinned Playwright stage, using host networking |
 
-Python project source is mounted read-only, so focused tests see current edits
-without rebuilding dependency layers. The chatbot test image is rebuilt because
-its pnpm dependencies and source are installed together in the existing test
-stage.
+Python and chatbot source is mounted read-only, so tests see current edits
+without rebuilding dependency layers. Both chatbot suites share a dependency-only
+image selected by a hash of the Dockerfile, package.json, pnpm-lock.yaml, and
+.dockerignore. The runner builds only when that image is missing or an input
+changes. Source-only edits skip Docker build entirely. Dependencies stay inside
+the image; host node_modules, production .env files, and deployment secrets are
+not mounted. New source directories or root-level runtime configuration files
+must be added to the shared chatbot-source mounts in compose.yaml.
+
+Test results, browser reports, and Next.js build output use disposable tmpfs
+mounts. Continue using ./test-utilities/run for both chatbot suites; there is no
+host pnpm installation or separate test workflow.
 
 The Task Platform suite overlays `.env.hatchet` and `.env.local` with non-secret
 local test values. Unit-test collection never reads deployment token files.

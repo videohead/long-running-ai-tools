@@ -15,7 +15,7 @@ COPY . .
 EXPOSE 3000
 CMD ["pnpm", "dev"]
 
-FROM mcr.microsoft.com/playwright:v1.61.1-noble AS test
+FROM mcr.microsoft.com/playwright:v1.61.1-noble AS test-dependencies
 
 WORKDIR /app
 ENV PNPM_HOME=/pnpm
@@ -23,5 +23,6 @@ ENV PATH=$PNPM_HOME:$PATH
 RUN corepack enable && corepack prepare pnpm@10.32.1 --activate
 COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
+FROM test-dependencies AS test
 COPY . .
 CMD ["pnpm", "test"]

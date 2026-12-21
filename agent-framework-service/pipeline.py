@@ -437,9 +437,22 @@ GENERATOR_CONFIG = StageConfig(
         "- If a tool fails or returns an error object, read its message and suggestion, "
         "correct the path or arguments, and retry once with a different approach. Do not "
         "mark the todo or step complete while its final tool result is still an error.\n"
-        "- File and command tools accept caller-facing /opt/... paths. Never copy a returned "
-        "container-internal /host/opt/... path into another call. For execute_command, pass "
-        "working_dir explicitly and run one executable per call without shell syntax.\n"
+        "- File tools accept caller-facing /opt/... paths. execute_command accepts them too: "
+        "absolute host paths in command arguments are host-mapped automatically, and working_dir "
+        "with relative paths works as well. Paths built inside script source passed via -c are "
+        "NOT translated, so prefer working_dir there. Run one executable per call without shell "
+        "syntax. Paths passed to docker exec belong to the target container.\n"
+        "- If an /opt/... path reports 'No such file or directory', treat the path as wrong, not "
+        "the mount: re-read the user's request and verify with list_directory. Never scan from / "
+        "with find. A non-zero exit marked partial_success still contains valid stdout; use it "
+        "instead of retrying the same command.\n"
+        "- @project tags refer to /opt/dev-projects. Use the registered canonical root first, "
+        "even if the planner guessed /opt/<name>. Verify with list_directory or read_file. "
+        "If the project is unresolved, run execute_command with command "
+        "'find . -maxdepth 1 -mindepth 1 -type d' and working_dir='/opt/dev-projects'. "
+        "Do not recursively search /opt. Report the candidate directories and ask the user to "
+        "confirm an uncertain match before editing. If no match is found or discovery fails, "
+        "report that evidence and ask for the exact directory; do not widen the search.\n"
         "- The command sandbox has no Node toolchain. For Node projects, read the project "
         "instructions. Use docker exec only when the running container includes the development "
         "toolchain. If it is a production-only runtime without Node, run the documented Docker "
@@ -1323,9 +1336,21 @@ def _tool_result_failed(raw: Any) -> bool:
     ``error: True`` payload, non-zero return_code) without requiring the
     full string-parsing there -- enough signal for a progress indicator.
     """
+    if isinstance(raw, (list, tuple)):
+        return any(_tool_result_failed(item) for item in raw)
+    if getattr(raw, "type", None) == "text":
+        return _tool_result_failed(getattr(raw, "text", ""))
     if isinstance(raw, dict):
+        if raw.get("type") == "text":
+            return _tool_result_failed(raw.get("text", ""))
         if raw.get("error") is True:
             return True
+        # A tool that reports partial_success produced usable output and
+        # exited non-zero only because part of its input was unreadable.
+        # Treating that as failure discarded real results and tripped the
+        # repeated-failure pause on work that actually succeeded.
+        if raw.get("partial_success") is True:
+            return False
         return_code = raw.get("return_code")
         return isinstance(return_code, int) and return_code != 0
     text = raw if isinstance(raw, str) else json.dumps(raw, default=str)
@@ -1334,10 +1359,9 @@ def _tool_result_failed(raw: Any) -> bool:
     except (TypeError, ValueError):
         return False
     if isinstance(decoded, dict):
-        if decoded.get("error") is True:
-            return True
-        return_code = decoded.get("return_code")
-        return isinstance(return_code, int) and return_code != 0
+        return _tool_result_failed(decoded)
+    if isinstance(decoded, list):
+        return _tool_result_failed(decoded)
     return False
 
 
@@ -1361,6 +1385,11 @@ def _final_tool_error(result: AgentResponse | None) -> str | None:
                 )
     if final_result is None:
         return None
+    if isinstance(final_result, (list, tuple)):
+        for item in final_result:
+            if _tool_result_failed(item):
+                text = item.get("text", item) if isinstance(item, dict) else getattr(item, "text", item)
+                return str(text)[:500]
     if isinstance(final_result, dict):
         payload = final_result
         text = json.dumps(final_result, default=str)
@@ -1373,6 +1402,8 @@ def _final_tool_error(result: AgentResponse | None) -> str | None:
             payload = {}
     if payload.get("error") is True:
         return str(payload.get("message") or payload.get("error_type") or "Tool failed")[:500]
+    if payload.get("partial_success") is True:
+        return None
     return_code = payload.get("return_code")
     if isinstance(return_code, int) and return_code != 0:
         return str(payload.get("stderr") or f"Command exited with status {return_code}")[:500]

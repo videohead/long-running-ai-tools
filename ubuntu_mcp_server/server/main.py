@@ -152,6 +152,12 @@ class SecurityChecker:
         "/var",       # container var
     )
 
+    # Commands whose path arguments are NOT container paths and must never be
+    # host-mapped: `docker exec` paths belong to the target container, and
+    # `docker run -v` bind-mount sources are resolved by the Docker daemon
+    # against the real host filesystem (not this container's mount namespace).
+    _PATH_PASSTHROUGH_COMMANDS = ("docker",)
+
     def __init__(self, policy: SecurityPolicy):
         self.policy = policy
         self.logger = logging.getLogger(f"{__name__}.security")
@@ -197,6 +203,47 @@ class SecurityChecker:
         if not path.startswith("/"):
             path = "/" + path
         return f"{self.host_root}{path}"
+
+    def map_command_arguments(self, cmd_parts: List[str]) -> List[str]:
+        """Host-map absolute path arguments embedded in a command.
+
+        Every other tool accepts normal host paths like /opt/... because
+        validate_path_access() maps them through HOST_ROOT. execute_command
+        used to map only working_dir, so a path the USER supplied verbatim
+        (e.g. /opt/dev-projects/play-platform) resolved against this
+        container's own empty /opt and came back "No such file or directory"
+        -- which reads as "the project does not exist" and sends the agent
+        hunting with `find /` instead of doing the work.
+
+        Rewriting is deliberately conservative: an argument is mapped only
+        when the literal path is absent AND the host-mapped path exists, so
+        commands that already resolve correctly are never disturbed.
+        """
+        if not self.host_root or len(cmd_parts) < 2:
+            return cmd_parts
+        if os.path.basename(cmd_parts[0]) in self._PATH_PASSTHROUGH_COMMANDS:
+            return cmd_parts
+        return [cmd_parts[0]] + [self._map_argument_path(arg) for arg in cmd_parts[1:]]
+
+    def _map_argument_path(self, arg: str) -> str:
+        """Map one argument if it is an unresolvable host path."""
+        prefix = ""
+        value = arg
+        # Support --flag=/abs/path as well as a bare /abs/path argument.
+        if arg.startswith("-") and "=" in arg:
+            flag, _, candidate_value = arg.partition("=")
+            prefix, value = flag + "=", candidate_value
+        if not value.startswith("/"):
+            return arg
+        if self._is_container_internal(value):
+            return arg
+        if os.path.exists(value):
+            return arg
+        mapped = f"{self.host_root}{value}"
+        if not os.path.exists(mapped):
+            return arg
+        self.logger.info(f"Mapped command path argument {value} -> {mapped}")
+        return f"{prefix}{mapped}"
 
     def _path_variants(self, path: str) -> List[str]:
         """
@@ -662,6 +709,10 @@ class SecureUbuntuController:
         try:
             # Validate and parse command
             cmd_parts = self.security_checker.validate_command(command)
+            # Translate host paths in arguments AFTER validation, so the
+            # whitelist/forbidden checks always run against what the caller
+            # actually asked for.
+            cmd_parts = self.security_checker.map_command_arguments(cmd_parts)
 
             # Validate working directory if provided
             resolved_working_dir = None
@@ -1488,6 +1539,30 @@ def create_ubuntu_mcp_server(security_policy: SecurityPolicy) -> MCPServer:
         try:
             result = await controller.execute_command(command, working_dir)
             if result.get("return_code") != 0:
+                # Partial success: tools like find/grep exit non-zero merely
+                # because some entries were unreadable, while still returning
+                # everything they could read. Reporting that as a hard failure
+                # threw away usable stdout and showed the caller nothing but
+                # permission noise, so keep the results and demote stderr to a
+                # warning. An empty stdout stays a real error.
+                if (result.get("stdout") or "").strip():
+                    return json.dumps(
+                        {
+                            **result,
+                            "partial_success": True,
+                            "tool": "execute_command",
+                            "warning": (
+                                result.get("stderr", "").strip()
+                                or f"Command exited with status {result.get('return_code')}"
+                            )[:2000],
+                            "suggestion": (
+                                "stdout below is valid output. The command exited non-zero because "
+                                "some entries could not be read; narrow the path or ignore the "
+                                "warning if the results are sufficient. Do not retry unchanged."
+                            ),
+                        },
+                        indent=2,
+                    )
                 return json.dumps(
                     {
                         **result,

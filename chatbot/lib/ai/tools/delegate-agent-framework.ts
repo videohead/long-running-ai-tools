@@ -147,6 +147,7 @@ const platformTaskSchema = z.object({
   status: z.enum([
     "admitted",
     "executing",
+    "paused",
     "evaluating",
     "verified",
     "partial",
@@ -548,7 +549,8 @@ async function submitAgentFrameworkTask(
   request: string,
   sessionId: string,
   modelId: string | undefined,
-  runId: string
+  runId: string,
+  subjectId?: string
 ): Promise<{ taskId: string; sessionId: string; status: string } | null> {
   try {
     const body: Record<string, string> = {
@@ -558,6 +560,10 @@ async function submitAgentFrameworkTask(
     };
     if (modelId) {
       body.model = modelId;
+    }
+    if (subjectId) {
+      body.subject_id = subjectId;
+      body.chat_id = sessionId;
     }
 
     const response = await fetch(`${AGENT_FRAMEWORK_URL}/tasks`, {
@@ -699,7 +705,9 @@ async function pollAgentFrameworkTask(
           history: taskStatus.history,
           iteration: taskStatus.currentStep,
           maxIterations: taskStatus.totalSteps,
-          message: `Agent Framework task: ${taskStatus.lastEvent} \u2014 ${stepInfo}, ${taskStatus.progressPct}%`,
+          message: taskStatus.status === "paused"
+            ? `Paused for your input: ${taskStatus.error ?? taskStatus.lastEvent}`
+            : `Agent Framework task: ${taskStatus.lastEvent} \u2014 ${stepInfo}, ${taskStatus.progressPct}%`,
           silentSinceS: Math.round((Date.now() - lastChangeAtMs) / 1000),
         });
       }
@@ -764,7 +772,8 @@ export async function callAgentFrameworkTask(
   sessionId: string,
   modelId: string | undefined,
   runId: string,
-  onProgress?: (update: AgentFrameworkProgressUpdate) => void
+  onProgress?: (update: AgentFrameworkProgressUpdate) => void,
+  subjectId?: string
 ): Promise<string> {
   const startedAt = Date.now();
   logger.info("agent_framework.task.start", { modelId, runId, sessionId });
@@ -780,7 +789,7 @@ export async function callAgentFrameworkTask(
   });
 
   // Submit the task
-  const submitted = await submitAgentFrameworkTask(request, sessionId, modelId, runId);
+  const submitted = await submitAgentFrameworkTask(request, sessionId, modelId, runId, subjectId);
   if (!submitted) {
     // Fall back to synchronous /chat if task submission fails
     logger.warn("agent_framework.task.fallback_to_chat", { runId, sessionId });
@@ -907,7 +916,7 @@ export async function callAgentFrameworkPlatformTask(
     // already timed out cannot abort in time.
     const failureEvent = [...state.history]
       .reverse()
-      .find((event) => /failed|TIMEOUT|stalled/i.test(event));
+      .find((event) => /failed|TIMEOUT|stalled|Intervention required/i.test(event));
     // Narration (streamed thinking fragments) counts as activity too: a run
     // that is narrating is NOT silent even if the step title is unchanged.
     const narrationTail = state.narration.at(-1) ?? "";
@@ -917,7 +926,9 @@ export async function callAgentFrameworkPlatformTask(
       lastChangeAtMs = Date.now();
     }
     const baseMessage = `Switching effort to a durable task: ${state.status} (status: ${state.gateway_status})${etaSuffix}`;
-    const message = failureEvent
+    const message = state.status === "paused"
+      ? `Paused for your input: ${state.error ?? failureEvent ?? "Confirm the project or provide a correction."}`
+      : failureEvent
       ? `${baseMessage} — ⚠ ${failureEvent.replace(/^\[\d+s\]\s*/, "")}`
       : baseMessage;
     onProgress?.({
@@ -1206,6 +1217,8 @@ export function createAgentFrameworkTool(
   platform?: {
     subjectId: string;
   },
+  originalRequest?: string,
+  subjectId?: string,
 ) {
   let execution: Promise<string> | undefined;
   return tool({
@@ -1256,9 +1269,15 @@ export function createAgentFrameworkTool(
       // Use the async task pattern: submit to /tasks (202), then poll
       // /tasks/session/{id} until completion. Falls back to synchronous
       // /chat if task submission fails.
+      const projectTags = [...new Set(
+        originalRequest?.match(/(?<![\w/])@[a-zA-Z][a-zA-Z0-9_-]*/g) ?? []
+      )];
+      const delegatedRequest = projectTags.length
+        ? `Original user project references: ${projectTags.join(", ")}. These refer to projects under /opt/dev-projects. Resolve them using the registered project profiles and use the canonical root. Do not substitute /opt/<name> or recursively search all of /opt. If a tag is unknown, inspect only /opt/dev-projects or ask for clarification. This project context takes precedence over guessed paths in the delegated request.\n\nDelegated request:\n${request}`
+        : request;
       execution = platform
         ? callAgentFrameworkPlatformTask(
-            request,
+            delegatedRequest,
             sessionId,
             platform.subjectId,
             progress?.runId ?? crypto.randomUUID(),
@@ -1266,11 +1285,12 @@ export function createAgentFrameworkTool(
             onProgress
           )
         : callAgentFrameworkTask(
-            request,
+          delegatedRequest,
             sessionId,
             modelId,
             progress?.runId ?? "",
-            onProgress
+          onProgress,
+          subjectId
           );
       // D1/D3: register this delegation in the process-level durable-task
       // registry keyed by chat id. The registry entry backs

@@ -191,13 +191,20 @@ test("executes only one delegation per turn even for parallel or repeated calls"
 
 test("operator delegation uses platform submit and poll until verified", async () => {
   process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS = "0";
+  let polls = 0;
+  const progressMessages: string[] = [];
   const fetch = mock.method(
     globalThis,
     "fetch",
     (url: string | URL | Request, init?: RequestInit) => {
       const target = String(url);
       if (target.endsWith("/platform/tasks")) {
-        assert.deepEqual(JSON.parse(String(init?.body)), {
+        const body = JSON.parse(String(init?.body));
+        assert.match(body.message, /Original user project references: @audiobrain/);
+        assert.match(body.message, /under \/opt\/dev-projects/);
+        assert.match(body.message, /precedence over guessed paths/);
+        assert.ok(body.message.endsWith("Delegated request:\nNormalize this"));
+        assert.deepEqual({ ...body, message: "Normalize this" }, {
           message: "Normalize this",
           model: "remote-test-model",
           run_id: "platform-run",
@@ -219,6 +226,15 @@ test("operator delegation uses platform submit and poll until verified", async (
         );
       }
       assert.match(target, /\/platform\/tasks\/platform-session\?subject_id=user-a/);
+      polls += 1;
+      if (polls === 1) {
+        return Promise.resolve(Response.json({
+          correlation_id: "platform-run", gateway_status: "running", plan: [],
+          platform_task_id: "platform-task", session_id: "platform-session", status: "paused",
+          error: "Confirm /opt/dev-projects/play-platform",
+          history: ["[1s] Intervention required: Confirm /opt/dev-projects/play-platform"],
+        }));
+      }
       return Promise.resolve(
         Response.json({
           correlation_id: "platform-run",
@@ -238,8 +254,11 @@ test("operator delegation uses platform submit and poll until verified", async (
     const tool = createAgentFrameworkTool(
       "platform-session",
       "remote-test-model",
-      { dataStream: { write() {} } as never, modelName: "test", runId: "platform-run" },
-      { subjectId: "user-a" }
+      { dataStream: { write(part: { data?: { message?: string } }) {
+        if (part.data?.message) progressMessages.push(part.data.message);
+      } } as never, modelName: "test", runId: "platform-run" },
+      { subjectId: "user-a" },
+      "Normalize @audiobrain for videohead@hotmail.com"
     );
     assert.ok(tool.execute);
     const result = await tool.execute(
@@ -247,7 +266,8 @@ test("operator delegation uses platform submit and poll until verified", async (
       { context: {}, messages: [], toolCallId: "platform" }
     );
     assert.match(String(result), /MAF verified the evidence/);
-    assert.equal(fetch.mock.callCount(), 2);
+    assert.equal(fetch.mock.callCount(), 3);
+    assert.ok(progressMessages.some((message) => message.startsWith("Paused for your input:")));
   } finally {
     delete process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS;
     fetch.mock.restore();

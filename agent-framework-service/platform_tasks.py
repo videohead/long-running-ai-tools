@@ -623,6 +623,11 @@ class PlatformTaskCoordinator:
         state.step_status = step_status
         state.progress_pct = inner.progress_pct
         state.history = inner.history[-20:]
+        if getattr(inner, "status", None) == "paused":
+            state.status = "paused"
+            state.error = getattr(inner, "error", None)
+        else:
+            state.error = None
         state.token_usage = inner.token_usage
         state.model_calls = inner.model_calls
         # Mirror live tool activity so the chatbot's delegation card can show

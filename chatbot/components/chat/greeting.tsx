@@ -22,6 +22,8 @@ const PROJECTS: Array<{ tag: string; label: string }> = [
   { label: "Interactive narrative", tag: "@worldgraphstudio" },
   { label: "Real-time audio DSP", tag: "@morphazoid" },
   { label: "Systems control", tag: "@controlbrain" },
+  { label: "Casual games menu", tag: "@little-games" },
+  { label: "Play platform specs", tag: "@play-platform" },
 ];
 
 export const Greeting = () => (

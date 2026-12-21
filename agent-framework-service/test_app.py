@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -18,6 +19,7 @@ from agent_framework import (
 )
 
 import app as service
+import project_profiles as profiles
 
 
 class ScriptedClient(BaseChatClient):
@@ -44,6 +46,128 @@ class ScriptedClient(BaseChatClient):
 
 
 class HarnessCompletionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_project_preflight_uses_mcp_inventory_before_model_work(self):
+        task = service.TaskState(task_id="preflight", session_id="session", run_id="run",
+                                 message="Build @playplatform under /opt/wrong")
+        inventory = '[{"name":"play-platform","type":"directory","is_symlink":false}]'
+        with patch.object(service.mcp_tool, "call_tool", new=AsyncMock(return_value=inventory)) as call:
+            self.assertIsNone(await service._project_preflight(task))
+        call.assert_awaited_once_with("list_directory", path="/opt/dev-projects")
+        self.assertEqual(task.project_scopes, ["/opt/dev-projects/play-platform"])
+        task.pending_user_input = "@unknown"
+        with patch.object(service.mcp_tool, "call_tool", new=AsyncMock(return_value=inventory)):
+            self.assertIn("Confirm the project", await service._project_preflight(task))
+
+    def test_verified_projects_resolve_only_inventory_backed_roots(self):
+        inventory = ["play-platform", "audiobrain", "new-project", "../outside"]
+        for request in ("Build @playplatform at /opt/wrong", "Build @play-platform"):
+            result = profiles.resolve_verified_projects(request, inventory)
+            self.assertEqual([profile.root for profile in result.profiles], ["/opt/dev-projects/play-platform"])
+            self.assertEqual(result.unresolved, [])
+        result = profiles.resolve_verified_projects("Build @new-project", inventory)
+        self.assertEqual(result.profiles[0].root, "/opt/dev-projects/new-project")
+        result = profiles.resolve_verified_projects("Build @play", inventory)
+        self.assertEqual(result.profiles, [])
+        self.assertEqual(result.unresolved[0].suggestions, ("play-platform",))
+        result = profiles.resolve_verified_projects("Build @songbrain", inventory)
+        self.assertEqual(result.profiles, [])
+        self.assertTrue(result.unresolved)
+
+    def test_command_context_instructions_distinguish_host_and_container_paths(self):
+        from pipeline import GENERATOR_CONFIG
+
+        self.assertIn("host-mapped automatically", GENERATOR_CONFIG.system_prompt)
+        self.assertIn("Never scan from / ", GENERATOR_CONFIG.system_prompt)
+        self.assertIn("find . -maxdepth 1 -mindepth 1 -type d", GENERATOR_CONFIG.system_prompt)
+        self.assertIn("confirm an uncertain match before editing", GENERATOR_CONFIG.system_prompt)
+        self.assertIn("translated automatically", service.INSTRUCTIONS)
+        self.assertIn("verify with list_directory", service.INSTRUCTIONS)
+        self.assertIn("Never scan from / with find", service.INSTRUCTIONS)
+        self.assertIn("partial_success", service.INSTRUCTIONS)
+        self.assertIn("command paths belong to the target container", service.INSTRUCTIONS)
+        self.assertIn("paths belong to the Docker daemon's host", service.INSTRUCTIONS)
+
+    def test_mcp_json_list_ignores_structured_content_duplicate(self):
+        """An MCP result carries the text payload AND a structuredContent copy.
+
+        Concatenating both yielded 'Extra data' and paused every run that
+        mentioned /opt/dev-projects before any work began.
+        """
+        listing = [
+            {"name": "play-platform", "type": "directory", "is_symlink": False},
+            {"name": "audiobrain", "type": "directory", "is_symlink": False},
+        ]
+        payload = json.dumps(listing)
+
+        class _Content:
+            def __init__(self, text):
+                self.text = text
+
+        raw = [_Content(payload), _Content(json.dumps({"result": payload}))]
+
+        self.assertEqual(service._mcp_json_list(raw), listing)
+        # Structured-content item alone must also resolve.
+        self.assertEqual(
+            service._mcp_json_list([_Content(json.dumps({"result": payload}))]),
+            listing,
+        )
+
+    def test_mcp_json_list_rejects_non_list_payloads(self):
+        class _Content:
+            def __init__(self, text):
+                self.text = text
+
+        with self.assertRaises(ValueError):
+            service._mcp_json_list([_Content("not json at all")])
+
+    def test_project_discovery_failure_message_includes_reason(self):
+        task = service.TaskState(
+            task_id="t1",
+            session_id="s1",
+            run_id="r1",
+            message="Build out /opt/dev-projects/play-platform from its docs",
+        )
+
+        async def _run():
+            with patch.object(
+                service.mcp_tool,
+                "call_tool",
+                AsyncMock(return_value=[{"text": "not json at all"}]),
+            ):
+                return await service._project_preflight(task)
+
+        message = asyncio.run(_run())
+        self.assertIsNotNone(message)
+        self.assertIn("Project discovery failed", message)
+        self.assertIn("Resume with the exact project path", message)
+
+    def test_project_preflight_accepts_structured_content_duplicate(self):
+        listing = json.dumps(
+            [{"name": "play-platform", "type": "directory", "is_symlink": False}]
+        )
+        task = service.TaskState(
+            task_id="t2",
+            session_id="s2",
+            run_id="r2",
+            message="Build out /opt/dev-projects/play-platform from its docs",
+        )
+
+        async def _run():
+            with patch.object(
+                service.mcp_tool,
+                "call_tool",
+                AsyncMock(
+                    return_value=[
+                        {"text": listing},
+                        {"text": json.dumps({"result": listing})},
+                    ]
+                ),
+            ):
+                return await service._project_preflight(task)
+
+        self.assertIsNone(asyncio.run(_run()))
+        self.assertEqual(task.project_scopes, ["/opt/dev-projects/play-platform"])
+
     def test_project_scopes_extract_canonical_roots_without_trailing_text(self):
         scopes = service._project_scopes(
             "Work on /opt/dev-projects/videobrain and /opt/core-services/chatbot. "
@@ -71,6 +195,75 @@ class HarnessCompletionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([profile.project_id for profile in profiles], ["audiobrain"])
         self.assertEqual(profiles[0].root, "/opt/dev-projects/audiobrain")
+
+    def test_little_games_tag_alias_and_gamebrain_resolve_stable_identity(self):
+        tagged = service.resolve_project_profiles("@little-games audit the menu page")
+        self.assertEqual([profile.project_id for profile in tagged], ["little-games"])
+        self.assertEqual(tagged[0].root, "/opt/dev-projects/little-games")
+        self.assertEqual(tagged[0].validation_command, "/opt/dev-projects/little-games/manage smoke")
+
+        alias = service.resolve_project_profiles("work on gamebrain this week")
+        self.assertEqual([profile.project_id for profile in alias], ["little-games"])
+
+    def test_play_platform_tag_resolves_specification_profile(self):
+        profiles = service.resolve_project_profiles(
+            "@play-platform review the versioned contracts before edits."
+        )
+
+        self.assertEqual([profile.project_id for profile in profiles], ["play-platform"])
+        self.assertEqual(profiles[0].root, "/opt/dev-projects/play-platform")
+        self.assertIn("/opt/dev-projects/play-platform/AGENTS.md", profiles[0].instructions)
+        self.assertEqual(profiles[0].toolchain_strategy, "discover-from-project-instructions")
+
+    def test_playplatform_alias_uses_canonical_root_despite_guessed_path(self):
+        for message in (
+            "Explore /opt/playplatform and read its instructions",
+            "Build @playplatform",
+            "Find the playplatform project under /opt",
+        ):
+            resolution = profiles.resolve_project_resolution(message)
+            self.assertEqual([profile.root for profile in resolution.profiles],
+                             ["/opt/dev-projects/play-platform"])
+            self.assertEqual(resolution.unresolved, [])
+
+            prompt = profiles.profiles_to_prompt([profile.to_dict() for profile in resolution.profiles])
+            self.assertIn("Project tags refer to /opt/dev-projects", prompt)
+            self.assertIn("do not search all of /opt", prompt)
+            self.assertIn("Root as working_dir", prompt)
+
+    def test_unknown_project_token_is_flagged_with_suggestions(self):
+        resolution = profiles.resolve_project_resolution(
+            "Locate the playprojects project under /opt and inventory its instructions"
+        )
+
+        self.assertEqual(resolution.profiles, [])
+        self.assertEqual([item.token for item in resolution.unresolved], ["playprojects"])
+        self.assertIn("play-platform", resolution.unresolved[0].suggestions)
+
+        prompt = profiles.profiles_to_prompt(
+            [profile.to_dict() for profile in resolution.profiles],
+            resolution.unresolved,
+        )
+        self.assertIn("Unresolved project references", prompt)
+        self.assertIn("Do NOT invent a filesystem path", prompt)
+        self.assertIn("@play-platform", prompt)
+
+    def test_resolved_project_tokens_are_not_flagged_unresolved(self):
+        for message in (
+            "Audit @audiobrain documentation",
+            "work on gamebrain menu",
+            "@play-platform review the contracts",
+            "Inspect /opt/dev-projects/new-fast-project",
+        ):
+            resolution = profiles.resolve_project_resolution(message)
+            self.assertTrue(resolution.profiles, message)
+            self.assertEqual(resolution.unresolved, [], message)
+
+    def test_profiles_prompt_unchanged_without_unresolved(self):
+        self.assertEqual(profiles.profiles_to_prompt([], []), "")
+        prompt = profiles.profiles_to_prompt([{"project_id": "audiobrain", "root": "/opt/dev-projects/audiobrain"}])
+        self.assertIn("### audiobrain", prompt)
+        self.assertNotIn("Unresolved project references", prompt)
 
     def test_unknown_explicit_project_path_gets_conservative_profile(self):
         profiles = service.resolve_project_profiles(

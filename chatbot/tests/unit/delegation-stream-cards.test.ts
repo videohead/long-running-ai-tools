@@ -77,6 +77,23 @@ test("buildStreamCards surfaces narration and tool activity", () => {
   );
 });
 
+test("buildStreamCards shows a tool error while its step is still running", () => {
+  const cards = buildStreamCards(
+    status({
+      history: [
+        "[5s] executing step 1: Read instructions",
+        "[8s] step 1 tool execute_command failed: No such directory",
+      ],
+      narration: ["Trying the corrected working directory."],
+    })
+  );
+
+  assert.equal(cards[0]?.kind, "failure");
+  assert.ok(
+    cards[0]?.lines.some((line) => line.includes("execute_command failed: No such directory"))
+  );
+});
+
 test("buildStreamCards keeps the plan timeline last", () => {
   const cards = buildStreamCards(
     status({

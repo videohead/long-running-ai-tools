@@ -83,8 +83,8 @@ stop_stack() {
   fi
 }
 
-stagent_api_edge ps --all
-  atus_stack() {
+status_stack() {
+  agent_api_edge ps --all
   chatbot ps --all
   agent_framework ps --all
   browser_mcp ps --all

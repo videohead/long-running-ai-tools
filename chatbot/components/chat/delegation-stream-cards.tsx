@@ -68,7 +68,7 @@ export function buildStreamCards(liveStatus: WaitingStatusData | undefined): Str
   const cards: StreamCard[] = [];
 
   const failureLines = (liveStatus.history ?? []).filter((line) =>
-    /failed|TIMEOUT|stalled/i.test(line)
+    /failed|TIMEOUT|stalled|Intervention required/i.test(line)
   );
   if (failureLines.length > 0) {
     cards.push({

@@ -7,6 +7,7 @@ import {
   CircleDashedIcon,
   ClockIcon,
   OctagonXIcon,
+  PlayIcon,
   WrenchIcon,
   XCircleIcon,
 } from "lucide-react";
@@ -268,6 +269,52 @@ function AbortDelegationButton({
       <OctagonXIcon className="size-3 shrink-0" />
       {stopping ? "Stopping..." : "Stop task"}
     </button>
+  );
+}
+
+function ResumeDelegationControl({ chatId }: { chatId: string }) {
+  const [correction, setCorrection] = useState("");
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState("");
+  const [sent, setSent] = useState(false);
+
+  return (
+    <form className="flex w-full flex-col gap-2" onSubmit={async (event) => {
+      event.preventDefault();
+      if (!correction.trim() || sending) return;
+      setSending(true);
+      setError("");
+      try {
+        const response = await fetch(
+          `${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/api/tasks/resume?chatId=${encodeURIComponent(chatId)}`,
+          { method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ user_input: correction }) }
+        );
+        if (!response.ok) {
+          const body = await response.json().catch(() => null);
+          setError(body?.error ?? "Could not resume the task.");
+        } else {
+          setSent(true);
+        }
+      } catch {
+        setError("Could not reach the server.");
+      } finally {
+        setSending(false);
+      }
+    }}>
+      <label className="text-sm font-medium" htmlFor={`correction-${chatId}`}>Task correction</label>
+      <textarea
+        id={`correction-${chatId}`}
+        className="min-h-20 w-full rounded-md border bg-background p-2 text-sm"
+        value={correction} maxLength={4000} disabled={sending || sent}
+        onChange={(event) => setCorrection(event.target.value)}
+      />
+      <button className="flex w-fit items-center gap-2 rounded-md border px-3 py-2 text-sm disabled:opacity-50"
+        type="submit" disabled={sending || sent || !correction.trim()}>
+        <PlayIcon className="size-4" />{sent ? "Correction sent" : sending ? "Resuming..." : "Resume task"}
+      </button>
+      {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
+    </form>
   );
 }
 
@@ -611,6 +658,9 @@ const PurePreviewMessage = ({
                   });
                 }}
               />
+              {liveStatus?.message.startsWith("Paused for your input:") ? (
+                <ResumeDelegationControl chatId={chatId} />
+              ) : null}
               {showSilenceHint ? (
                 <div
                   className="ml-5 flex items-center gap-1.5 text-xs text-muted-foreground/70"

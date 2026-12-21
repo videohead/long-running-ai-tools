@@ -17,6 +17,6 @@ export const DUMMY_PASSWORD = generateDummyPassword();
 export const suggestions = [
   "@worldgraphstudio review the documentation and summarize the architecture",
   "/durable refactor the audio pipeline with validation",
-  "@morphazoid explain how the AudioWorklet DSP graph is structured",
+  "@little-games audit the game menu and its smoke checks",
   "What can the Agent Framework harness do for me?",
 ];

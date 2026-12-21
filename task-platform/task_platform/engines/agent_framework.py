@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 from task_platform.contracts import SmokeTaskInput, SmokeTaskOutput
 from task_platform.observability import FailureClassification, TimelineRecorder
 
-TERMINAL_STATUSES = {"cancelled", "completed", "failed", "paused", "timeout"}
+TERMINAL_STATUSES = {"cancelled", "completed", "failed", "timeout"}
 
 
 class AgentFrameworkTaskError(RuntimeError):

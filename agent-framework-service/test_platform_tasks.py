@@ -459,6 +459,26 @@ class PlatformTaskCoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PlatformTaskRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resume_chat_task_checks_owner_and_preserves_runner(self):
+        from unittest.mock import patch, Mock
+
+        state = self.service.TaskState(task_id="paused-task", session_id="chat", run_id="run",
+                                       message="work", chat_id="chat", subject_id="owner", status="paused")
+        session = AgentSession(session_id="chat")
+        await self.store.set("chat", session)
+        runner = SimpleNamespace(task=state, resume=Mock(), _checkpoint=AsyncMock())
+        with patch.object(self.service, "session_store", self.store), \
+             patch.object(self.service, "_load_task_state_async", AsyncMock(return_value=state)), \
+             patch.object(self.service.task_registry, "get", return_value=runner):
+            request = self.service.TaskResumeRequest(user_input="Use @play-platform")
+            with self.assertRaises(self.service.HTTPException) as denied:
+                await self.service.resume_chat_task("chat", "other", request)
+            self.assertEqual(denied.exception.status_code, 404)
+            result = await self.service.resume_chat_task("chat", "owner", request)
+            self.assertEqual(result["task_id"], "paused-task")
+            runner.resume.assert_called_once_with("Use @play-platform")
+            runner._checkpoint.assert_awaited_once()
+
     async def asyncSetUp(self):
         os.environ.setdefault("OPENAI_API_KEY", "test-key")
         import app as service

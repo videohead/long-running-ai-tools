@@ -14,6 +14,8 @@ class AgentFrameworkClientTests(unittest.IsolatedAsyncioTestCase):
             [
                 {"task_id": "maf-1"},
                 {"status": "running"},
+                {"status": "paused", "finish_reason": "awaiting_user_input"},
+                {"status": "running"},
                 {
                     "status": "completed",
                     "verdict": "PASS",

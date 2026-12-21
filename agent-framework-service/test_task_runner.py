@@ -180,6 +180,103 @@ def _make_runner(*, generator, max_total_seconds: float) -> tuple[TaskRunner, Ta
 
 
 class TaskRunnerTests(unittest.TestCase):
+    def test_repeated_failures_pause_and_resume_same_step_with_correction(self):
+        from context_manager import context_manager
+
+        class FailingAgent:
+            calls = 0
+
+            async def run(self, prompt, session=None):
+                self.calls += 1
+                if self.calls == 1:
+                    for attempt in range(2):
+                        await context_manager.hooks.dispatch("after_tool_call", {
+                            "task_id": "t-1", "tool": "execute_command", "success": True,
+                            "result": [{"type": "text", "text": '{"error":true,"message":"missing path"}'}],
+                        })
+                    await asyncio.Event().wait()
+                test.assertIn("Use /opt/dev-projects/play-platform", prompt)
+                return SimpleNamespace(messages=[_assistant("done")])
+
+        test = self
+        generator = FailingAgent()
+        runner, task = _make_runner(generator=generator, max_total_seconds=3600)
+
+        async def scenario():
+            running = asyncio.create_task(runner.run())
+            await _wait_for(lambda: task.status == PAUSED)
+            self.assertEqual(task.step_results, [])
+            self.assertEqual(generator.calls, 1)
+            self.assertIn("failed twice", task.error)
+            runner.resume("Use /opt/dev-projects/play-platform")
+            await asyncio.wait_for(running, 2)
+
+        with patch.dict(os.environ, {"HARNESS_STEP_STALL_SECONDS": "0"}):
+            asyncio.run(scenario())
+        self.assertEqual(task.status, COMPLETED)
+        self.assertEqual(generator.calls, 3)
+
+    def test_project_preflight_blocks_planner_until_confirmed(self):
+        runner, task = _make_runner(generator=FakeAgent("done"), max_total_seconds=3600)
+
+        async def preflight(state):
+            return None if state.pending_user_input else "Confirm /opt/dev-projects/play-platform"
+
+        runner.project_preflight_fn = preflight
+
+        async def scenario():
+            running = asyncio.create_task(runner.run())
+            await _wait_for(lambda: task.status == PAUSED)
+            self.assertEqual(runner.planner_agent.calls, 0)
+            self.assertEqual(runner.generator_agent.calls, 0)
+            runner.resume("@play-platform")
+            await asyncio.wait_for(running, 2)
+
+        asyncio.run(scenario())
+        self.assertEqual(task.status, COMPLETED)
+
+    def test_tool_failure_is_published_before_generator_finishes(self):
+        from context_manager import context_manager
+
+        class RecoveringAgent:
+            async def run(self, prompt, session=None):
+                await context_manager.hooks.dispatch("after_tool_call", {
+                    "task_id": "another-task", "tool": "read_file",
+                    "success": False, "error": "other task failure",
+                })
+                await context_manager.hooks.dispatch("after_tool_call", {
+                    "task_id": "t-1", "tool": "execute_command", "success": True,
+                    "result": [SimpleNamespace(
+                        type="text", text='{"error":true,"message":"No such directory"}',
+                    )],
+                })
+                test.assertIn("execute_command failed: No such directory", task.last_event)
+                test.assertTrue(any("No such directory" in text for text in task.narration))
+                saved = runner.session_store.set.call_args.args[1].state["_task"]
+                test.assertIn("No such directory", saved["last_event"])
+                test.assertFalse(any("other task failure" in text for text in task.history))
+                return SimpleNamespace(messages=[_assistant("Corrected and completed.")])
+
+        test = self
+        runner, task = _make_runner(generator=RecoveringAgent(), max_total_seconds=3600)
+        with patch.dict(os.environ, {"HARNESS_STEP_STALL_SECONDS": "0"}):
+            asyncio.run(runner.run())
+        self.assertEqual(task.status, COMPLETED)
+
+    def test_mcp_content_wrapped_errors_are_detected(self):
+        from pipeline import _tool_result_failed, _final_tool_error
+
+        for payload in (
+            [SimpleNamespace(type="text", text='{"error":true,"message":"bad path"}')],
+            [{"type": "text", "text": '{"return_code":2,"stderr":"bad path"}'}],
+        ):
+            self.assertTrue(_tool_result_failed(payload))
+            response = SimpleNamespace(messages=[_tool_result(payload)])
+            self.assertIn("bad path", _final_tool_error(response))
+        self.assertFalse(_tool_result_failed([
+            SimpleNamespace(type="text", text='{"return_code":0,"stdout":"ok"}')
+        ]))
+
     def test_planner_timeout_has_actionable_nonempty_message(self):
         runner, _ = _make_runner(
             generator=FakeAgent("did it"), max_total_seconds=3600
@@ -309,6 +406,37 @@ class TaskRunnerTests(unittest.TestCase):
         # before the 10s wall budget in _make_runner.
         self.assertLess(elapsed, 9)
         self.assertEqual(generator.calls, 1)
+
+    def test_tool_activity_cannot_bypass_absolute_step_timeout(self):
+        from context_manager import context_manager
+
+        class CirclingAgent:
+            cancelled = False
+
+            async def run(self, prompt, session=None):
+                try:
+                    while True:
+                        await context_manager.hooks.dispatch("before_tool_call", {
+                            "task_id": "t-1", "tool": "execute_command",
+                        })
+                        await asyncio.sleep(0.01)
+                finally:
+                    self.cancelled = True
+
+        generator = CirclingAgent()
+        runner, task = _make_runner(generator=generator, max_total_seconds=3600)
+        runner.max_step_seconds = 0.1
+
+        async def run_bounded():
+            await asyncio.wait_for(runner.run(), timeout=2)
+
+        with patch.dict(os.environ, {"HARNESS_STEP_STALL_SECONDS": "30"}):
+            asyncio.run(run_bounded())
+
+        self.assertEqual(task.status, FAILED)
+        self.assertIn("wall-time budget", task.error or "")
+        self.assertTrue(generator.cancelled)
+        self.assertEqual(len(task.step_results), 1)
 
     def test_streaming_generator_narration_is_captured_live(self):
         # The durable path lacked the "thinking out loud" stream normal chat

@@ -63,6 +63,56 @@ class PolicyConfigTests(unittest.TestCase):
         self.assertNotEqual(payload["return_code"], 0)
         self.assertTrue(payload["retryable"])
 
+    def test_host_path_in_command_argument_is_mapped(self):
+        with patch.dict(os.environ, {"HOST_ROOT": "/host"}):
+            checker = SecurityChecker(create_secure_policy())
+
+        # /tmp exists inside the container, so /host/tmp is a real mapped dir.
+        with patch("os.path.exists", side_effect=lambda p: p == "/host/opt/project"):
+            mapped = checker.map_command_arguments(["ls", "-la", "/opt/project"])
+
+        self.assertEqual(mapped, ["ls", "-la", "/host/opt/project"])
+
+    def test_resolvable_and_container_internal_paths_are_untouched(self):
+        with patch.dict(os.environ, {"HOST_ROOT": "/host"}):
+            checker = SecurityChecker(create_secure_policy())
+
+        # /app is container-internal; /tmp resolves literally. Neither is mapped.
+        self.assertEqual(
+            checker.map_command_arguments(["ls", "/app/server", "/tmp"]),
+            ["ls", "/app/server", "/tmp"],
+        )
+
+    def test_docker_command_paths_are_never_host_mapped(self):
+        with patch.dict(os.environ, {"HOST_ROOT": "/host"}):
+            checker = SecurityChecker(create_secure_policy())
+
+        with patch("os.path.exists", return_value=True):
+            mapped = checker.map_command_arguments(
+                ["docker", "exec", "web", "ls", "/opt/app"]
+            )
+
+        self.assertEqual(mapped, ["docker", "exec", "web", "ls", "/opt/app"])
+
+    def test_partial_success_keeps_stdout_and_avoids_error_flag(self):
+        server = create_ubuntu_mcp_server(create_secure_policy())
+
+        async def call_tool():
+            # find exits 1 on unreadable dirs while still listing what it read.
+            return await server.call_tool(
+                "execute_command",
+                {"command": "find / -maxdepth 2 -name etc"},
+            )
+
+        import asyncio
+
+        result = asyncio.run(call_tool())
+        payload = json.loads(result.content[0].text)
+        self.assertNotEqual(payload["return_code"], 0)
+        self.assertTrue(payload.get("partial_success"))
+        self.assertNotIn("error", payload)
+        self.assertTrue(payload["stdout"].strip())
+
     def test_direct_execution_rejects_shell_syntax_with_actionable_error(self):
         checker = SecurityChecker(create_secure_policy())
 

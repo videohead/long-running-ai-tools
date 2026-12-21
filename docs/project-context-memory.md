@@ -34,6 +34,17 @@ before planning. The planner and generator receive the profile&apos;s root,
 architecture, runtime type, Docker strategy, validation command, public URL,
 instruction files, and operational notes.
 
+When a request names something that matches no profile and no directory under
+`/opt/dev-projects`, `resolve_project_resolution` flags the token as an
+unresolved project reference. The harness injects an explicit blocker block
+into the planner and generator prompts: the token, ranked near-match
+candidates from the profile table and live directory listing (edit distance
+plus shared fragments), and an instruction to stop and ask the user instead of
+inventing a filesystem path. Unresolved tokens are persisted on the task as
+`unresolved_projects`. This exists because a request like "locate the
+playprojects project" previously let the executor guess `/opt/playprojects`
+and report success-shaped failures.
+
 Inspect deployed tags and complete profile data with:
 
 ```bash
@@ -54,6 +65,14 @@ Add a `ProjectProfile` in `project_profiles.py` with:
 - short operational notes.
 
 Do not put rapidly changing implementation details in the profile. Store those as revision-tagged or expiring memory, or derive them from current source. Add a resolution test and rebuild `agent-framework`, because source is baked into the image.
+
+Full checklist when adding a project (done for `little-games` and `play-platform` on 2026-12-20):
+
+1. `agent-framework-service/project_profiles.py` — add the `ProjectProfile` (tag regex and alias matching treat hyphens as word boundaries, so hyphenated IDs like `little-games` need only the hyphenated form plus optional space-separated aliases).
+2. `agent-framework-service/test_app.py` — add tag/alias resolution tests and run them in the service image; before the next image rebuild you can verify with `-v "$PWD/project_profiles.py:/app/project_profiles.py:ro"` mounted, because the deployed image still carries the old source.
+3. Chatbot sync surfaces that reference the taxonomy: `chatbot/components/chat/greeting.tsx` (`PROJECTS` list) and `chatbot/lib/constants.ts` (empty-chat suggestions).
+4. Dev-projects documentation: the projects table in `/opt/dev-projects/AGENTS.md` and the launch table in `/opt/dev-projects/launch.md`.
+5. Rebuild the harness image (`docker compose build agent-framework` from `agent-framework-service/`) so the deployed `/project-profiles` endpoint and planner context include the new tag.
 
 Resolved profiles are persisted in `TaskState.project_profiles`, exposed by the task status API and `GET /project-profiles`, injected into planner/generator prompts as authoritative context, and logged with the task. Project semantic memories use the stable profile ID as `scope_id`; canonical paths remain tool arguments.
 

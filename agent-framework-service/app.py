@@ -48,7 +48,12 @@ from agent_framework import (
 from agent_framework.openai import OpenAIChatCompletionClient
 from context_manager import context_manager
 from memory_client import MemoryServiceClient
-from project_profiles import PROJECT_PROFILES, resolve_project_profiles
+from project_profiles import (
+    PROJECT_PROFILES,
+    resolve_project_profiles,
+    resolve_project_resolution,
+    resolve_verified_projects,
+)
 from session_store_client import RemoteSessionStore, SessionStoreError
 from platform_tasks import (
     LiteLLMActivityClient,
@@ -56,6 +61,7 @@ from platform_tasks import (
     PlatformTaskState,
     TaskGatewayClient,
     load_gateway_token,
+    agent_task_session_id,
 )
 
 from pipeline import (
@@ -405,6 +411,19 @@ INSTRUCTIONS = (
     "project is run. File-tool paths (list_directory, read_file, etc.) may be reported back "
     "prefixed with /host (e.g. /host/opt/...) because the sandbox bind-mounts the host "
     "filesystem there -- this is expected; keep passing normal /opt/... paths as arguments. "
+    "execute_command accepts the same normal /opt/... paths: absolute host paths in command "
+    "arguments are translated automatically, so command='ls -la /opt/dev-projects/play-platform/"
+    ".github' works directly. Passing working_dir with relative paths also works. Results may "
+    "echo back /host/opt/... prefixes, which is the same expected mount prefix. "
+    "If an /opt/... path reports 'No such file or directory', the path itself is most likely "
+    "wrong -- re-read the user's message and verify with list_directory before concluding the "
+    "project is missing. Never scan from / with find to hunt for a directory the user named. "
+    "A command may exit non-zero and still return valid results in stdout (for example find "
+    "reporting 'Permission denied' for unreadable subdirectories); such results are marked "
+    "partial_success -- use the stdout and do not retry the command unchanged. "
+    "Do not ask the user to paste files that the file tools can read. "
+    "For docker exec, command paths belong to the target container; for Docker bind-mount "
+    "sources, paths belong to the Docker daemon's host. Do not add /host to those paths. "
     "A headless web browser is available via the browser_* MCP tools: browser_navigate to open a URL, "
     "browser_extract_text to read a page's actual content/article text (prefer this when the goal is "
     "reading, summarizing, or extracting information from a page), browser_snapshot to discover "
@@ -1896,6 +1915,94 @@ async def cancel_platform_task(session_id: str, subject_id: str) -> PlatformTask
     return _platform_response(state)
 
 
+def _mcp_text_items(raw: Any) -> list[str]:
+    """Return each text payload from an MCP tool result separately.
+
+    An MCP result carries the tool's text output AND a structuredContent
+    mirror of it ({"result": "<same json>"}). Joining those with newlines
+    produces two concatenated JSON documents, which json.loads rejects with
+    "Extra data" -- so treat each content item as its own candidate payload.
+    """
+    items = raw if isinstance(raw, (list, tuple)) else [raw]
+    texts: list[str] = []
+    for item in items:
+        if isinstance(item, dict):
+            text = item.get("text")
+        else:
+            text = getattr(item, "text", None)
+        if text is None and not isinstance(item, (dict, list, tuple)):
+            text = str(item)
+        if isinstance(text, str) and text.strip():
+            texts.append(text)
+    return texts
+
+
+def _mcp_json_list(raw: Any) -> list[Any]:
+    """Decode the first MCP text payload that yields a JSON list.
+
+    Also unwraps the structuredContent form {"result": "<json string>"},
+    so either content item can satisfy the parse.
+    """
+    errors: list[str] = []
+    for text in _mcp_text_items(raw):
+        try:
+            decoded = json.loads(text)
+        except json.JSONDecodeError as exc:
+            errors.append(str(exc))
+            continue
+        if isinstance(decoded, dict) and "result" in decoded:
+            inner = decoded["result"]
+            if isinstance(inner, str):
+                try:
+                    inner = json.loads(inner)
+                except json.JSONDecodeError as exc:
+                    errors.append(str(exc))
+                    continue
+            decoded = inner
+        if isinstance(decoded, list):
+            return decoded
+    raise ValueError(
+        "MCP result contained no JSON directory list"
+        + (f" ({errors[0]})" if errors else "")
+    )
+
+
+async def _project_preflight(task: TaskState) -> str | None:
+    message = task.pending_user_input or task.message
+    if not (task.project_profiles or task.unresolved_projects or "/opt/dev-projects" in message
+            or re.search(r"(?<![\w/])@[A-Za-z]", message)):
+        return None
+    try:
+        async with asyncio.timeout(15):
+            raw = await mcp_tool.call_tool("list_directory", path="/opt/dev-projects")
+        inventory = _mcp_json_list(raw)
+        names = [item["name"] for item in inventory
+                 if isinstance(item, dict) and item.get("type") == "directory"
+                 and isinstance(item.get("name"), str) and not item.get("is_symlink")]
+        resolution = resolve_verified_projects(message, names)
+        if not resolution.profiles and not resolution.unresolved and task.project_profiles:
+            resolution = resolve_verified_projects(
+                " ".join(str(profile["root"]) for profile in task.project_profiles), names
+            )
+        task.unresolved_projects = [{"token": item.token, "suggestions": list(item.suggestions)}
+                                    for item in resolution.unresolved]
+        if resolution.unresolved or not resolution.profiles:
+            candidates = sorted({name for item in resolution.unresolved for name in item.suggestions}) or sorted(names)
+            return ("Confirm the project before work starts. Directories under /opt/dev-projects: "
+                    + ", ".join(candidates) + ". Resume with the exact @project tag or full project path.")
+        task.project_profiles = [profile.to_dict() for profile in resolution.profiles]
+        task.project_scopes = [profile.root for profile in resolution.profiles]
+        task.working_context["verified_project_roots"] = task.project_scopes
+        task.add_event("Project roots verified: " + ", ".join(task.project_scopes))
+        return None
+    except Exception as exc:
+        return (
+            f"Project discovery failed ({type(exc).__name__}: {str(exc)[:200]}). "
+            "No project work started. Resume with the exact project path, or check "
+            "Ubuntu MCP access if this repeats."
+        )
+
+
 def _rebuild_runner(task_state: TaskState) -> TaskRunner:
     """Rebuild a TaskRunner for a durable, no-longer-in-memory task.
 
@@ -1928,6 +2035,7 @@ def _rebuild_runner(task_state: TaskState) -> TaskRunner:
         max_output_tokens=TASK_MAX_OUTPUT_TOKENS,
         memory_query_fn=_query_task_memory,
         memory_store_fn=_store_task_completion_memory,
+        project_preflight_fn=_project_preflight,
     )
 
 
@@ -2077,7 +2185,8 @@ async def submit_task(
     )
 
     # Create the task state
-    resolved_profiles = resolve_project_profiles(req.message)
+    resolution = resolve_project_resolution(req.message)
+    resolved_profiles = resolution.profiles
     project_scopes = _project_scopes(req.message)
     for profile in resolved_profiles:
         if profile.root not in project_scopes:
@@ -2096,6 +2205,10 @@ async def submit_task(
         tokens_budget=task_context_window,
         project_scopes=project_scopes,
         project_profiles=[profile.to_dict() for profile in resolved_profiles],
+        unresolved_projects=[
+            {"token": item.token, "suggestions": list(item.suggestions)}
+            for item in resolution.unresolved
+        ],
     )
 
     try:
@@ -2130,6 +2243,7 @@ async def submit_task(
         max_output_tokens=TASK_MAX_OUTPUT_TOKENS,
         memory_query_fn=_query_task_memory,
         memory_store_fn=_store_task_completion_memory,
+        project_preflight_fn=_project_preflight,
     )
     await task_registry.start(task_id, runner)
 
@@ -2321,6 +2435,31 @@ async def resume_task_by_session(
     first step that has no recorded result.
     """
     return await _resume_durable(session_id, req.user_input)
+
+
+@app.post("/platform/tasks/{session_id}/resume")
+async def resume_chat_task(session_id: str, subject_id: str, req: TaskResumeRequest) -> dict[str, Any]:
+    if not req.user_input or not req.user_input.strip() or len(req.user_input) > 4000:
+        raise HTTPException(status_code=400, detail="Provide a correction of 1 to 4000 characters.")
+    session = await session_store.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    platform = session.state.get("_platform_task")
+    if isinstance(platform, dict):
+        if platform.get("subject_id") != subject_id:
+            raise HTTPException(status_code=404, detail="Task not found.")
+        inner_id = agent_task_session_id(session_id, platform["correlation_id"])
+    else:
+        inner_id = session_id
+    state = await _load_task_state_async(inner_id)
+    if state is None or state.chat_id != session_id or state.subject_id != subject_id:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    runner = task_registry.get(state.task_id)
+    if runner is None or runner.task.status != PAUSED:
+        raise HTTPException(status_code=409, detail="Task is not paused in this process. Inspect its durable state before recovery.")
+    runner.resume(req.user_input.strip())
+    await runner._checkpoint()
+    return {"task_id": state.task_id, "status": RUNNING, "message": "Correction received; resuming the unfinished work."}
 
 
 @app.post("/tasks/{task_id}/resume")

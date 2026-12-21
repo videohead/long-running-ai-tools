@@ -14,6 +14,22 @@ to be made explicitly rather than patched around one poll at a time.
 
 ## The two progress channels, in one sentence each
 
+### Tool failure reporting (2026-12-20)
+
+The durable task runner publishes the first failed tool result from its
+`after_tool_call` hook, before the generator finishes its step. It recognizes
+MCP text-content lists as well as plain JSON results, records the tool name and
+bounded error detail in task history and narration, and checkpoints immediately.
+The existing chatbot failure card surfaces the event on the next successful
+progress poll (normally about 5 seconds after the tool returns). Reporting does
+not wait for another model response or terminate a recoverable step: users can
+see the failure while the harness attempts a correction and decide to intervene.
+
+The absolute step deadline also applies when the activity watchdog is enabled.
+Repeated tool calls cannot reset that deadline. This fixes a branch that skipped
+the wall-time limit whenever the watchdog was active. A hung tool still requires
+its own timeout; immediate reporting applies once an error result is available.
+
 - **Normal chat mode:** the model emits a continuous `text-delta` token stream
   (plus reasoning tokens). It is verbose, incremental, and self-evidently live —
   the user watches the answer form. This is the "lots of revelations into how

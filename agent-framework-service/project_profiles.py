@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pathlib
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -126,6 +127,44 @@ PROJECT_PROFILES: tuple[ProjectProfile, ...] = (
         ),
         notes=("Changes can affect Videobrain compatibility and strict TypeScript builds.",),
     ),
+    ProjectProfile(
+        project_id="little-games",
+        aliases=("little-games", "little games", "gamebrain"),
+        root="/opt/dev-projects/little-games",
+        architecture="Static game menu (gamebrain) served by a hardened read-only nginx container; image includes only site/",
+        runtime="Docker Compose via manage wrapper; loopback-only on :8947 with RELEASE-tagged images",
+        toolchain_strategy="docker-compose-build",
+        start_command="/opt/dev-projects/little-games/start.sh",
+        validation_command="/opt/dev-projects/little-games/manage smoke",
+        public_url="https://videohead.duckdns.org/games/",
+        instructions=(
+            "/opt/dev-projects/little-games/README.md",
+            "/opt/dev-projects/launch.md",
+        ),
+        notes=(
+            "Use ./manage build|up|smoke|status|rollback TAG; start.sh/stop.sh wrap up/down.",
+            "Public URL assumes the /games/ Traefik rollout from the README has been applied.",
+        ),
+    ),
+    ProjectProfile(
+        project_id="play-platform",
+        aliases=("play-platform", "play platform", "playplatform"),
+        root="/opt/dev-projects/play-platform",
+        architecture="Play Platform Agent Development Kit v0.1.0: specifications, contracts, and backlog; not implemented, no application source yet",
+        runtime="Planning-stage repository; no runtime or containers yet",
+        toolchain_strategy="discover-from-project-instructions",
+        start_command="/opt/dev-projects/play-platform/AGENTS.md",
+        validation_command="/opt/dev-projects/play-platform/AGENTS.md",
+        instructions=(
+            "/opt/dev-projects/play-platform/AGENTS.md",
+            "/opt/dev-projects/play-platform/docs/architecture.md",
+            "/opt/dev-projects/play-platform/docs/contracts.md",
+        ),
+        notes=(
+            "Specification-only project: read AGENTS.md and versioned contracts before any edit.",
+            "Do not attempt to start or build the project; it has no implementation yet.",
+        ),
+    ),
 )
 
 
@@ -169,11 +208,197 @@ def resolve_project_profiles(message: str) -> list[ProjectProfile]:
     return resolved
 
 
-def profiles_to_prompt(profiles: list[dict[str, Any]]) -> str:
-    """Render resolved profiles as authoritative operational context."""
-    if not profiles:
+@dataclass(frozen=True)
+class ProjectUnresolved:
+    """A candidate project token that matched no known profile."""
+
+    token: str
+    suggestions: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ProjectResolution:
+    """Resolution outcome for a single request message."""
+
+    profiles: list[ProjectProfile]
+    unresolved: list[ProjectUnresolved]
+
+
+_KNOWN_PROJECT_ROOT = "/opt/dev-projects"
+
+def _directory_candidates() -> tuple[str, ...]:
+    """Directory names under /opt/dev-projects, as extra suggestion material."""
+    root = pathlib.Path(_KNOWN_PROJECT_ROOT)
+    try:
+        return tuple(
+            sorted(child.name for child in root.iterdir()
+                   if child.is_dir() and not child.name.startswith("."))
+        )
+    except OSError:
+        return ()
+
+# Words that never introduce a project reference, plus common request verbs
+# and harness/platform vocabulary that is never a project name.
+_STOPWORD_TOKENS = frozenset({
+    "project", "projects", "repo", "repos", "repository", "codebase",
+    "app", "application", "the", "and", "for", "with", "under", "at",
+    "in", "on", "of", "to", "a", "an", "this", "that", "my",
+    "locate", "inventory", "implementation", "instructions", "instruction",
+    "summarize", "summarise", "refactor", "audit", "review", "verify",
+    "validate", "fix", "build", "deploy", "inspect", "create", "update",
+    "add", "test", "document", "explain", "help", "what", "when", "where",
+    "which", "about", "into", "from", "please", "work", "working", "task",
+    "agent", "harness", "framework", "pipeline", "documentation", "details",
+    "condense", "find", "search", "list", "check", "run", "start", "stop",
+    "setup", "config", "configure", "integration", "architecture",
+})
+
+
+def _levenshtein(a: str, b: str) -> int:
+    previous = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        current = [i]
+        for j, cb in enumerate(b, 1):
+            current.append(min(
+                previous[j] + 1,
+                current[j - 1] + 1,
+                previous[j - 1] + (ca != cb),
+            ))
+        previous = current
+    return previous[-1]
+
+
+def _suggest_project_ids(token: str, limit: int = 3) -> tuple[str, ...]:
+    """Rank known project IDs and dev-projects directories closest to the token."""
+    token_norm = re.sub(r"[^a-z0-9]", "", token.lower())
+    if not token_norm:
+        return ()
+    candidates: dict[str, int] = {}
+
+    def score(candidate: str) -> int | None:
+        cand_norm = re.sub(r"[^a-z0-9]", "", candidate.lower())
+        if not cand_norm:
+            return None
+        distance = min(_levenshtein(token_norm, cand_norm),
+                       _levenshtein(token_norm, candidate.lower()))
+        prefix = 0
+        while prefix < min(len(token_norm), len(cand_norm)) and token_norm[prefix] == cand_norm[prefix]:
+            prefix += 1
+        substring = token_norm in cand_norm or cand_norm in token_norm
+        # A substantial shared fragment (prefix or substring) always qualifies,
+        # even for long candidates; otherwise fall back to edit distance.
+        threshold = max(2, len(cand_norm) // 3)
+        if not (substring or prefix >= max(2, len(token_norm) // 3)) and distance > threshold:
+            return None
+        return distance * 4 - (prefix * 2 if substring else prefix)
+
+    for profile in PROJECT_PROFILES:
+        for candidate in (profile.project_id, *profile.aliases):
+            value = score(candidate)
+            if value is not None:
+                candidates[candidate] = min(candidates.get(candidate, value), value)
+    for name in _directory_candidates():
+        value = score(name)
+        if value is not None:
+            candidates[name] = min(candidates.get(name, value), value)
+    ranked = sorted(candidates.items(), key=lambda item: (item[1], item[0]))
+    # Collapse space-separated aliases to their hyphenated/ID form so the
+    # suggestion list never mixes two spellings of the same project.
+    by_id: dict[str, str] = {}
+    for profile in PROJECT_PROFILES:
+        by_id[profile.project_id] = profile.project_id
+        for alias in profile.aliases:
+            by_id[alias] = profile.project_id
+    seen: set[str] = set()
+    output: list[str] = []
+    for name, _ in ranked:
+        canonical = by_id.get(name, name)
+        if canonical in seen:
+            continue
+        seen.add(canonical)
+        output.append(canonical)
+        if len(output) >= limit:
+            break
+    return tuple(output)
+
+
+def _unresolved_tokens(message: str) -> list[str]:
+    """Candidate bare project-name tokens not explained by any profile."""
+    resolved = resolve_project_profiles(message)
+    covered: list[str] = []
+    for profile in resolved:
+        covered.extend(profile.aliases)
+    covered.extend(match.group(1) for match in re.finditer(
+        rf"{re.escape(_KNOWN_PROJECT_ROOT)}/([A-Za-z0-9._-]+)", message))
+    lowered = message.lower()
+    tokens: list[str] = []
+    for match in re.finditer(r"@?([A-Za-z][A-Za-z0-9_-]*)", message):
+        token = match.group(0).lstrip("@")
+        lowered_token = token.lower()
+        if lowered_token in _STOPWORD_TOKENS or len(lowered_token) < 4:
+            continue
+        if any(boundary in token for boundary in ("-", "_", ".")):
+            continue
+        if any(re.search(rf"(?<![a-z0-9]){re.escape(alias.lower())}(?![a-z0-9])", lowered)
+               for alias in covered):
+            continue
+        if lowered_token not in tokens:
+            tokens.append(lowered_token)
+    return tokens
+
+
+def resolve_project_resolution(message: str) -> ProjectResolution:
+    """Resolve profiles and surface near-miss project tokens as blockers."""
+    return ProjectResolution(
+        profiles=resolve_project_profiles(message),
+        unresolved=[
+            ProjectUnresolved(token=token, suggestions=_suggest_project_ids(token))
+            for token in _unresolved_tokens(message)
+        ],
+    )
+
+
+def resolve_verified_projects(message: str, directory_names: list[str]) -> ProjectResolution:
+    """Resolve project tags against a host inventory without guessing a path."""
+    names = {name for name in directory_names if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name)}
+    tags = re.findall(r"(?<![\w/])@([A-Za-z][A-Za-z0-9_-]*)", message)
+    explicit = re.findall(r"/opt/dev-projects/([A-Za-z0-9_-]+)(?=[/\s.,:]|$)", message)
+    requested = tags or explicit
+    profiles = resolve_project_profiles(message) if not requested else []
+    unresolved: list[ProjectUnresolved] = []
+    for token in requested:
+        matches = [profile for profile in PROJECT_PROFILES
+                   if token.lower() in {profile.project_id, *profile.aliases}]
+        if matches:
+            profiles.extend(matches)
+        elif token in names:
+            profiles.extend(resolve_project_profiles(f"/opt/dev-projects/{token}"))
+        else:
+            normalized = re.sub(r"[^a-z0-9]", "", token.lower())
+            candidates = tuple(sorted(name for name in names
+                                     if normalized in re.sub(r"[^a-z0-9]", "", name.lower())
+                                     or re.sub(r"[^a-z0-9]", "", name.lower()) in normalized))
+            unresolved.append(ProjectUnresolved(token, candidates or tuple(sorted(names))))
+    verified: dict[str, ProjectProfile] = {}
+    for profile in profiles:
+        if pathlib.PurePosixPath(profile.root).name in names:
+            verified[profile.root] = profile
+        else:
+            unresolved.append(ProjectUnresolved(profile.project_id, tuple(sorted(names))))
+    return ProjectResolution(list(verified.values()), unresolved)
+
+
+def profiles_to_prompt(profiles: list[dict[str, Any]], unresolved: list[ProjectUnresolved] | None = None) -> str:
+    """Render resolved profiles (and unresolved-reference blockers) as context."""
+    if not profiles and not unresolved:
         return ""
-    lines = ["## Project profiles (authoritative operational context)"]
+    lines: list[str] = ["## Project profiles (authoritative operational context)"]
+    lines.append(
+        "Project tags refer to /opt/dev-projects. For a resolved profile, use its canonical "
+        "Root even when a delegated request guesses another path. Verify that root directly "
+        "with list_directory/read_file; do not search all of /opt to prove uniqueness. "
+        "For execute_command, use the canonical Root as working_dir and relative file paths."
+    )
     for profile in profiles:
         lines.extend([
             f"### {profile.get('project_id')}",
@@ -189,4 +414,18 @@ def profiles_to_prompt(profiles: list[dict[str, Any]]) -> str:
         ])
         for note in profile.get("notes", []):
             lines.append(f"- Note: {note}")
+    if not profiles:
+        lines.append("No project profile matched this request; see blockers below if any.")
+    if unresolved:
+        lines.append("")
+        lines.append("## Unresolved project references (blocker — do not guess paths)")
+        for item in unresolved:
+            suggestions = ", ".join(f"@{candidate}" for candidate in item.suggestions) or "no known match"
+            lines.append(
+                f"- The request mentions \"{item.token}\" but no project profile matches it. "
+                f"Registered candidates: {suggestions}. "
+                f"Do NOT invent a filesystem path for it. Stop and ask the user to confirm "
+                f"the intended project, or list {_KNOWN_PROJECT_ROOT}/ to verify. "
+                f"Do not recursively search /opt or inspect unrelated protected directories."
+            )
     return "\n".join(lines)

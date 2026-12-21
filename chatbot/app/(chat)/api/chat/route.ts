@@ -435,7 +435,9 @@ export async function POST(request: Request) {
             },
             platformOperator
               ? { subjectId: session.user.id }
-              : undefined
+              : undefined,
+            latestUserText,
+            session.user.id
           ),
           editDocument: editDocument({ dataStream, session }),
           getWeather,
