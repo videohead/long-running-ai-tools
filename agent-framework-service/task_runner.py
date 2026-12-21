@@ -55,6 +55,7 @@ from pipeline import (
     _extract_text_and_tool_results,
     _final_tool_error,
     _tool_result_failed,
+    _tool_result_nonretryable,
 )
 from pipeline import parse_verdict
 from context_manager import context_manager
@@ -104,6 +105,31 @@ def step_stall_timeout_seconds() -> float:
     except ValueError:
         return 180.0
     return max(value, 0.0)
+
+
+def max_pause_seconds() -> float:
+    """How long a task may sit PAUSED awaiting user input before it is failed.
+
+    Observed live 2026-12-21: a durable task called task_paused 17ms after
+    task_start (project-confirmation blocker) and sat for ~17 MINUTES until the
+    caller's page-abort finally cancelled it -- the chat showed nothing the
+    whole time. A pause is only useful if a human actually answers; in an
+    autonomous/unattended run there is no one to resume it, so waiting forever
+    is indistinguishable from a hang. After this budget the task fails with a
+    clear reason instead of waiting indefinitely.
+
+    HARNESS_MAX_PAUSE_SECONDS overrides; 0 disables (waits forever, old behavior).
+    """
+    raw = os.environ.get("HARNESS_MAX_PAUSE_SECONDS", "300")
+    try:
+        value = float(raw)
+    except ValueError:
+        return 300.0
+    return max(value, 0.0)
+
+
+class _PauseExceededError(Exception):
+    """Raised when a task stays paused past the max-pause budget."""
 
 
 class _StepStalledError(Exception):
@@ -662,6 +688,14 @@ class TaskRunner:
             task.finish_reason = "cancelled"
             task.add_event("task cancelled (asyncio)")
             raise
+        except _PauseExceededError as exc:
+            # A pause-for-input that no one answered within the budget: fail the
+            # task with the blocker reason instead of hanging forever.
+            task.status = FAILED
+            task.error = str(exc)[:500]
+            task.finish_reason = "pause_timeout"
+            task.add_event(f"task failed: {str(exc)[:200]}")
+            logger.warning("task %s failed after unanswered pause: %s", task.task_id, str(exc)[:200])
         except Exception as exc:
             task.status = FAILED
             task.error = str(exc)[:500]
@@ -827,16 +861,21 @@ class TaskRunner:
         self._step_stall_cancel = asyncio.Event()
         failure_counts: dict[str, int] = {}
         intervention_reason: str | None = None
+        # When a tool's failures exceed the policy, this is set to a reason that
+        # FAILS the step (the model must not keep retrying): a non-retryable
+        # error fails immediately, a retryable error fails on the 3rd failure.
+        step_fail_reason: str | None = None
+        TOOL_RETRY_LIMIT = 3
 
         def _record_tool_activity(payload: dict[str, Any]) -> None:
             if payload.get("task_id") != task.task_id:
                 return
-            if intervention_reason:
+            if intervention_reason or step_fail_reason:
                 raise asyncio.CancelledError()
             self._last_tool_activity = time.monotonic()
 
         async def _report_tool_failure(payload: dict[str, Any]) -> None:
-            nonlocal intervention_reason
+            nonlocal intervention_reason, step_fail_reason
             if payload.get("task_id") != task.task_id:
                 return
             tool = str(payload.get("tool") or "unknown")[:80]
@@ -869,12 +908,24 @@ class TaskRunner:
             self._trace("step_tool_failed", step=step.step, tool=tool, error=str(detail)[:500])
             await self._checkpoint()
             failure_counts[tool] = failure_counts.get(tool, 0) + 1
-            if failure_counts[tool] >= 2:
-                intervention_reason = (
-                    f"{tool} failed twice without recovery: {str(detail)[:500]}. "
-                    "Provide a corrected project path or instructions to resume this step, or cancel. "
-                    "Earlier operations may already have changed files."
+            # Policy: a NON-retryable error (SecurityViolation, command-not-found)
+            # fails the step immediately -- retrying a hard failure is the 600s
+            # flail-and-timeout pattern. A retryable error gets TOOL_RETRY_LIMIT
+            # failures before the step quits. Either way the step FAILS fast
+            # (result.status="failed"), which the outer loop's fail_fast() stops on.
+            if _tool_result_nonretryable(raw):
+                step_fail_reason = (
+                    f"step {step.step} aborted: {tool} failed with a non-retryable error: "
+                    f"{str(detail)[:400]}"
                 )
+                self._trace("step_tool_nonretryable", step=step.step, tool=tool)
+                self._step_stall_cancel.set()
+            elif failure_counts[tool] >= TOOL_RETRY_LIMIT:
+                step_fail_reason = (
+                    f"step {step.step} aborted: {tool} failed {failure_counts[tool]} times "
+                    f"(retry limit {TOOL_RETRY_LIMIT}) without recovery: {str(detail)[:300]}"
+                )
+                self._trace("step_tool_retry_exhausted", step=step.step, tool=tool, count=failure_counts[tool])
                 self._step_stall_cancel.set()
 
         context_manager.hooks.register("after_tool_call", _report_tool_failure)
@@ -1036,6 +1087,14 @@ class TaskRunner:
                         )
                         if not done:
                             raise asyncio.TimeoutError
+                        if step_fail_reason:
+                            # A tool exceeded the retry policy: fail the step fast
+                            # instead of pausing for input that never comes or
+                            # flailing until the wall-clock timeout.
+                            result.status = "failed"
+                            result.error = step_fail_reason
+                            self._save_stage_session("generator", generator_session)
+                            return result
                         if intervention_reason:
                             result.status = PAUSED
                             result.error = intervention_reason
@@ -1538,14 +1597,38 @@ class TaskRunner:
         return self._deadline is not None and time.monotonic() >= self._deadline
 
     async def _wait_while_paused(self) -> None:
-        """Block at a step boundary while paused, until resume() or cancel().
+        """Block at a step boundary while paused, until resume(), cancel(), or
+        the max-pause budget expires.
 
         The pause/cancel API has always exposed pause(); without this the loop
         ignored _pause_event entirely and ran a "paused" task to completion.
         Cancellation still wins so a paused task can always be stopped.
+
+        A pause is only useful when a human answers it. In an unattended run a
+        task paused on a confirmation blocker would otherwise wait forever (the
+        17-minute repo-status stall, 2026-12-21), so after max_pause_seconds()
+        the pause gives up and raises _PauseExceededError; the caller fails the
+        task with the blocker reason instead of hanging.
         """
+        budget = max_pause_seconds()
+        if budget <= 0:
+            # Disabled: legacy wait-forever behavior.
+            while not self._pause_event.is_set() and not self._cancel_event.is_set():
+                await self._pause_event.wait()
+            return
+        deadline = time.monotonic() + budget
         while not self._pause_event.is_set() and not self._cancel_event.is_set():
-            await self._pause_event.wait()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _PauseExceededError(
+                    f"task paused awaiting user input for {int(budget)}s with no "
+                    "response; failing instead of waiting indefinitely"
+                )
+            try:
+                await asyncio.wait_for(self._pause_event.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                # Re-evaluate the deadline; raises when the budget is spent.
+                continue
 
 
 # ---------------------------------------------------------------------------

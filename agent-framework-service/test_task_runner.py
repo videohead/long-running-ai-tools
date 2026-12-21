@@ -180,7 +180,11 @@ def _make_runner(*, generator, max_total_seconds: float) -> tuple[TaskRunner, Ta
 
 
 class TaskRunnerTests(unittest.TestCase):
-    def test_repeated_failures_pause_and_resume_same_step_with_correction(self):
+    def test_retryable_tool_fails_step_after_retry_limit(self):
+        # New policy (replaces pause-for-correction): a retryable tool error may
+        # be retried, but on the TOOL_RETRY_LIMIT-th failure the step FAILS fast
+        # (status failed, finish_reason step_failed) and fail_fast() stops the
+        # task -- no 600s flail-and-timeout, no silent pause.
         from context_manager import context_manager
 
         class FailingAgent:
@@ -189,32 +193,62 @@ class TaskRunnerTests(unittest.TestCase):
             async def run(self, prompt, session=None):
                 self.calls += 1
                 if self.calls == 1:
-                    for attempt in range(2):
+                    # 3 retryable failures (no retryable:false, no SecurityViolation).
+                    for _ in range(3):
                         await context_manager.hooks.dispatch("after_tool_call", {
                             "task_id": "t-1", "tool": "execute_command", "success": True,
                             "result": [{"type": "text", "text": '{"error":true,"message":"missing path"}'}],
                         })
+                    # The 3rd failure sets step_fail_reason and cancels the step;
+                    # this wait is interrupted by the cancel.
                     await asyncio.Event().wait()
-                test.assertIn("Use /opt/dev-projects/play-platform", prompt)
                 return SimpleNamespace(messages=[_assistant("done")])
 
-        test = self
         generator = FailingAgent()
         runner, task = _make_runner(generator=generator, max_total_seconds=3600)
 
         async def scenario():
             running = asyncio.create_task(runner.run())
-            await _wait_for(lambda: task.status == PAUSED)
-            self.assertEqual(task.step_results, [])
-            self.assertEqual(generator.calls, 1)
-            self.assertIn("failed twice", task.error)
-            runner.resume("Use /opt/dev-projects/play-platform")
-            await asyncio.wait_for(running, 2)
+            await asyncio.wait_for(running, 5)
 
         with patch.dict(os.environ, {"HARNESS_STEP_STALL_SECONDS": "0"}):
             asyncio.run(scenario())
-        self.assertEqual(task.status, COMPLETED)
-        self.assertEqual(generator.calls, 3)
+        self.assertEqual(task.status, FAILED)
+        self.assertEqual(task.finish_reason, "step_failed")
+        self.assertIn("retry limit", task.error)
+        self.assertIn("execute_command", task.error)
+
+    def test_nonretryable_tool_fails_step_immediately(self):
+        # A non-retryable error (retryable:false, e.g. SecurityViolation /
+        # command-not-found) fails the step on the FIRST failure -- no retries.
+        from context_manager import context_manager
+
+        class FailingAgent:
+            calls = 0
+
+            async def run(self, prompt, session=None):
+                self.calls += 1
+                if self.calls == 1:
+                    await context_manager.hooks.dispatch("after_tool_call", {
+                        "task_id": "t-1", "tool": "git_status", "success": True,
+                        "result": [{"type": "text", "text": '{"error":true,"error_type":"SecurityViolation","retryable":false,"message":"Command not found or not executable: git"}'}],
+                    })
+                    await asyncio.Event().wait()
+                return SimpleNamespace(messages=[_assistant("done")])
+
+        generator = FailingAgent()
+        runner, task = _make_runner(generator=generator, max_total_seconds=3600)
+
+        async def scenario():
+            running = asyncio.create_task(runner.run())
+            await asyncio.wait_for(running, 5)
+
+        with patch.dict(os.environ, {"HARNESS_STEP_STALL_SECONDS": "0"}):
+            asyncio.run(scenario())
+        self.assertEqual(task.status, FAILED)
+        self.assertEqual(task.finish_reason, "step_failed")
+        self.assertIn("non-retryable", task.error)
+        self.assertIn("git_status", task.error)
 
     def test_project_preflight_blocks_planner_until_confirmed(self):
         runner, task = _make_runner(generator=FakeAgent("done"), max_total_seconds=3600)

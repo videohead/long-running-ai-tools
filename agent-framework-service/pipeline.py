@@ -674,6 +674,58 @@ def parse_verdict(text: str) -> tuple[str, str]:
     return verdict, "\n".join(summary_lines[-10:])  # last 10 lines as summary
 
 
+def _estimator_enabled() -> bool:
+    """Estimator stage is opt-in (PIPELINE_ENABLE_ESTIMATOR) so it cannot regress
+    the existing pipeline. Off by default."""
+    return os.environ.get("PIPELINE_ENABLE_ESTIMATOR", "").lower() in ("1", "true", "yes", "on")
+
+
+def _parse_estimate(text: str) -> dict[str, Any] | None:
+    """Extract the ESTIMATE: <json> object from the estimator's output.
+
+    Tolerant like the plan parser: find the ESTIMATE marker, then decode the
+    first balanced JSON object after it. Returns None when absent/malformed --
+    estimation is advisory and must never fail a run.
+    """
+    idx = text.find("ESTIMATE:")
+    if idx < 0:
+        return None
+    tail = text[idx + len("ESTIMATE:"):]
+    start = tail.find("{")
+    if start < 0:
+        return None
+    decoder = json.JSONDecoder()
+    try:
+        obj, _ = decoder.raw_decode(tail[start:])
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _score_estimate_accuracy(
+    estimate: dict[str, Any], stage_timings: dict[str, float]
+) -> dict[str, Any]:
+    """Score an estimate against measured stage durations.
+
+    The generator stage dominates wall-clock time, so compare the estimate's
+    total_duration_s to the generator's measured duration. Ratio >1 means the
+    run overran its estimate (candidate stall or bad estimate); <1 means it
+    finished faster than predicted.
+    """
+    predicted = estimate.get("total_duration_s")
+    actual = stage_timings.get("generator")
+    result: dict[str, Any] = {
+        "predicted_duration_s": predicted,
+        "actual_generator_s": actual,
+        "overrun_risk": estimate.get("overrun_risk"),
+    }
+    if isinstance(predicted, (int, float)) and predicted > 0 and isinstance(actual, (int, float)):
+        ratio = round(actual / predicted, 2)
+        result["duration_ratio"] = ratio
+        result["overran"] = ratio > 1.25  # >25% over estimate counts as an overrun
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Stage agent builders
 # ---------------------------------------------------------------------------
@@ -890,6 +942,54 @@ async def run_pipeline(
     )
 
     # ------------------------------------------------------------------
+    # Optional Stage 1.5: Estimator (pre-execution cost/duration prediction)
+    # ------------------------------------------------------------------
+    estimate: dict[str, Any] | None = None
+    if estimator_agent is not None and _estimator_enabled():
+        _trace("estimator", "stage_start", plan_steps=len(plan.steps))
+        _progress("estimator", last_event="estimating cost/duration", iteration=0)
+        estimator_start = time.monotonic()
+        estimator_input = (
+            "Estimate the duration and token cost of this execution plan.\n\n"
+            f"Original request:\n{message}\n\n{plan.to_prompt()}"
+        )
+        try:
+            with start_span(
+                "agent.stage.estimator",
+                attributes={"chat.id": session_id, "run.id": run_id, "stage": "estimator"},
+            ):
+                async with asyncio.timeout(ESTIMATOR_CONFIG.max_seconds):
+                    estimator_result: AgentResponse = await estimator_agent.run(
+                        estimator_input
+                    )
+            estimate = _parse_estimate(_extract_text(estimator_result))
+            if estimate:
+                _trace(
+                    "estimator",
+                    "stage_finish",
+                    total_duration_s=estimate.get("total_duration_s"),
+                    total_tokens=estimate.get("total_tokens"),
+                    overrun_risk=estimate.get("overrun_risk"),
+                )
+                _progress(
+                    "estimator",
+                    last_event=(
+                        f"estimate: ~{estimate.get('total_duration_s')}s / "
+                        f"~{estimate.get('total_tokens')} tokens "
+                        f"({estimate.get('overrun_risk', '?')} risk)"
+                    ),
+                    iteration=0,
+                )
+            else:
+                _trace("estimator", "parse_failed")
+        except Exception as exc:
+            # Estimation is advisory: never fail the run over it.
+            logger.warning("estimator stage failed (non-fatal): %s", exc)
+            _trace("estimator", "stage_error", error=str(exc)[:200])
+        finally:
+            stage_timings["estimator"] = round(time.monotonic() - estimator_start, 1)
+
+    # ------------------------------------------------------------------
     # Stage 2: Generator
     # ------------------------------------------------------------------
     _trace("generator", "stage_start", plan_steps=len(plan.steps))
@@ -1068,6 +1168,12 @@ async def run_pipeline(
         stage_timings=stage_timings,
     )
 
+    # Estimate-vs-actual: compare the pre-execution prediction to the measured
+    # stage durations so the caller can see calibration and overruns. Token
+    # actuals come from the run-ledger at the task_runner level; here we score
+    # duration, which is the stall signal.
+    estimate_accuracy = _score_estimate_accuracy(estimate, stage_timings) if estimate else None
+
     return PipelineResult(
         plan_text=plan_text,
         plan=plan,
@@ -1079,6 +1185,8 @@ async def run_pipeline(
         finish_reason=finish_reason,
         stage_timings=stage_timings,
         response=final_response,
+        estimate=estimate,
+        estimate_accuracy=estimate_accuracy,
     )
 
 
@@ -1288,6 +1396,40 @@ def _tool_result_failed(raw: Any) -> bool:
         return _tool_result_failed(decoded)
     if isinstance(decoded, list):
         return _tool_result_failed(decoded)
+    return False
+
+
+def _tool_result_nonretryable(raw: Any) -> bool:
+    """True when a tool result is a HARD failure the model cannot recover from.
+
+    Security violations (SecurityViolation, "command not found or not
+    executable", path-access denials) are reported by the MCP tool_error wrapper
+    with ``retryable: false``. Letting the model retry these is the 101-to-0
+    pattern: step 1 hits a non-retryable error, the model flails/retries for the
+    full wall-clock budget, and only the timeout finally stops the run. The
+    caller should fail the step fast instead.
+    """
+    if isinstance(raw, (list, tuple)):
+        return any(_tool_result_nonretryable(item) for item in raw)
+    if getattr(raw, "type", None) == "text":
+        return _tool_result_nonretryable(getattr(raw, "text", ""))
+    if isinstance(raw, dict):
+        if raw.get("type") == "text":
+            return _tool_result_nonretryable(raw.get("text", ""))
+        if raw.get("error") is True and raw.get("retryable") is False:
+            return True
+        # Some wrappers omit retryable but name the violation type.
+        etype = str(raw.get("error_type") or "")
+        if "SecurityViolation" in etype:
+            return True
+        return False
+    text = raw if isinstance(raw, str) else json.dumps(raw, default=str)
+    try:
+        decoded = json.loads(text)
+    except (TypeError, ValueError):
+        return False
+    if isinstance(decoded, (dict, list)):
+        return _tool_result_nonretryable(decoded)
     return False
 
 

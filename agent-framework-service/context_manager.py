@@ -93,6 +93,54 @@ HookName = Literal[
 Hook = Callable[[dict[str, Any]], Awaitable[None] | None]
 
 
+import re as _re
+
+# The Qwen4/Hermes tool-call format leaks its XML parameter markup into argument
+# VALUES: a value arrives as "realvalue\n</parameter>\n<parameter=name>\nrealvalue"
+# (the value duplicated around the tags). This produced live failures like a
+# working_dir of "/opt/dev-projects/play-platform\n</parameter>\n<parameter=...".
+# Strip the tags and collapse the duplication so the tool gets the clean value.
+_XML_PARAM_TAG = _re.compile(r"</?parameter\s*=\s*[^>]+>|</?parameter>")
+
+
+def _sanitize_arg_value(value: Any) -> Any:
+    """Clean a single tool-call argument value of leaked Hermes/XML parameter tags."""
+    if not isinstance(value, str) or "<parameter" not in value and "</parameter" not in value:
+        return value
+    # Remove the tag lines entirely, then drop empty lines the removal leaves.
+    lines = [ln for ln in _XML_PARAM_TAG.sub("", value).splitlines() if ln.strip()]
+    if not lines:
+        return value
+    # The leaked form duplicates the real value around the tags; after stripping,
+    # the same line may repeat. Collapse consecutive duplicates and, if every
+    # remaining line is identical, return just one.
+    deduped: list[str] = []
+    for ln in lines:
+        if not deduped or deduped[-1] != ln:
+            deduped.append(ln)
+    if deduped and all(ln == deduped[0] for ln in deduped):
+        return deduped[0]
+    return "\n".join(deduped)
+
+
+def sanitize_tool_arguments(arguments: Any) -> tuple[Any, bool]:
+    """Sanitize a tool-call arguments mapping of leaked XML parameter tags.
+
+    Returns (cleaned_arguments, changed). Only touches string values; a dict is
+    cleaned per-key, anything else passes through unchanged.
+    """
+    if not isinstance(arguments, dict):
+        return arguments, False
+    changed = False
+    cleaned: dict[str, Any] = {}
+    for key, val in arguments.items():
+        new_val = _sanitize_arg_value(val)
+        if new_val != val:
+            changed = True
+        cleaned[key] = new_val
+    return cleaned, changed
+
+
 class HookRegistry:
     """Register async or sync callbacks for model and tool lifecycle events."""
 
@@ -160,6 +208,22 @@ class _LifecycleMiddleware(ChatMiddleware, FunctionMiddleware):
         if isinstance(context, FunctionInvocationContext):
             function = getattr(context, "function", None)
             name = getattr(function, "name", "unknown")
+            # Sanitize leaked XML parameter tags in the model's argument values
+            # BEFORE the tool runs, so a malformed Qwen4/Hermes tool call does
+            # not reach the tool with a garbage value (e.g. a working_dir with
+            # embedded </parameter> markup). Cleaned args are written back onto
+            # the context so the tool sees the repaired value.
+            raw_args = getattr(context, "arguments", None)
+            cleaned_args, args_changed = sanitize_tool_arguments(raw_args)
+            if args_changed:
+                try:
+                    setattr(context, "arguments", cleaned_args)
+                    logger.warning(
+                        "sanitized malformed tool-call arguments for %s (stripped leaked XML parameter markup)",
+                        name,
+                    )
+                except Exception:  # noqa: BLE001 - never block a tool call on sanitation
+                    cleaned_args = raw_args
             payload = {
                 "session_id": binding.session_id,
                 "run_id": binding.run_id,
@@ -167,7 +231,8 @@ class _LifecycleMiddleware(ChatMiddleware, FunctionMiddleware):
                 "task_id": binding.task_id,
                 "subject_id": binding.subject_id,
                 "tool": name,
-                "arguments": getattr(context, "arguments", None),
+                "arguments": cleaned_args,
+                "arguments_sanitized": args_changed,
             }
             await self._manager.hooks.dispatch("before_tool_call", payload)
             try:

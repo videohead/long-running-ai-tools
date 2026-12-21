@@ -1001,12 +1001,26 @@ class SecureUbuntuController:
                     break
 
             self.audit_logger.log_file_access("SEARCH", canonical_root, self.current_user, True)
-            return {
+            # Model-friendly shape: lead with a flat `files` list of paths (the
+            # common case), and only include a truncation note when the result
+            # really was cut. A bare "truncated": false field caused models to
+            # misread a COMPLETE result as truncated, so omit it when complete.
+            result: Dict[str, Any] = {
                 "root": self.security_checker.display_path(canonical_root),
                 "count": len(matches),
-                "truncated": truncated,
+                "complete": not truncated,
+                # Flat path list first: what the model usually wants next.
+                "files": [m["path"] for m in matches],
+                # Full entries (with content-match excerpts when grepping).
                 "results": matches,
             }
+            if truncated:
+                result["truncated"] = True
+                result["note"] = (
+                    f"Result capped at {max_results} matches; narrow the root, "
+                    "pattern, or content query to see the rest."
+                )
+            return result
         except SecurityViolation as e:
             self.audit_logger.log_security_violation("SEARCH_BLOCKED", self.current_user, str(e))
             raise
@@ -1140,6 +1154,148 @@ class SecureUbuntuController:
         updated = content.replace(old_string, new_string, -1 if replace_all else 1)
         self.write_file(file_path, updated)
         return {"success": True, "path": file_path, "replacements": occurrences if replace_all else 1}
+
+    def apply_patch(self, edits: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Apply a structured multi-hunk, multi-file edit in ONE call, atomically.
+
+        Replaces the slow, error-prone pattern of many update_file/write_file
+        turns (and shell heredocs) when the model needs to make several anchored
+        edits across one or more files. EVERY file and EVERY hunk is validated
+        before ANY write happens: each file is read once and each hunk's `old`
+        must occur exactly once in that file's (progressively-updated) content.
+        If any hunk fails validation, nothing is written and the error names the
+        offending file/hunk. On success each file is written via the atomic
+        backup+temp-move path.
+
+        edits: [{"path": str, "hunks": [{"old": str, "new": str}, ...]}, ...]
+        """
+        if not isinstance(edits, list) or not edits:
+            raise ValueError("edits must be a non-empty list")
+
+        # Phase 1: read + validate everything, building the new contents.
+        planned: List[Dict[str, Any]] = []
+        for fi, edit in enumerate(edits):
+            path = edit.get("path") if isinstance(edit, dict) else None
+            hunks = edit.get("hunks") if isinstance(edit, dict) else None
+            if not path or not isinstance(hunks, list) or not hunks:
+                raise ValueError(f"edits[{fi}] must have a path and a non-empty hunks list")
+            content = self.read_file(str(path))  # validates access + existence
+            for hi, hunk in enumerate(hunks):
+                old = hunk.get("old") if isinstance(hunk, dict) else None
+                new = hunk.get("new") if isinstance(hunk, dict) else None
+                if not old or new is None:
+                    raise ValueError(f"edits[{fi}].hunks[{hi}] must have non-empty 'old' and a 'new'")
+                count = content.count(old)
+                if count == 0:
+                    raise ValueError(
+                        f"edits[{fi}].hunks[{hi}]: old text not found in {path} "
+                        f"(hunk may be stale; re-read the file with read_file/search_files first)"
+                    )
+                if count > 1:
+                    raise ValueError(
+                        f"edits[{fi}].hunks[{hi}]: old text occurs {count} times in {path}; "
+                        "provide more surrounding context to make it unique"
+                    )
+                content = content.replace(old, new, 1)
+            planned.append({"path": str(path), "content": content, "hunks": len(hunks)})
+
+        # Phase 2: all validated — write each file atomically.
+        for item in planned:
+            self.write_file(item["path"], item["content"])
+
+        self.audit_logger.log_file_access("APPLY_PATCH", f"{len(planned)} files", self.current_user, True)
+        return {
+            "success": True,
+            "files_changed": len(planned),
+            "total_hunks": sum(p["hunks"] for p in planned),
+            "paths": [self.security_checker.display_path(p["path"]) for p in planned],
+        }
+
+    async def git_status(self, path: str = "/opt") -> Dict[str, Any]:
+        """Structured git overview of a repo in ONE call.
+
+        Replaces the chain of `git status` / `git branch` / `git log -1` /
+        `git diff --stat` round trips the dev loop otherwise makes. Read-only;
+        runs the git CLI directly (it is on the sandbox whitelist) and returns
+        parsed fields rather than raw text to re-parse.
+        """
+        repo = self.security_checker.validate_path_access(path, "read")
+        if not (Path(repo).is_dir()):
+            raise ValueError(f"Not a directory: {repo}")
+
+        async def _git(*args: str) -> Dict[str, Any]:
+            return await self.execute_command("git " + " ".join(args), working_dir=repo)
+
+        async def _out(*args: str) -> str:
+            res = await _git(*args)
+            return (res.get("stdout") or "").strip()
+
+        # rev-parse confirms it is a repo and locates the top level.
+        top = await _out("rev-parse --show-toplevel")
+        if not top:
+            raise ValueError(f"Not a git repository: {repo}")
+        branch = await _out("rev-parse --abbrev-ref HEAD")
+        last = await _out("log -1 --pretty=%h %s (%cr)")
+        porcelain = await _out("status --porcelain")
+        diffstat = await _out("diff --stat HEAD")
+        changes = [l for l in porcelain.splitlines() if l.strip()]
+        staged = sum(1 for l in changes if l[:1] not in (" ", "?"))
+        unstaged = sum(1 for l in changes if len(l) > 1 and l[1:2] != " ")
+        untracked = sum(1 for l in changes if l.startswith("??"))
+        self.audit_logger.log_file_access("GIT_STATUS", top, self.current_user, True)
+        return {
+            "repo": self.security_checker.display_path(top),
+            "branch": branch,
+            "detached": branch == "HEAD",
+            "last_commit": last,
+            "clean": not changes,
+            "staged": staged,
+            "unstaged": unstaged,
+            "untracked": untracked,
+            "changed_files": [self.security_checker.display_path(l[3:]) for l in changes][:100],
+            "diff_stat": diffstat[:4000],
+        }
+
+    async def run_tests(self, path: str, command: str, timeout: int = 300) -> Dict[str, Any]:
+        """Run a project's test/build command and return a parsed pass/fail summary.
+
+        Replaces ad-hoc `execute_command` test runs whose raw output the model
+        then has to eyeball. Runs the given test command in the project dir
+        (one executable; e.g. 'pytest -q' or 'docker exec <c> npm test' for a
+        containerized toolchain), then extracts a concise result: exit code,
+        duration, and a tail of the output plus any parsed pass/fail counts.
+        """
+        repo = self.security_checker.validate_path_access(path, "read")
+        if not Path(repo).is_dir():
+            raise ValueError(f"Not a directory: {repo}")
+        timeout = max(1, min(int(timeout), self.security_policy.max_command_timeout))
+        started = time.monotonic()
+        res = await self.execute_command(command, working_dir=repo)
+        duration_s = round(time.monotonic() - started, 1)
+        stdout = res.get("stdout") or ""
+        stderr = res.get("stderr") or ""
+        combined = f"{stdout}\n{stderr}"
+        rc = res.get("return_code")
+        # Best-effort pass/fail extraction across common runners (pytest, jest,
+        # unittest, cargo). Falls back to exit-code classification.
+        passed = failed = None
+        m = re.search(r"(\d+) passed", combined)
+        if m:
+            passed = int(m.group(1))
+        m = re.search(r"(\d+) failed", combined)
+        if m:
+            failed = int(m.group(1))
+        self.audit_logger.log_file_access("RUN_TESTS", repo, self.current_user, rc == 0)
+        return {
+            "path": self.security_checker.display_path(repo),
+            "command": command,
+            "success": rc == 0,
+            "return_code": rc,
+            "duration_s": duration_s,
+            "passed": passed,
+            "failed": failed,
+            "output_tail": combined[-4000:],
+        }
 
     def create_directory(self, path: str, parents: bool = True) -> Dict[str, Any]:
         """Create a directory after validating its destination and parent."""
@@ -1878,6 +2034,59 @@ def create_ubuntu_mcp_server(security_policy: SecurityPolicy) -> MCPServer:
             return json.dumps(controller.update_file(file_path, old_string, new_string, replace_all), indent=2)
         except Exception as error:
             return tool_error("update_file", error)
+
+    @mcp.tool("apply_patch")
+    async def apply_patch(edits: List[Dict[str, Any]]) -> str:
+        """Apply a structured multi-hunk, multi-file edit in ONE call, atomically.
+        Prefer this over many update_file/write_file turns or shell heredocs when
+        making several anchored edits. Every file and hunk is validated before ANY
+        write; if any hunk's old text is missing or non-unique, nothing is written
+        and the error names the file/hunk. Re-read files first so hunks are current.
+
+        Args:
+            edits: [{"path": str, "hunks": [{"old": str, "new": str}, ...]}, ...]
+        Returns:
+            A JSON string with files_changed, total_hunks, and the changed paths.
+        """
+        try:
+            return json.dumps(controller.apply_patch(list(edits)), indent=2)
+        except Exception as error:
+            return tool_error("apply_patch", error)
+
+    @mcp.tool("git_status")
+    async def git_status(path: str = "/opt") -> str:
+        """Structured git overview of a repo in ONE call (branch, last commit,
+        staged/unstaged/untracked counts, changed files, diff stat). Prefer this
+        over chaining git status/branch/log/diff via execute_command.
+
+        Args:
+            path: Repo directory (must be a git repository).
+        Returns:
+            A JSON string with branch, last_commit, clean, counts, changed_files, diff_stat.
+        """
+        try:
+            return json.dumps(await controller.git_status(path), indent=2)
+        except Exception as error:
+            return tool_error("git_status", error)
+
+    @mcp.tool("run_tests")
+    async def run_tests(path: str, command: str, timeout: int = 300) -> str:
+        """Run a project's test/build command and return a parsed pass/fail summary.
+        Prefer this over ad-hoc execute_command test runs. For a project with its
+        own container toolchain, pass a docker exec command (e.g. 'docker exec <c>
+        npm test'). Read the project's AGENTS.md for the right command first.
+
+        Args:
+            path: Project directory to run in.
+            command: One test command (no shell syntax), e.g. 'pytest -q'.
+            timeout: Seconds before the command is killed (capped by policy).
+        Returns:
+            A JSON string with success, return_code, duration_s, passed/failed counts, output_tail.
+        """
+        try:
+            return json.dumps(await controller.run_tests(path, command, timeout), indent=2)
+        except Exception as error:
+            return tool_error("run_tests", error)
 
     @mcp.tool("create_directory")
     async def create_directory(path: str, parents: bool = True) -> str:

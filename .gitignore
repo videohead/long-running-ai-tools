@@ -55,6 +55,7 @@ filebrowser/data/
 **/test-results/
 **/playwright-report/
 **/blob-report/
+/test-utilities/eval-results
 
 # Logs, local databases, and process files
 **/*.log

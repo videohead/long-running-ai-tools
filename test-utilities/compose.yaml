@@ -131,3 +131,50 @@ services:
       - /app/.next:size=512m,mode=1777
     security_opt:
       - no-new-privileges:true
+
+  # Autonomous prompt-sequence evaluation against the LIVE deployment. Runs the
+  # eval config (not the default pnpm test), drives the real UI over TLS with a
+  # fixed prompt set, and writes an auditable JSONL log + screenshots + traces
+  # to a bind-mounted results dir the operator can review afterward.
+  chatbot-eval:
+    build:
+      context: ../chatbot
+      dockerfile: Dockerfile
+      target: test-dependencies
+    image: local/core-services-chatbot-tests:${CHATBOT_TEST_DEPS_TAG:-latest}
+    entrypoint:
+      [
+        "pnpm",
+        "exec",
+        "playwright",
+        "test",
+        "--config=playwright.eval.config.ts",
+      ]
+    volumes:
+      - ../chatbot/app:/app/app:ro
+      - ../chatbot/artifacts:/app/artifacts:ro
+      - ../chatbot/components:/app/components:ro
+      - ../chatbot/config:/app/config:ro
+      - ../chatbot/hooks:/app/hooks:ro
+      - ../chatbot/lib:/app/lib:ro
+      - ../chatbot/public:/app/public:ro
+      - ../chatbot/tests:/app/tests:ro
+      - ../chatbot/package.json:/app/package.json:ro
+      - ../chatbot/tsconfig.json:/app/tsconfig.json:ro
+      - ../chatbot/next.config.ts:/app/next.config.ts:ro
+      - ../chatbot/next-env.d.ts:/app/next-env.d.ts:ro
+      - ../chatbot/playwright.eval.config.ts:/app/playwright.eval.config.ts:ro
+      - ./eval-results:/eval-results
+    environment:
+      NEXT_TELEMETRY_DISABLED: "1"
+      EVAL_BASE_URL: ${EVAL_BASE_URL:-https://videohead.duckdns.org}
+      EVAL_EMAIL: ${EVAL_EMAIL:-smoke-test@playwright.com}
+      EVAL_PASSWORD: ${EVAL_PASSWORD:-SmokeTest123!}
+      EVAL_HARNESS_URL: ${EVAL_HARNESS_URL:-http://127.0.0.1:8000}
+      EVAL_AUDIT_DIR: /eval-results
+    network_mode: host
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    security_opt:
+      - no-new-privileges:true

@@ -321,9 +321,18 @@ function ResumeDelegationControl({ chatId }: { chatId: string }) {
 function WaitingText() {
   const { waitingStatus } = useDataStream();
   const waitingText = waitingStatus?.message ?? "Waiting...";
+  // Live token burn on the plain-chat path: the route streams runnerTokensPerS
+  // and tokensUsed in the waiting status, but this component previously only
+  // rendered the message string, so the rate never displayed for non-delegated
+  // chats. Render it like the delegation card's "N tok/s" strip.
+  const runnerTokensPerS = waitingStatus?.runnerTokensPerS;
+  const tokensUsed = waitingStatus?.tokensUsed;
+  const showRate =
+    typeof runnerTokensPerS === "number" && runnerTokensPerS > 0;
+  const showTokens = typeof tokensUsed === "number" && tokensUsed > 0;
 
   return (
-    <div className="flex min-h-[calc(13px*1.65)] min-w-0 items-center text-[13px] leading-[1.65]">
+    <div className="flex min-h-[calc(13px*1.65)] min-w-0 flex-wrap items-center gap-x-2 text-[13px] leading-[1.65]">
       <Shimmer
         as="span"
         className="font-medium whitespace-normal break-words"
@@ -331,6 +340,16 @@ function WaitingText() {
       >
         {waitingText}
       </Shimmer>
+      {showRate || showTokens ? (
+        <span
+          className="inline-flex shrink-0 items-center gap-1 font-mono text-muted-foreground/70 text-xs"
+          data-testid="waiting-token-rate"
+        >
+          {showRate ? `${runnerTokensPerS.toFixed(0)} tok/s` : null}
+          {showRate && showTokens ? " · " : null}
+          {showTokens ? `${tokensUsed.toLocaleString()} tokens` : null}
+        </span>
+      ) : null}
     </div>
   );
 }

@@ -5,7 +5,9 @@
     "allowed_commands": [
       "ls", "cat", "echo", "pwd", "whoami", "date", "uname",
       "grep", "head", "tail", "wc", "sort", "uniq", "cut",
-      "find", "which", "file", "stat", "du", "df", "apt", "docker"
+      "find", "which", "file", "stat", "du", "df", "apt", "docker",
+      "git", "python3", "python", "pytest", "node", "npm", "npx",
+      "pnpm", "yarn", "make", "go", "cargo"
     ],
     "forbidden_commands": [
       "rm", "rmdir", "dd", "mkfs", "fdisk", "cfdisk", "shutdown",

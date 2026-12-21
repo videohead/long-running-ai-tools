@@ -19,6 +19,8 @@ Commands:
   langgraph-e2e     Run the live Agent Framework retrieval graph canary.
   chatbot-unit      Run the chatbot Node unit suite.
   chatbot-e2e       Run the chatbot Playwright suite against the live stack.
+  chatbot-eval      Autonomous prompt-sequence eval on the live UI; writes an
+                    auditable JSONL log + screenshots to test-utilities/eval-results.
   all               Run task-platform, agent-framework, and chatbot-unit.
   build             Build all test images without running tests.
 
@@ -80,7 +82,7 @@ fi
 
 case "$command" in
   list)
-    printf '%s\n' task-platform agent-framework langgraph-e2e chatbot-unit chatbot-e2e
+    printf '%s\n' task-platform agent-framework langgraph-e2e chatbot-unit chatbot-e2e chatbot-eval
     ;;
   task-platform)
     run_task_platform "$@"
@@ -95,6 +97,11 @@ case "$command" in
     ;;
   chatbot-unit|chatbot-e2e)
     run_chatbot "$command" "$@"
+    ;;
+  chatbot-eval)
+    mkdir -p "$root/test-utilities/eval-results"
+    prepare_chatbot_dependencies chatbot-eval
+    compose run --rm chatbot-eval "$@"
     ;;
   all)
     run_task_platform
