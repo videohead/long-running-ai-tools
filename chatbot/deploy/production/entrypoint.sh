@@ -5,6 +5,21 @@ umask 077
 read_secret() {
   variable_name="$1"
   secret_path="$2"
+  prefer_env="${3:-no}"
+
+  # Only when prefer_env=yes: a value already in the environment (e.g. from
+  # .env.local via compose env_file) wins over the secret file. This is scoped
+  # to LITELLM_API_KEY so the chatbot's LiteLLM key can live in .env without a
+  # root-owned secret file. Other secrets (postgres password, auth secret) must
+  # keep reading from their files: their .env values use dotenv \$ escaping that
+  # does NOT decode through the environment, so preferring env there breaks auth.
+  if [ "$prefer_env" = "yes" ]; then
+    eval "current_value=\${$variable_name:-}"
+    if [ -n "$current_value" ]; then
+      unset current_value
+      return 0
+    fi
+  fi
 
   if [ ! -f "$secret_path" ] || [ ! -s "$secret_path" ]; then
     echo "Required secret file for $variable_name is missing or empty." >&2
@@ -17,7 +32,7 @@ read_secret() {
 }
 
 read_secret AUTH_SECRET "${AUTH_SECRET_FILE:-/run/secrets/chatbot-auth-secret}"
-read_secret LITELLM_API_KEY "${LITELLM_API_KEY_FILE:-/run/secrets/litellm-client-key}"
+read_secret LITELLM_API_KEY "${LITELLM_API_KEY_FILE:-/run/secrets/litellm-client-key}" yes
 read_secret CHATBOT_POSTGRES_PASSWORD \
   "${CHATBOT_POSTGRES_PASSWORD_FILE:-/run/secrets/chatbot-postgres-password}"
 

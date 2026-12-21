@@ -105,6 +105,11 @@ class PlatformTaskState:
     # "error": bool}. Empty on older persisted states (from_dict tolerates
     # the missing key).
     tool_activity: list[dict[str, Any]] = field(default_factory=list)
+    # Per-call run ledger mirrored from task_runner TaskState.call_ledger:
+    # {seq, kind: tool|model, name, step, ms, error, tokens}. The traceable
+    # per-call account (latency + tokens) that makes stalls/slow tools and
+    # per-stage token cost measurable. Empty on older persisted states.
+    call_ledger: list[dict[str, Any]] = field(default_factory=list)
     # The generator's live narration: the most recent text-delta fragments of
     # the currently-running step, mirrored from the underlying task_runner
     # TaskState.narration by _enrich_with_live_progress. This is the
@@ -634,6 +639,10 @@ class PlatformTaskCoordinator:
         # what the run is actually doing (which tools, how many, any failures)
         # instead of only step titles and elapsed time.
         state.tool_activity = list(getattr(inner, "tool_activity", []) or [])[-60:]
+        # Mirror the per-call run ledger (latency + tokens per call) so the
+        # polling endpoints and chatbot card can surface per-call timing and
+        # token cost, making stalls and slow tools measurable.
+        state.call_ledger = list(getattr(inner, "call_ledger", []) or [])[-120:]
         # Mirror the generator's live narration (streamed text fragments of
         # the running step) so the card can show "thinking out loud" progress
         # instead of a static title for minutes.

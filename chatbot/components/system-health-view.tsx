@@ -160,17 +160,18 @@ export function SystemHealthView({
 
               <div className="overflow-x-auto">
                 <div className="min-w-[42rem]">
-                  <div className="grid grid-cols-[7rem_minmax(14rem,1fr)_6rem_7rem_7rem_6rem] gap-3 border-b border-border/60 px-4 py-2 text-xs font-semibold uppercase text-muted-foreground">
+                  <div className="grid grid-cols-[7rem_minmax(14rem,1fr)_6rem_7rem_7rem_6rem_6rem] gap-3 border-b border-border/60 px-4 py-2 text-xs font-semibold uppercase text-muted-foreground">
                     <span>Client</span>
                     <span>Model</span>
                     <span>Requests</span>
                     <span>Input</span>
                     <span>Output</span>
                     <span>Spend</span>
+                    <span>Live</span>
                   </div>
                   {usage.models.map((row) => (
                     <div
-                      className="grid grid-cols-[7rem_minmax(14rem,1fr)_6rem_7rem_7rem_6rem] gap-3 border-b border-border/40 px-4 py-3 text-sm last:border-b-0"
+                      className="grid grid-cols-[7rem_minmax(14rem,1fr)_6rem_7rem_7rem_6rem_6rem] gap-3 border-b border-border/40 px-4 py-3 text-sm last:border-b-0"
                       key={`${row.client}-${row.model}`}
                     >
                       <span className="text-muted-foreground">
@@ -190,6 +191,19 @@ export function SystemHealthView({
                       </span>
                       <span className="font-mono">
                         {formatSpend(row.spend)}
+                      </span>
+                      <span className="font-mono">
+                        {typeof row.liveTokensPerS === "number" ? (
+                          <span
+                            className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400"
+                            title="Actively generating right now (recent output-token rate)"
+                          >
+                            <Activity className="size-3 animate-pulse" />
+                            {row.liveTokensPerS.toFixed(0)} tok/s
+                          </span>
+                        ) : (
+                          <span className="text-muted-foreground/50">—</span>
+                        )}
                       </span>
                     </div>
                   ))}

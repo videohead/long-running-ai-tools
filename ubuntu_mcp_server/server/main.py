@@ -6,6 +6,7 @@ Provides safe, controlled access with comprehensive security protections.
 """
 
 import asyncio
+import fnmatch
 import json
 import logging
 import os
@@ -879,6 +880,178 @@ class SecureUbuntuController:
             self.logger.error(f"File read failed for '{file_path}': {e}")
             raise
 
+    # Directories never descended into during search: VCS internals, dependency
+    # and build caches. Pruning these keeps a scoped search fast and quiet.
+    _SEARCH_PRUNE_DIRS = frozenset({
+        ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
+        ".idea", ".vscode", "dist", "build", ".next", ".cache", "target",
+        "models", "output", "temp_downloads", ".pytest_cache", ".mypy_cache",
+    })
+    _SEARCH_MAX_RESULTS = 200
+    _SEARCH_MAX_DEPTH = 12
+    _SEARCH_MAX_GREP_BYTES = 2 * 1024 * 1024  # skip content-grep on huge files
+
+    def search_files(
+        self,
+        root: str,
+        pattern: Optional[str] = None,
+        content: Optional[str] = None,
+        file_glob: Optional[str] = None,
+        max_results: int = _SEARCH_MAX_RESULTS,
+        max_depth: int = _SEARCH_MAX_DEPTH,
+        include_hidden: bool = False,
+        context_lines: int = 0,
+    ) -> Dict[str, Any]:
+        """
+        Find files by name/glob and/or content in ONE call, scoped to an
+        allowed root. Replaces the slow pattern of iterative list_directory
+        round-trips or filesystem-wide `find` via execute_command.
+
+        - pattern: substring or glob matched against the file NAME
+          (e.g. "config" or "*.md"). Case-insensitive substring unless it
+          contains glob metacharacters (* ? [).
+        - content: substring (case-insensitive) searched inside each candidate
+          file. When provided, returns matching line excerpts.
+        - file_glob: restrict which files are content-grepped (e.g. "*.py").
+        Returns display (host-facing) paths so the model can read them next.
+        """
+        try:
+            canonical_root = self.security_checker.validate_path_access(root, "read")
+            root_obj = Path(canonical_root)
+            if not root_obj.is_dir():
+                raise ValueError(f"Search root is not a directory: {canonical_root}")
+
+            max_results = max(1, min(int(max_results), self._SEARCH_MAX_RESULTS))
+            max_depth = max(1, min(int(max_depth), self._SEARCH_MAX_DEPTH))
+            context_lines = max(0, min(int(context_lines), 5))
+
+            name_is_glob = bool(pattern) and any(c in pattern for c in "*?[")
+            name_sub = None if name_is_glob else (pattern.lower() if pattern else None)
+            content_sub = content.lower() if content else None
+
+            matches: List[Dict[str, Any]] = []
+            truncated = False
+            root_depth = len(root_obj.parts)
+
+            for dirpath, dirnames, filenames in os.walk(canonical_root):
+                current = Path(dirpath)
+                depth = len(current.parts) - root_depth
+                # Prune: noisy dirs always, hidden dirs unless requested, and
+                # anything beyond max_depth.
+                dirnames[:] = [
+                    d for d in dirnames
+                    if d not in self._SEARCH_PRUNE_DIRS
+                    and (include_hidden or not d.startswith("."))
+                    and depth < max_depth
+                ]
+
+                for name in filenames:
+                    if not include_hidden and name.startswith("."):
+                        continue
+                    # Name / glob filter
+                    if name_is_glob:
+                        if not fnmatch.fnmatch(name.lower(), pattern.lower()):
+                            continue
+                    elif name_sub and name_sub not in name.lower():
+                        continue
+                    # Content-grep file-type filter
+                    if content_sub and file_glob and not fnmatch.fnmatch(name.lower(), file_glob.lower()):
+                        continue
+
+                    fpath = current / name
+                    try:
+                        if fpath.is_symlink() or not fpath.is_file():
+                            continue
+                    except OSError:
+                        continue
+
+                    entry: Dict[str, Any] = {
+                        "path": self.security_checker.display_path(str(fpath)),
+                        "name": name,
+                    }
+
+                    if content_sub:
+                        try:
+                            if fpath.stat().st_size > self._SEARCH_MAX_GREP_BYTES:
+                                continue
+                            with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+                                lines = fh.read().splitlines()
+                        except OSError:
+                            continue
+                        hits = []
+                        for idx, line in enumerate(lines):
+                            if content_sub in line.lower():
+                                lo = max(0, idx - context_lines)
+                                hi = min(len(lines), idx + context_lines + 1)
+                                hits.append({
+                                    "line": idx + 1,
+                                    "excerpt": "\n".join(lines[lo:hi])[:500],
+                                })
+                                if len(hits) >= 5:
+                                    break
+                        if not hits:
+                            continue
+                        entry["matches"] = hits
+
+                    matches.append(entry)
+                    if len(matches) >= max_results:
+                        truncated = True
+                        break
+                if truncated:
+                    break
+
+            self.audit_logger.log_file_access("SEARCH", canonical_root, self.current_user, True)
+            return {
+                "root": self.security_checker.display_path(canonical_root),
+                "count": len(matches),
+                "truncated": truncated,
+                "results": matches,
+            }
+        except SecurityViolation as e:
+            self.audit_logger.log_security_violation("SEARCH_BLOCKED", self.current_user, str(e))
+            raise
+        except Exception as e:
+            self.audit_logger.log_file_access("SEARCH", root, self.current_user, False)
+            self.logger.error(f"File search failed for '{root}': {e}")
+            raise
+
+    def read_files(self, file_paths: List[str], max_total_bytes: Optional[int] = None) -> Dict[str, Any]:
+        """
+        Read MANY files in ONE call. Replaces a read_file-per-turn loop when
+        the model needs to scan several known files (e.g. "read all the spec
+        .md files"). Each file is independently validated; per-file failures
+        are reported inline without aborting the whole batch.
+        """
+        if not isinstance(file_paths, list) or not file_paths:
+            raise ValueError("file_paths must be a non-empty list of paths")
+        cap = max_total_bytes or self.security_policy.max_output_size
+        files_out: List[Dict[str, Any]] = []
+        total = 0
+        truncated = False
+        for path in file_paths:
+            if truncated:
+                files_out.append({"path": self.security_checker.display_path(str(path)), "error": "skipped: batch byte limit reached"})
+                continue
+            try:
+                text = self.read_file(str(path))
+                remaining = cap - total
+                if len(text.encode("utf-8", errors="replace")) > remaining:
+                    text = text[: max(0, remaining)] + "\n\n[...BATCH TRUNCATED...]"
+                    truncated = True
+                total += len(text.encode("utf-8", errors="replace"))
+                files_out.append({
+                    "path": self.security_checker.display_path(str(path)),
+                    "content": text,
+                })
+            except Exception as e:
+                files_out.append({"path": self.security_checker.display_path(str(path)), "error": str(e)})
+        return {
+            "count": len(files_out),
+            "total_bytes": total,
+            "truncated": truncated,
+            "files": files_out,
+        }
+
     def write_file(self, file_path: str, content: str, create_dirs: bool = False) -> bool:
         """Write content to file with security validation"""
         canonical_path = None
@@ -1611,6 +1784,69 @@ def create_ubuntu_mcp_server(security_policy: SecurityPolicy) -> MCPServer:
             return controller.read_file(file_path)
         except Exception as error:
             return tool_error("read_file", error)
+
+    @mcp.tool("search_files")
+    async def search_files(
+        root: str,
+        pattern: str = None,
+        content: str = None,
+        file_glob: str = None,
+        max_results: int = 200,
+        max_depth: int = 12,
+        include_hidden: bool = False,
+        context_lines: int = 0,
+    ) -> str:
+        """Find files by name/glob and/or content in ONE call, scoped to an allowed
+        root directory. Prefer this over running `find` or repeated `list_directory`
+        calls via execute_command: it returns all matching paths (and optional
+        matching line excerpts) in a single fast result.
+
+        Args:
+            root: Directory to search under (e.g. /opt/dev-projects/play-platform).
+            pattern: File-name substring ("config") or glob ("*.md"). Omit to match all names.
+            content: Case-insensitive substring to find inside files. When set, only
+                files containing it are returned, with matching line excerpts.
+            file_glob: Restrict content search to files matching this glob (e.g. "*.py").
+            max_results: Cap on results (1-200, default 200).
+            max_depth: Directory depth limit (1-12, default 12).
+            include_hidden: Also descend into dot-directories and include dot-files.
+            context_lines: Lines of context around each content match (0-5).
+        Returns:
+            A JSON string with count, truncated flag, and matching file paths
+            (host-facing, ready to pass to read_file / read_files).
+        """
+        try:
+            result = controller.search_files(
+                root,
+                pattern=pattern,
+                content=content,
+                file_glob=file_glob,
+                max_results=max_results,
+                max_depth=max_depth,
+                include_hidden=include_hidden,
+                context_lines=context_lines,
+            )
+            return json.dumps(result, indent=2)
+        except Exception as error:
+            return tool_error("search_files", error)
+
+    @mcp.tool("read_files")
+    async def read_files(file_paths: List[str]) -> str:
+        """Read MANY files in ONE call. Prefer this over one read_file per turn when
+        you already know the paths (e.g. "read all the spec files found by
+        search_files"). Each file is validated independently; a failure on one is
+        reported inline and does not abort the rest.
+
+        Args:
+            file_paths: A non-empty list of file paths to read.
+        Returns:
+            A JSON string with an array of {path, content} (or {path, error}) entries.
+        """
+        try:
+            result = controller.read_files(list(file_paths))
+            return json.dumps(result, indent=2)
+        except Exception as error:
+            return tool_error("read_files", error)
 
     @mcp.tool("write_file")
     async def write_file(file_path: str, content: str, create_dirs: bool = False) -> str:

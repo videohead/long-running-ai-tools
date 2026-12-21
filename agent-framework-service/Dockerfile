@@ -22,7 +22,12 @@ RUN pip install --no-cache-dir --upgrade pip \
 COPY app.py mcp_bridge.py mcp_http_bridge.py \
     session_service.py session_store_client.py postgres_store.py \
     pipeline.py task_runner.py platform_tasks.py context_manager.py \
-    memory_service.py memory_client.py project_profiles.py telemetry.py ./
+    memory_service.py memory_client.py project_profiles.py telemetry.py \
+    agent_loader.py ./
+
+# First-class pipeline agent definitions (planner/generator/evaluator/harness
+# .agent.md + the shared-ops include) loaded by agent_loader at import time.
+COPY agents/ ./agents/
 
 ENV PORT=8000
 

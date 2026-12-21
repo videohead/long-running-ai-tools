@@ -235,6 +235,14 @@ class TaskState:
     # only step titles and elapsed time. Bounded like the other progress
     # lists: this is display material, not an audit log.
     tool_activity: list[dict[str, Any]] = field(default_factory=list)
+    # Per-call run ledger: one entry per tool/model invocation, in order.
+    # Each: {"seq": int, "kind": "tool"|"model", "name": str, "step": int,
+    #        "ms": int, "error": bool, "tokens": int|None}. This is the
+    # traceable V&V record the user asked for: every function call accounted
+    # for, with its latency and token cost, so stalls and slow mechanisms are
+    # measurable (and loops countable via per-tool call frequency) instead of
+    # anecdotal. Populated by the before/after tool+model hooks; bounded.
+    call_ledger: list[dict[str, Any]] = field(default_factory=list)
     # The generator's live narration: the most recent streamed text fragments
     # of the currently-running step. Populated by _execute_step when the
     # generator streams (stream=True) and mirrored into the polling endpoints
@@ -288,6 +296,7 @@ class TaskState:
             "last_event": self.last_event,
             "history": self.history[-50:],  # cap history
             "tool_activity": self.tool_activity[-200:],
+            "call_ledger": self.call_ledger[-400:],
             "narration": self.narration[-40:],
             "stage_timings": self.stage_timings,
             "verdict": self.verdict,
@@ -333,6 +342,7 @@ class TaskState:
             last_event=data.get("last_event", ""),
             history=data.get("history", []),
             tool_activity=data.get("tool_activity", []),
+            call_ledger=data.get("call_ledger", []),
             narration=data.get("narration", []),
             stage_timings=data.get("stage_timings", {}),
             verdict=data.get("verdict"),
@@ -871,6 +881,42 @@ class TaskRunner:
         context_manager.hooks.register("before_tool_call", _record_tool_activity)
         hook_registered = True
 
+        # Run-ledger hooks: record per-call latency + outcome so the run is a
+        # traceable V&V account of every function call (and loops are countable
+        # via per-tool frequency). before_tool_call pushes a monotonic start
+        # onto a per-tool stack (handles the same tool recurring within a
+        # step); after_tool_call pops it and appends the timed entry.
+        ledger_starts: dict[str, list[float]] = {}
+
+        def _ledger_before(payload: dict[str, Any]) -> None:
+            if payload.get("task_id") != task.task_id:
+                return
+            tool = str(payload.get("tool") or "unknown")[:80]
+            ledger_starts.setdefault(tool, []).append(time.monotonic())
+
+        async def _ledger_after(payload: dict[str, Any]) -> None:
+            if payload.get("task_id") != task.task_id:
+                return
+            tool = str(payload.get("tool") or "unknown")[:80]
+            starts = ledger_starts.get(tool)
+            started = starts.pop() if starts else None
+            ms = int((time.monotonic() - started) * 1000) if started else 0
+            task.call_ledger.append(
+                {
+                    "seq": len(task.call_ledger) + 1,
+                    "kind": "tool",
+                    "name": tool,
+                    "step": step.step,
+                    "ms": ms,
+                    "error": payload.get("success") is False
+                    or _tool_result_failed(payload.get("result")),
+                }
+            )
+            del task.call_ledger[:-400]
+
+        context_manager.hooks.register("before_tool_call", _ledger_before)
+        context_manager.hooks.register("after_tool_call", _ledger_after)
+
         async def _stall_watchdog() -> None:
             """Cancel the step's generator run once the stall window passes."""
             assert self._step_stall_cancel is not None
@@ -1012,12 +1058,14 @@ class TaskRunner:
                             gen_result: AgentResponse = await _run_generator_blocking()
             finally:
                 context_manager.hooks.unregister("after_tool_call", _report_tool_failure)
+                context_manager.hooks.unregister("after_tool_call", _ledger_after)
                 if hook_registered:
                     # Remove this step's hook so repeated steps don't stack
                     # duplicate callbacks on the shared registry.
                     context_manager.hooks.unregister(
                         "before_tool_call", _record_tool_activity
                     )
+                    context_manager.hooks.unregister("before_tool_call", _ledger_before)
                 self._step_stall_cancel = None
                 if stall_task is not None:
                     stall_task.cancel()
@@ -1416,6 +1464,23 @@ class TaskRunner:
             self.task.token_usage.get("input_token_count", 0)
             + self.task.token_usage.get("output_token_count", 0),
         )
+        # Model-call ledger entry: token cost per stage invocation, so the run's
+        # token spend is attributable per call (and a stage burning far more than
+        # its peers is visible). Reasoning tokens are tracked separately because
+        # they are the slow-burn signal.
+        self.task.call_ledger.append(
+            {
+                "seq": len(self.task.call_ledger) + 1,
+                "kind": "model",
+                "name": stage,
+                "step": self.task.current_step,
+                "ms": 0,
+                "error": False,
+                "tokens": recorded.get("total_token_count"),
+                "reasoning_tokens": recorded.get("reasoning_output_token_count"),
+            }
+        )
+        del self.task.call_ledger[:-400]
         self._trace("model_usage_recorded", stage=stage, usage=recorded)
 
     def _compose_response(self, plan: Plan) -> str:

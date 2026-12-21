@@ -46,6 +46,7 @@ from agent_framework import (
     todos_remaining_message,
 )
 from agent_framework.openai import OpenAIChatCompletionClient
+from agent_loader import load_instructions
 from context_manager import context_manager
 from memory_client import MemoryServiceClient
 from project_profiles import (
@@ -68,6 +69,7 @@ from pipeline import (
     PLANNER_CONFIG,
     GENERATOR_CONFIG,
     EVALUATOR_CONFIG,
+    ESTIMATOR_CONFIG,
     HARNESS_MAX_FUNCTION_CALLS,
     HARNESS_MAX_FUNCTION_ITERATIONS,
     INVOCATION_LIMIT_FALLBACK_TEXT,
@@ -379,62 +381,9 @@ async def _store_task_completion_memory(task: TaskState) -> dict[str, Any] | Non
         expires_at=expires_at.isoformat(),
     )
 
-INSTRUCTIONS = (
-    "You are a helpful, concise assistant powered by the Microsoft Agent Framework. "
-    "Use the available MCP tools when they provide authoritative information or are "
-    "needed to complete the request. For implementation requests, execute the work rather "
-    "than stopping after a plan or progress update. Track multi-step work with todos, "
-    "including integration and validation, and mark them complete only after doing the work. "
-    "Before finishing, report the files actually changed, validation actually run and its "
-    "results, and any remaining work or blockers. Never claim a build passed without running it. "
-    "Docker container management is available via execute_command with the docker CLI "
-    "(e.g. 'docker ps', 'docker start <name>', 'docker stop <name>', 'docker logs --tail 50 <name>'). "
-    "Read-only docker commands work for all containers; start/stop/restart/rm are blocked "
-    "for protected core-stack containers by policy. To change a service's configuration, "
-    "edit its compose file with write_file/update_file and restart the container. "
-    "execute_command runs one executable directly without a shell. Never use shell syntax "
-    "such as semicolons, &&, ||, pipes, redirects, globs, or command substitution; make "
-    "separate tool calls and pass working_dir instead of using cd. "
-    "IMPORTANT: the execute_command sandbox itself only has python3, git, and the docker CLI "
-    "installed -- it has NO node/npm/yarn/pnpm, even though those names may appear allowed. "
-    "For any Node/JS or other project with its own container, do not try to run its toolchain "
-    "directly in the sandbox. Read the project instructions first. If its running container "
-    "contains the development toolchain, use 'docker exec <container_name> <command>'. If the "
-    "runtime image is production-only (for example nginx with no node/npm), validate through "
-    "the project's documented Docker Compose build command instead; the build stage owns the "
-    "toolchain. Find container names with 'docker ps'. "
-    "Project-specific operational details -- which compose file/profile to use, start/stop "
-    "commands, whether the running container has dev tooling or only a production build -- are "
-    "NOT hardcoded here; they go stale fast. Before acting on a project, read its own AGENTS.md/"
-    "README, and for anything under /opt/dev-projects also read the shared "
-    "/opt/dev-projects/launch.md index, which is the maintained source of truth for how each "
-    "project is run. File-tool paths (list_directory, read_file, etc.) may be reported back "
-    "prefixed with /host (e.g. /host/opt/...) because the sandbox bind-mounts the host "
-    "filesystem there -- this is expected; keep passing normal /opt/... paths as arguments. "
-    "execute_command accepts the same normal /opt/... paths: absolute host paths in command "
-    "arguments are translated automatically, so command='ls -la /opt/dev-projects/play-platform/"
-    ".github' works directly. Passing working_dir with relative paths also works. Results may "
-    "echo back /host/opt/... prefixes, which is the same expected mount prefix. "
-    "If an /opt/... path reports 'No such file or directory', the path itself is most likely "
-    "wrong -- re-read the user's message and verify with list_directory before concluding the "
-    "project is missing. Never scan from / with find to hunt for a directory the user named. "
-    "A command may exit non-zero and still return valid results in stdout (for example find "
-    "reporting 'Permission denied' for unreadable subdirectories); such results are marked "
-    "partial_success -- use the stdout and do not retry the command unchanged. "
-    "Do not ask the user to paste files that the file tools can read. "
-    "For docker exec, command paths belong to the target container; for Docker bind-mount "
-    "sources, paths belong to the Docker daemon's host. Do not add /host to those paths. "
-    "A headless web browser is available via the browser_* MCP tools: browser_navigate to open a URL, "
-    "browser_extract_text to read a page's actual content/article text (prefer this when the goal is "
-    "reading, summarizing, or extracting information from a page), browser_snapshot to discover "
-    "interactive element roles/names before clicking or typing (prefer this only when you need to "
-    "click/type next, not for reading content), browser_click and browser_type to interact, "
-    "browser_take_screenshot and browser_pdf to capture output, and browser_save/load_storage_state "
-    "to keep authenticated sessions. If a browser tool call errors or returns no usable content, retry "
-    "once or try a different browser_* tool before giving up -- do not silently stop mid-task or report "
-    "completion without having actually extracted content. "
-    "Answer clearly and directly. If you are unsure, say so."
-)
+# The harness system prompt lives in agents/harness.agent.md (first-class,
+# testable, deduped with the pipeline's shared-ops include). Loaded at import.
+INSTRUCTIONS = load_instructions("harness")
 
 
 async def memory_write(content: str, kind: str = "note") -> str:
@@ -868,6 +817,10 @@ def build_pipeline_agents(
         m if model else os.environ.get("PLANNER_MODEL", m),
         m if model else os.environ.get("GENERATOR_MODEL", m),
         m if model else os.environ.get("EVALUATOR_MODEL", m),
+        # Estimator defaults to the (cheap) planner model: estimating duration
+        # and token cost is a light reasoning task that should not burn the
+        # capable generator model. Independently assignable via ESTIMATOR_MODEL.
+        m if model else os.environ.get("ESTIMATOR_MODEL", os.environ.get("PLANNER_MODEL", m)),
     )
     stage_context_window = context_window_tokens or model_context_window(m)
     cache_key = (*stage_models, stage_context_window)
@@ -901,18 +854,28 @@ def build_pipeline_agents(
             EVALUATOR_CONFIG.context_window_tokens, stage_context_window
         ),
     )
+    estimator = build_stage_agent(
+        ESTIMATOR_CONFIG,
+        build_client(stage_models[3]),
+        tools=[],
+        extra_tools=[],
+        context_window_tokens=min(
+            ESTIMATOR_CONFIG.context_window_tokens, stage_context_window
+        ),
+    )
 
     _pipeline_agents[cache_key] = {
         "planner": planner,
         "generator": generator,
         "evaluator": evaluator,
+        "estimator": estimator,
     }
     logger.info(
         "pipeline agents built",
         extra={
             "fields": {
-                "models": dict(zip(("planner", "generator", "evaluator"), stage_models, strict=True)),
-                "stages": ["planner", "generator", "evaluator"],
+                "models": dict(zip(("planner", "generator", "evaluator", "estimator"), stage_models, strict=True)),
+                "stages": ["planner", "generator", "evaluator", "estimator"],
             }
         },
     )

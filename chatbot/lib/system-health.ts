@@ -17,6 +17,13 @@ export type LiteLLMUsageTotals = {
 export type LiteLLMModelUsage = LiteLLMUsageTotals & {
   client: string;
   model: string;
+  // Live output-token rate over the last few minutes, computed LiteLLM-side
+  // from recent spend logs (completion tokens / actual span of startTime to
+  // endTime). Present only while a model is actively generating; lets the
+  // panel show "burning at N tok/s" instead of looking dead during a long
+  // reasoning burn. Absent when the telemetry key is unavailable or the model
+  // has produced nothing recently.
+  liveTokensPerS?: number;
 };
 
 export type LiteLLMInFlight = {
@@ -122,10 +129,95 @@ const emptyTotals: LiteLLMUsageTotals = {
   totalTokens: 0,
 };
 
+// Prefer the least-privilege telemetry key (role proxy_admin_viewer: reads
+// activity/spend, cannot mint models or chat) when one is configured; fall
+// back to the chatbot client key otherwise. This is the same key the harness
+// uses for its LiteLLM throughput observer.
+function resolveUsageApiKey(): string {
+  return (
+    process.env.LITELLM_TELEMETRY_KEY ||
+    process.env.LITELLM_API_KEY ||
+    ""
+  );
+}
+
+// How far back to look for in-flight generation. Short enough that a model
+// actively emitting tokens shows a positive rate; long enough that a slow
+// local runner's first token still counts. Mirrors the harness's
+// fetch_recent_rate default window.
+const LIVE_RATE_WINDOW_MS = 5 * 60_000;
+
+type SpendLogRow = {
+  completion_tokens?: number | string;
+  startTime?: string;
+  endTime?: string;
+};
+
+// Fetch the live output-token rate for one model from recent spend logs:
+// sum completion tokens over the window and divide by the ACTUAL span from
+// earliest startTime to latest endTime (not the whole window), so an idle
+// tail doesn't dilute an active burst. Returns undefined when there is no
+// recent activity. Same algorithm as the harness's fetch_recent_rate.
+async function fetchRecentRate(
+  endpoint: string,
+  apiKey: string,
+  model: string
+): Promise<number | undefined> {
+  const end = new Date();
+  const start = new Date(end.getTime() - LIVE_RATE_WINDOW_MS);
+  const fmt = (d: Date) => d.toISOString().replace("T", " ").slice(0, 19);
+  const query = new URLSearchParams({
+    end_date: fmt(end),
+    model,
+    page: "1",
+    page_size: "200",
+    start_date: fmt(start),
+  });
+  const response = await fetch(`${endpoint}/spend/logs/v2?${query}`, {
+    cache: "no-store",
+    headers: { Authorization: `Bearer ${apiKey}` },
+    signal: AbortSignal.timeout(4000),
+  });
+  if (!response.ok) {
+    return undefined;
+  }
+  const payload = (await response.json()) as Record<string, unknown>;
+  const rows = Array.isArray(payload.data)
+    ? (payload.data as SpendLogRow[])
+    : [];
+  if (rows.length === 0) {
+    return undefined;
+  }
+  let completionTokens = 0;
+  let earliestStart = Number.POSITIVE_INFINITY;
+  let latestEnd = 0;
+  for (const row of rows) {
+    completionTokens += Number(row.completion_tokens) || 0;
+    const startMs = row.startTime ? Date.parse(row.startTime) : Number.NaN;
+    const endMs = row.endTime ? Date.parse(row.endTime) : Number.NaN;
+    if (Number.isFinite(startMs)) {
+      earliestStart = Math.min(earliestStart, startMs);
+    }
+    if (Number.isFinite(endMs)) {
+      latestEnd = Math.max(latestEnd, endMs);
+    }
+  }
+  const spanMs = latestEnd - earliestStart;
+  if (
+    completionTokens <= 0 ||
+    !Number.isFinite(earliestStart) ||
+    !Number.isFinite(latestEnd) ||
+    spanMs <= 0
+  ) {
+    return undefined;
+  }
+  return completionTokens / (spanMs / 1000);
+}
+
 export async function collectLiteLLMUsage(
   minutes = 60,
   baseUrl = process.env.LITELLM_BASE_URL ?? "http://127.0.0.1:4200/v1",
-  apiKey = process.env.LITELLM_API_KEY ?? ""
+  apiKey = resolveUsageApiKey()
 ): Promise<LiteLLMUsage> {
   try {
     if (!apiKey) {
@@ -203,6 +295,36 @@ export async function collectLiteLLMUsage(
     const modelRows = Array.from(aggregates.values()).sort(
       (left, right) => right.totalTokens - left.totalTokens
     );
+
+    // Best-effort live burn rate per model, computed LiteLLM-side from recent
+    // spend logs. Runs in parallel and never blocks the panel: a model that is
+    // idle or a fetch that fails simply leaves liveTokensPerS undefined, and
+    // the row renders as before. Dedup by model (a model shared across client
+    // aliases reports one rate; attach it to each row for that model).
+    const uniqueModels = [...new Set(modelRows.map((row) => row.model))];
+    const rates = await Promise.all(
+      uniqueModels.map(async (model) => {
+        try {
+          return await fetchRecentRate(endpoint, apiKey, model);
+        } catch {
+          return undefined;
+        }
+      })
+    );
+    const rateByModel = new Map<string, number>();
+    uniqueModels.forEach((model, index) => {
+      const rate = rates[index];
+      if (typeof rate === "number" && rate > 0) {
+        rateByModel.set(model, rate);
+      }
+    });
+    for (const row of modelRows) {
+      const rate = rateByModel.get(row.model);
+      if (rate !== undefined) {
+        row.liveTokensPerS = Math.round(rate * 10) / 10;
+      }
+    }
+
     const platformTotals = modelRows.reduce(
       (totals, row) => ({
         completionTokens: totals.completionTokens + row.completionTokens,

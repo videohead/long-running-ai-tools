@@ -7,3 +7,18 @@ litellm_settings:
 general_settings:
   store_model_in_db: true
   proxy_config_reload_interval_seconds: 3600
+
+# TTS models for play-platform persona voices (ADR-008). These activate
+# when the matching provider key exists in /opt/provider-keys (openai.key,
+# elevenlabs.key — loaded by entrypoint.sh). Without a key the models
+# remain registered but reject calls with an auth error, never silently.
+model_list:
+  - model_name: openai/gpt-4o-mini-tts
+    litellm_params:
+      model: openai/gpt-4o-mini-tts
+  - model_name: openai/tts-1
+    litellm_params:
+      model: openai/tts-1
+  - model_name: elevenlabs/eleven_multilingual_v2
+    litellm_params:
+      model: elevenlabs/eleven_multilingual_v2

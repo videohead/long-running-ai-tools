@@ -21,6 +21,7 @@ import {
   getAllowedModelIds,
   getCapabilities,
   getDefaultChatModel,
+  getFirstHealthyModelId,
   getModelAvailability,
   getModelConfig,
   getToolOrchestrationModelId,
@@ -71,6 +72,11 @@ import { type PostRequestBody, postRequestBodySchema } from "./schema";
 export const maxDuration = 1860;
 
 const HEALTH_CHECK_DELAY_MS = 9000;
+// If the model produces zero stream chunks in this window, treat it as stalled
+// and fail over once to a healthy model. Long enough to tolerate a cold local
+// runner's first token, short enough to catch a true hang before the user
+// gives up.
+const STALL_TIMEOUT_MS = 60000;
 
 /**
  * Parse a LiteLLM or streaming error into a concise, user-facing message.
@@ -354,16 +360,65 @@ export async function POST(request: Request) {
         const modelName = modelConfig?.name ?? chatModel;
         let hasModelActivity = false;
         let healthCheckTimer: ReturnType<typeof setTimeout> | undefined;
+        let liveTickTimer: ReturnType<typeof setInterval> | undefined;
+        let stallWatchdog: ReturnType<typeof setTimeout> | undefined;
+
+        // Live token/activity tracking so a long reasoning-first burn reads as
+        // "working: N tokens at M tok/s" instead of a silent stall. The AI SDK
+        // only exposes usage on finish, so we count streamed deltas ourselves.
+        let reasoningChunks = 0;
+        let textChunks = 0;
+        let reasoningChars = 0;
+        let textChars = 0;
+        let firstChunkAt: number | undefined;
+        const streamStartedAt = Date.now();
 
         const clearHealthCheckTimer = () => {
           if (healthCheckTimer) {
             clearTimeout(healthCheckTimer);
           }
         };
+        const clearLiveTickTimer = () => {
+          if (liveTickTimer) {
+            clearInterval(liveTickTimer);
+          }
+        };
+
+        const liveMetrics = (): {
+          tokensUsed: number;
+          runnerTokensPerS?: number;
+          runnerBusy: boolean;
+        } => {
+          const tokensUsed = reasoningChars + textChars;
+          // Rate over the active generation window (first chunk -> now).
+          const activeMs =
+            firstChunkAt !== undefined ? Date.now() - firstChunkAt : 0;
+          const runnerTokensPerS =
+            activeMs > 500 && tokensUsed > 0
+              ? Math.round((tokensUsed / (activeMs / 1000)) * 10) / 10
+              : undefined;
+          return { tokensUsed, runnerTokensPerS, runnerBusy: textChars > 0 };
+        };
+
+        const liveMessage = (): string => {
+          const { tokensUsed, runnerTokensPerS } = liveMetrics();
+          const rate =
+            typeof runnerTokensPerS === "number"
+              ? ` at ~${Math.round(runnerTokensPerS)} tok/s`
+              : "";
+          if (textChars > 0) {
+            return `Generating${rate}…`;
+          }
+          if (reasoningChars > 0) {
+            return `Reasoning${rate}… (${tokensUsed} tokens so far)`;
+          }
+          return "Waiting for the model…";
+        };
 
         const writeWaitingStatus = (
           phase: WaitingStatusData["phase"],
-          messageText: string
+          messageText: string,
+          extra?: Partial<WaitingStatusData>
         ) => {
           if (hasModelActivity && phase !== "thinking") {
             return;
@@ -374,10 +429,27 @@ export async function POST(request: Request) {
               modelId: chatModel,
               modelName,
               phase,
+              ...extra,
             },
             transient: true,
             type: "data-waiting-status",
           });
+        };
+
+        // Re-emit a live status every couple of seconds while the model is
+        // active so the UI shows the burn climbing, not a frozen "Thinking…".
+        const startLiveTick = () => {
+          if (liveTickTimer) {
+            return;
+          }
+          liveTickTimer = setInterval(() => {
+            const metrics = liveMetrics();
+            writeWaitingStatus("thinking", liveMessage(), {
+              tokensUsed: metrics.tokensUsed,
+              runnerTokensPerS: metrics.runnerTokensPerS,
+              runnerBusy: metrics.runnerBusy,
+            });
+          }, 2000);
         };
 
         writeWaitingStatus("waiting", "Waiting...");
@@ -405,12 +477,17 @@ export async function POST(request: Request) {
           }
           hasModelActivity = true;
           clearHealthCheckTimer();
-          writeWaitingStatus("thinking", "Thinking...");
+          startLiveTick();
+          writeWaitingStatus("thinking", liveMessage(), liveMetrics());
         };
 
         const stopWaitingStatus = () => {
           hasModelActivity = true;
           clearHealthCheckTimer();
+          clearLiveTickTimer();
+          if (stallWatchdog) {
+            clearTimeout(stallWatchdog);
+          }
         };
 
         const tools: ToolSet = {
@@ -648,9 +725,16 @@ export async function POST(request: Request) {
           }
           chatSpan.end();
         };
-        const modelResult = context.with(
-          trace.setSpan(context.active(), chatSpan),
-          () => streamText({
+        // Active model id: starts at the selected model, but the stall watchdog
+        // below can switch it to a healthy fallback once if the selected model
+        // produces zero chunks before STALL_TIMEOUT_MS. Kept in a let so the
+        // status writes reflect the model actually in use after a failover.
+        let activeChatModel = chatModel;
+        let activeModelName = modelName;
+        let failoverUsed = false;
+
+        const makeStream = (modelId: string) =>
+          streamText({
           activeTools: forceDurableDelegation
             ? ["delegateToAgentFramework"]
             : supportsTools
@@ -671,7 +755,7 @@ export async function POST(request: Request) {
               : ""
           }`,
           messages: modelMessages,
-          model: getLanguageModel(chatModel),
+          model: getLanguageModel(modelId),
           toolChoice: forceDurableDelegation
             ? { type: "tool", toolName: "delegateToAgentFramework" }
             : "auto",
@@ -686,7 +770,24 @@ export async function POST(request: Request) {
           },
           onChunk({ chunk }) {
             if (isModelStreamActivity(chunk)) {
+              if (firstChunkAt === undefined) {
+                firstChunkAt = Date.now();
+              }
               markModelActive();
+              // Accumulate a rough live token count from the streamed deltas so
+              // the waiting status can show real burn during long reasoning.
+              const text =
+                (chunk as { text?: string; delta?: string }).text ??
+                (chunk as { text?: string; delta?: string }).delta ??
+                "";
+              const len = typeof text === "string" ? text.length : 0;
+              if (chunk.type === "reasoning-delta") {
+                reasoningChunks += 1;
+                reasoningChars += len;
+              } else if (chunk.type === "text-delta") {
+                textChunks += 1;
+                textChars += len;
+              }
             }
             logger.debug("chat.stream.chunk", {
               chatId: id,
@@ -805,8 +906,83 @@ export async function POST(request: Request) {
             isEnabled: isProductionEnvironment,
           },
           tools,
-          })
+          });
+
+        // Zero-chunk stall watchdog + single failover. If the selected model
+        // produces NO stream chunks (not even reasoning) within the window, we
+        // assume it is hung/unavailable, notify the user persistently, and retry
+        // once against a healthy model. This is the "it did nothing for several
+        // minutes" case: previously the stream just sat until maxDuration.
+        let modelResult = context.with(
+          trace.setSpan(context.active(), chatSpan),
+          () => makeStream(activeChatModel)
         );
+
+        stallWatchdog = setTimeout(async () => {
+          if (firstChunkAt !== undefined || failoverUsed) {
+            return; // Model already producing, or we already failed over.
+          }
+          failoverUsed = true;
+          try {
+            const fallbackId = await getFirstHealthyModelId();
+            if (!fallbackId || fallbackId === activeChatModel) {
+              writeWaitingStatus(
+                "health",
+                `${activeModelName} is not responding, and no healthy fallback model is available right now. Try again in a moment.`
+              );
+              return;
+            }
+            logger.warn("chat.stream.stall_failover", {
+              chatId: id,
+              fromModel: activeChatModel,
+              toModel: fallbackId,
+              stallMs: STALL_TIMEOUT_MS,
+            });
+            activeChatModel = fallbackId;
+            activeModelName = fallbackId;
+            // Persistent (non-transient) notice so it survives the stream.
+            dataStream.write({
+              data: {
+                message: `${modelName} is not responding — switching to ${fallbackId}…`,
+                modelId: fallbackId,
+                modelName: fallbackId,
+                phase: "health",
+              },
+              transient: true,
+              type: "data-waiting-status",
+            });
+            // Reset activity tracking and restart the stream on the fallback.
+            firstChunkAt = undefined;
+            reasoningChunks = 0;
+            textChunks = 0;
+            reasoningChars = 0;
+            textChars = 0;
+            hasModelActivity = false;
+            modelResult = context.with(
+              trace.setSpan(context.active(), chatSpan),
+              () => makeStream(activeChatModel)
+            );
+            dataStream.merge(
+              toUIMessageStream({
+                messageMetadata: createMessageMetadataHandler({
+                  modelId: activeChatModel,
+                  modelName: activeModelName,
+                }),
+                sendReasoning: isReasoningModel,
+                stream: modelResult.stream,
+              })
+            );
+          } catch (failoverError) {
+            logger.error("chat.stream.stall_failover_failed", {
+              chatId: id,
+              error: failoverError,
+            });
+            writeWaitingStatus(
+              "health",
+              `${activeModelName} is not responding and failover failed. Please try again.`
+            );
+          }
+        }, STALL_TIMEOUT_MS);
 
         dataStream.merge(
           toUIMessageStream({

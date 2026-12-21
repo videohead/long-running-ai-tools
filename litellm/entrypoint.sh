@@ -41,23 +41,40 @@ set_if_unset() {
                 export NGC_API_KEY="$_val"
             fi
             ;;
+        OPENAI_API_KEY)
+            if [ -z "${OPENAI_API_KEY:-}" ]; then
+                export OPENAI_API_KEY="$_val"
+            fi
+            ;;
+        ELEVENLABS_API_KEY)
+            if [ -z "${ELEVENLABS_API_KEY:-}" ]; then
+                export ELEVENLABS_API_KEY="$_val"
+            fi
+            ;;
     esac
 }
 
 set_if_unset NVIDIA_INFERENCE_API_KEY "$(read_secret "$KEYS_DIR/api.key")"
 set_if_unset NGC_API_KEY "$(read_secret "$KEYS_DIR/hub.key")"
+# TTS providers (play-platform personas): drop openai.key / elevenlabs.key
+# into /opt/provider-keys and they load here. Missing files are fine; the
+# corresponding LiteLLM models simply stay unauthenticated.
+set_if_unset OPENAI_API_KEY "$(read_secret "$KEYS_DIR/openai.key")"
+set_if_unset ELEVENLABS_API_KEY "$(read_secret "$KEYS_DIR/elevenlabs.key")"
 
 # Log which keys were loaded (masked) so misconfiguration is obvious in
 # `docker logs litellm`. Never print the values.
-for v in NVIDIA_INFERENCE_API_KEY NGC_API_KEY; do
+for v in NVIDIA_INFERENCE_API_KEY NGC_API_KEY OPENAI_API_KEY ELEVENLABS_API_KEY; do
     case "$v" in
         NVIDIA_INFERENCE_API_KEY) val="${NVIDIA_INFERENCE_API_KEY:-}" ;;
         NGC_API_KEY) val="${NGC_API_KEY:-}" ;;
+        OPENAI_API_KEY) val="${OPENAI_API_KEY:-}" ;;
+        ELEVENLABS_API_KEY) val="${ELEVENLABS_API_KEY:-}" ;;
     esac
     if [ -n "$val" ]; then
         echo "[entrypoint] $v loaded (len=${#val}, prefix=${val:0:6}...)"
     else
-        echo "[entrypoint] WARNING: $v is NOT set"
+        echo "[entrypoint] NOTE: $v is NOT set"
     fi
 done
 

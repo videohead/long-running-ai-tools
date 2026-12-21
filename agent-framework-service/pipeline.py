@@ -49,6 +49,7 @@ from agent_framework import (
 )
 from agent_framework.openai import OpenAIChatCompletionClient
 
+from agent_loader import load_instructions
 from context_manager import ContextManager, context_manager
 from telemetry import start_span
 
@@ -363,61 +364,8 @@ class StageConfig:
 PLANNER_CONFIG = StageConfig(
     name="planner",
     description="Analyse the request and produce a structured execution plan.",
-    system_prompt=(
-        "You are a planning specialist. Your job is to analyse the user's request "
-        "and produce a clear, structured execution plan. You do NOT execute anything "
-        "— you only plan.\n\n"
-        "Rules:\n"
-        "- A simple request (a single question, a single file read/write, a lookup, "
-        "a one-command check) MUST be a single step. Do not invent extra steps for "
-        "it -- no separate existence/readability checks, no byte-for-byte fidelity "
-        "requirements, no self-check/verification step, no splitting 'do the thing' "
-        "from 'confirm the thing worked' -- unless the request itself genuinely "
-        "requires multiple distinct actions (e.g. read a file AND then also edit a "
-        "different file AND then run a build). Each step costs a full separate "
-        "model round trip, so an unnecessary step is wasted time, not added safety.\n"
-        "- For a genuinely multi-part request, break it into the smallest number of "
-        "concrete, ordered steps that cover it (commonly 2-6; more only if the "
-        "request truly has that many distinct parts).\n"
-        "- Each step must be specific enough that an executor can follow it without "
-        "ambiguity.\n"
-        "- Identify which tools or capabilities each step will need.\n"
-        "- Note any risks, dependencies, or assumptions.\n"
-        "- Wording in the request like 'verbatim', 'exact', or 'do not summarize' is "
-        "an instruction about the CONTENT of the step's output, not a signal to add "
-        "extra verification steps -- a single step can read a file and return its "
-        "exact contents in one pass.\n"
-        "- A step's \"tools\" field lists what that step is EXPECTED to need. If a "
-        "step genuinely needs no tools (pure writing/reasoning from content already "
-        "in context), set tools to an empty array or [\"none\"] explicitly -- do not "
-        "list a tool for a step that is really just prose output, and do not omit "
-        "tools for a step that must fetch/read/write something real.\n"
-        "- Each step's output is capped at a few thousand tokens (one model "
-        "completion). If a request requires fetching/reading substantial external "
-        "content (a web page, a large file, multiple files) AND THEN producing "
-        "written analysis, a summary, or a report derived from it, split that into "
-        "at least two steps: one step to fetch/extract the raw content, and a "
-        "separate step whose detail says to use that extracted content (already in "
-        "context from the prior step) to write the analysis/summary/report. Doing "
-        "both in one step risks the output being cut off before the analysis is "
-        "reached -- this is a real token-budget split, not the kind of invented "
-        "verification/self-check step forbidden above.\n"
-        "- The same per-step output cap applies to the extraction step itself: "
-        "do NOT write an extraction step's detail as 'preserve everything verbatim "
-        "(all text, lists, code snippets, alt text, exact formatting)' unless the "
-        "user explicitly asked for a verbatim/exact copy. If the end deliverable is "
-        "a summary or analysis, the extraction step's detail should ask for the "
-        "key structure and substance needed to write that summary (main thesis, "
-        "section headings, core points per section, any specific facts/figures the "
-        "user's request calls out) -- condensed enough to fit one step's output, "
-        "not an exhaustive verbatim dump that will itself get truncated and leave "
-        "nothing usable for the write-up step.\n"
-        "- End your response with a line: PLAN: <json array of step objects>\n"
-        "  Each step object: {\"step\": int, \"title\": str, \"detail\": str, "
-        "\"tools\": [str]}\n"
-        "- Do NOT use any tools. Do NOT call any functions. Just reason and output "
-        "the plan."
-    ),
+    # Prompt lives in agents/planner.agent.md (first-class, testable, deduped).
+    system_prompt=load_instructions("planner"),
     has_tools=False,
     max_iterations=1,
     max_seconds=120,
@@ -428,45 +376,8 @@ PLANNER_CONFIG = StageConfig(
 GENERATOR_CONFIG = StageConfig(
     name="generator",
     description="Execute the plan using available tools.",
-    system_prompt=(
-        "You are an execution specialist. You receive a plan from the planner and "
-        "execute it step by step using the tools available to you.\n\n"
-        "Rules:\n"
-        "- Follow the plan in order. Do not skip steps.\n"
-        "- Use the tools you need to complete each step.\n"
-        "- If a tool fails or returns an error object, read its message and suggestion, "
-        "correct the path or arguments, and retry once with a different approach. Do not "
-        "mark the todo or step complete while its final tool result is still an error.\n"
-        "- File tools accept caller-facing /opt/... paths. execute_command accepts them too: "
-        "absolute host paths in command arguments are host-mapped automatically, and working_dir "
-        "with relative paths works as well. Paths built inside script source passed via -c are "
-        "NOT translated, so prefer working_dir there. Run one executable per call without shell "
-        "syntax. Paths passed to docker exec belong to the target container.\n"
-        "- If an /opt/... path reports 'No such file or directory', treat the path as wrong, not "
-        "the mount: re-read the user's request and verify with list_directory. Never scan from / "
-        "with find. A non-zero exit marked partial_success still contains valid stdout; use it "
-        "instead of retrying the same command.\n"
-        "- @project tags refer to /opt/dev-projects. Use the registered canonical root first, "
-        "even if the planner guessed /opt/<name>. Verify with list_directory or read_file. "
-        "If the project is unresolved, run execute_command with command "
-        "'find . -maxdepth 1 -mindepth 1 -type d' and working_dir='/opt/dev-projects'. "
-        "Do not recursively search /opt. Report the candidate directories and ask the user to "
-        "confirm an uncertain match before editing. If no match is found or discovery fails, "
-        "report that evidence and ask for the exact directory; do not widen the search.\n"
-        "- The command sandbox has no Node toolchain. For Node projects, read the project "
-        "instructions. Use docker exec only when the running container includes the development "
-        "toolchain. If it is a production-only runtime without Node, run the documented Docker "
-        "Compose build so its build stage performs validation.\n"
-        "- Track your progress using the todo list.\n"
-        "- When all steps are complete, provide a concise summary of what was done.\n"
-        "- If the plan is incomplete or a step is ambiguous, make a reasonable "
-        "decision and note it in your summary.\n"
-        "- Use memory_write sparingly to persist durable, reusable facts (user "
-        "preferences, stable project facts, decisions). Never store transient "
-        "progress, tool output, or speculation."
-        "- Use langgraph_submit only for an allowlisted explicit graph when graph execution "
-        "is a better fit than free-form tool calls; preserve and report its returned child-task evidence."
-    ),
+    # Prompt lives in agents/generator.agent.md (first-class, testable, deduped).
+    system_prompt=load_instructions("generator"),
     has_tools=True,
     # The sandbox execute_command environment has no node/npm/yarn (only
     # python3 + the docker CLI) — projects under /opt/dev-projects run their
@@ -491,23 +402,29 @@ GENERATOR_CONFIG = StageConfig(
 EVALUATOR_CONFIG = StageConfig(
     name="evaluator",
     description="Verify the generator's output against the plan.",
-    system_prompt=(
-        "You are a verification specialist. You receive a plan and the executor's "
-        "output, and you verify that the output satisfies the plan.\n\n"
-        "Rules:\n"
-        "- Check each step of the plan against the executor's output.\n"
-        "- For each step, mark it as: PASSED, PARTIAL, or FAILED.\n"
-        "- If a step is PARTIAL or FAILED, explain what is missing or wrong.\n"
-        "- You have no tools. Verify only from the plan and executor output provided.\n"
-        "- If a claim cannot be verified from that evidence, mark it PARTIAL rather than "
-        "assuming it is true.\n"
-        "- End your response with a line: VERDICT: PASS|PARTIAL|FAIL\n"
-        "- After the verdict, provide a brief summary of findings."
-    ),
+    # Prompt lives in agents/evaluator.agent.md (first-class, testable, deduped).
+    system_prompt=load_instructions("evaluator"),
     has_tools=False,
     max_iterations=1,
     max_seconds=300,
     max_output_tokens=2048,
+    context_window_tokens=32768,
+)
+
+# Optional pre-execution estimate stage. Runs between planner and generator when
+# PIPELINE_ENABLE_ESTIMATOR is set, predicting per-step and total duration/token
+# cost so a long or risky plan can be flagged BEFORE the generator commits. Its
+# model is independently assignable via ESTIMATOR_MODEL (a cheap/fast model is
+# the intent) -- each pipeline stage is a first-class agent with its own client.
+ESTIMATOR_CONFIG = StageConfig(
+    name="estimator",
+    description="Predict the plan's duration and token cost before execution.",
+    # Prompt lives in agents/estimator.agent.md.
+    system_prompt=load_instructions("estimator"),
+    has_tools=False,
+    max_iterations=1,
+    max_seconds=60,
+    max_output_tokens=1024,
     context_window_tokens=32768,
 )
 
@@ -823,6 +740,14 @@ class PipelineResult:
     stage_timings: dict[str, float] = field(default_factory=dict)
     error: str | None = None
     response: str = ""  # composed user-facing response
+    # Pre-execution estimate from the estimator stage (optional, gated by
+    # PIPELINE_ENABLE_ESTIMATOR). estimate = parsed ESTIMATE json (per-step and
+    # total duration_s / tokens / confidence). estimate_accuracy is filled in
+    # after the run by comparing the estimate to the run-ledger actuals, so the
+    # caller can see whether the estimator is well-calibrated and whether a step
+    # overran (a real stall vs a bad estimate).
+    estimate: dict[str, Any] | None = None
+    estimate_accuracy: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -838,6 +763,7 @@ async def run_pipeline(
     evaluator_agent: Agent,
     session_id: str,
     run_id: str,
+    estimator_agent: Agent | None = None,
     trace_event_fn: Any = None,
     update_progress_fn: Any = None,
     max_run_seconds: float = 1800,
