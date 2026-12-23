@@ -39,7 +39,15 @@ flowchart TD
     O -- no --> LT[Legacy MAF /tasks path]
     O -- yes --> P
 
-    P --> G[Task Gateway]
+    P --> INTAKE[Intake pipeline: triage → planner → estimator]
+    INTAKE --> CONFIRM{Vague decompose ask?}
+    CONFIRM -- yes --> CB[Return awaiting_confirmation with scoping question + breakdown]
+    CONFIRM -- no --> ROUTE{Plan shape}
+    ROUTE -- single step --> MONO[One monolithic agent_v1 task]
+    ROUTE -- multi-step --> FAN[Fan out: one Hatchet child task per step]
+
+    MONO --> G[Task Gateway]
+    FAN --> G
     G --> H[Hatchet run]
     H --> W{Typed workflow}
     W -- agent_v1 --> S[Worker supervises MAF /tasks]
@@ -57,6 +65,40 @@ The selected chat model is the front-door agent. It handles normal conversation
 and chatbot-local tools. It delegates only when the request needs capabilities
 owned by MAF. `/durable` is an explicit operator command that bypasses model
 tool selection and enters the platform path directly.
+
+## Intake and orchestration on the platform path
+
+`POST /platform/tasks` returns `202` immediately (a `routing` placeholder) and
+runs an **intake pipeline** in the background before committing any durable run:
+
+1. **Triage** classifies the request (answer / atomic / decompose) and rates its
+   clarity. A `decompose` verdict with non-high clarity and a confirm question
+   short-circuits to `awaiting_confirmation` — the scoping question and a
+   suggested step breakdown go back to the caller, and no gateway run is burned.
+   This turns a vague, too-big ask into a clarification instead of a stall.
+2. **Planner** authors a real multi-step plan (replacing the old hardcoded
+   single-step stub).
+3. **Estimator** forecasts the plan's duration / token cost / overrun risk and
+   attaches it to the task's `estimate` field, so the caller sees the cost up
+   front.
+
+Routing then follows the plan shape:
+
+- A **single-step plan** runs as one monolithic `agent_v1` task (the legacy
+  shape), avoiding a wasteful child-task round-trip for a one-action ask.
+- A **multi-step plan is orchestrated**: the plan is written to PG/vector as a
+  durable write-methodology document (`plan_doc_id`), then each step is
+  submitted as its own Hatchet `agent_v1` child task with a self-contained,
+  human-readable step message ("complete ONLY step N"). Hatchet shows N
+  individually tracked, retryable, timeout-scoped tasks with readable labels
+  (objective · step · model) instead of one opaque 600s monolith. The parent
+  polls each child and folds their verdicts (FAIL > PARTIAL > PASS) into its own
+  progress and final verdict. A step-child's message opens
+  `## Original objective`, which suppresses further fan-out so children never
+  spawn grandchildren.
+
+Set `PLATFORM_ORCHESTRATION=off` to force the monolithic path, or
+`PLATFORM_CONFIRM_BACK=0` to disable the confirm-back gate.
 
 For a configured platform operator, `delegateToAgentFramework` also selects the
 platform path. Other users retain the legacy MAF `/tasks` path.

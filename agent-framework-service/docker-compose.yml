@@ -24,6 +24,11 @@ services:
       MCP_HEALTH_URL: "http://127.0.0.1:8010/health"
       MEMORY_SERVICE_URL: "http://127.0.0.1:8003"
       SESSION_STORE_URL: "http://127.0.0.1:8012"
+      # Local runner /status: the TRUE live decode rate while a single long
+      # generation is in flight (LiteLLM spend/daily sources are completion-based
+      # and read 0 mid-generation). Used for local models; remote models fall
+      # back to the LiteLLM activity sources. No key required (loopback).
+      RUNNER_STATUS_URL: "http://127.0.0.1:8055/status"
       TASK_GATEWAY_ENABLED: "true"
       TASK_GATEWAY_URL: "http://127.0.0.1:8020"
       TASK_GATEWAY_TOKEN_FILE: "/run/task-gateway/token"

@@ -7,6 +7,18 @@ results. It is the authority for agent execution, but not for queue admission:
 configured platform tasks are supervised externally by the Task Gateway and
 Hatchet.
 
+The platform path (`POST /platform/tasks`) runs an **intake pipeline** before
+committing any durable run: a triage agent classifies and routes the request
+(answer / atomic / decompose, with a confirm-back gate for vague asks), a
+planner authors a real multi-step plan, and an estimator forecasts its cost up
+front. A multi-step plan is **orchestrated** — written to PG/vector, then fanned
+out into one Hatchet child task per step — instead of running as a single
+monolithic task. See
+[`../docs/agent-task-routing.md`](../docs/agent-task-routing.md) for the routing
+and orchestration contract and
+[`../docs/pipeline-stages.md`](../docs/pipeline-stages.md) for the stage
+boundary.
+
 Read [`../docs/long-running-project-work.md`](../docs/long-running-project-work.md)
 for the end-to-end session contract.
 

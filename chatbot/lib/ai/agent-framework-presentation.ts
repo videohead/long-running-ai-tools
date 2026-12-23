@@ -47,6 +47,11 @@ function platformFailurePresentation(
   const retryable = payload?.retryable === true;
   const ambiguous = payload?.outcome_ambiguous !== false;
   const legacyUnknown = code === "execution.unknown";
+  // A dependency.unavailable failure almost always means the harness (or one of
+  // its mesh peers) was mid-restart when the task tried to start -- a transient,
+  // self-recovering state. Reframe it so the user knows to retry in a few
+  // seconds rather than reading it as a hard outage.
+  const dependencyDown = code === "dependency.unavailable";
   const content = legacyUnknown
     ? [
         "Agent Framework could not complete this task.",
@@ -54,6 +59,12 @@ function platformFailurePresentation(
         "For this recorded run, operator diagnostics later identified a planner model timeout while waiting on LiteLLM; no plan or host work started.",
         "Safe to retry now. If it fails again, use the correlation ID in the task details rather than retrying blindly.",
       ].join("\n\n")
+    : dependencyDown
+      ? [
+          "The Agent Framework was restarting (or a dependency was briefly unreachable) when this task tried to start — a transient state, not a hard failure.",
+          "No project files were changed.",
+          "Wait a few seconds and retry; it should pick up cleanly.",
+        ].join("\n\n")
     : [
         summary,
         `Failure code: ${code}`,

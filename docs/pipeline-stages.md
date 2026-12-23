@@ -1,24 +1,58 @@
-# Pipeline stages: planner, generator, evaluator
+# Pipeline stages: triage, planner, estimator, generator, evaluator
 
-Every Agent Framework run uses the three-stage boundary defined in
+Every Agent Framework run uses the stage boundary defined in
 `agent-framework-service/pipeline.py`. Each stage is a separate MAF `Agent`
-with its own model, context window, tool set, and budgets. Planning, execution,
-and verification therefore do not share mutation capability or rely on one
-undifferentiated completion claim.
+with its own model, context window, tool set, and budgets. Intake, planning,
+estimation, execution, and verification therefore do not share mutation
+capability or rely on one undifferentiated completion claim.
 
 There are two orchestration shapes:
 
 - `POST /chat` and `POST /route` call `run_pipeline`, which runs one plan, one
   generator invocation against that plan, and one evaluator invocation.
-- `POST /tasks` and the operator `/platform/tasks` path use `TaskRunner`.
-  It runs the same planner and evaluator stages, but invokes the generator once
-  per plan step and checkpoints the task after every step.
+- `POST /tasks` and the operator `/platform/tasks` path use `TaskRunner` for a
+  monolithic run, or the **platform orchestrator** for a multi-step plan (see
+  [agent-task-routing.md](agent-task-routing.md)). The orchestrator runs the
+  intake stages up front (triage → planner → estimator), writes the plan to
+  PG/vector, then fans each step out as its own Hatchet child task.
 
 | Stage | Role | Tools | Iterations | Time budget | Output tokens | Context window |
 |---|---|---|---|---|---|---|
+| Triage | Classify the request (answer / atomic / decompose) and rate clarity | none | 1 | 60s | 1024 | 32768 |
 | Planner | Analyse the request, produce a structured plan | none | 1 | 120s | 2048 | 32768 |
-| Generator | Execute the plan | full MCP tools, including browser | up to 12 outer iterations | `/chat`: 1800s; task step: 600s by default | 4096 | 131072 |
+| Estimator | Forecast the plan's duration / token cost / overrun risk before any run | none | 1 | 60s | 1024 | 32768 |
+| Generator | Execute the plan | full MCP tools, including browser | up to 12 outer iterations | `/chat`: 1800s; task step: 600s by default | 4096 | 49152 |
 | Evaluator | Verify plan steps against execution evidence | none | 1 | 300s | 2048 | 32768 |
+
+## Intake stages (triage and estimator)
+
+Two lightweight, tool-free stages run at the **front** of the platform path,
+before any durable run is committed. This is the "front-loaded estimation"
+pattern newer harnesses use: route and forecast first, then spend.
+
+### Triage
+
+The "identify a request" agent. It classifies the raw request into
+`answer` (the chatbot can reply directly), `atomic` (one bounded tool task), or
+`decompose` (multi-step / vague, route to the planner), and returns a `clarity`
+rating plus, when useful, a `confirm_with_user` question and a suggested
+step breakdown. Its output is a `TRIAGE: {...}` JSON object parsed by
+`_parse_triage`. A `decompose` verdict with non-high clarity and a confirm
+question triggers the **confirm-back gate**: the platform returns
+`awaiting_confirmation` with the question and suggested steps instead of
+launching a long run blind, so a vague ask becomes a scoping conversation
+rather than a stall. Set `PLATFORM_CONFIRM_BACK=0` to disable.
+
+### Estimator
+
+The estimator forecasts the authored plan's total duration, token cost, and
+overrun risk **at intake, before any gateway run launches**, so the routing and
+the client surface a real forecast ("~Ns, ~N tokens, overrun risk low/medium/
+high"). Its output is an `ESTIMATE: {...}` object parsed by `_parse_estimate`
+and attached to the task's `estimate` field. Estimation is advisory: an
+unparseable or timed-out estimate never blocks a submit. In the durable
+`run_pipeline` path it is a separate opt-in stage between planner and generator
+(`PIPELINE_ENABLE_ESTIMATOR=1`).
 
 ## Planner
 
@@ -87,9 +121,11 @@ evidence must be marked PARTIAL rather than assumed true.
   durable runner adds `planner_finish`, `step_start`, `step_finish`,
   `step_error`, and `evaluator_start`. See
   [tool-chain-logging.md](tool-chain-logging.md).
-- All three stages use the same resolved model unless per-stage overrides are
-  set (`PLANNER_MODEL` / `GENERATOR_MODEL` / `EVALUATOR_MODEL` env vars in
-  `app.py`; the default is the harness-resolved model for all three).
+- All stages use the same resolved model unless per-stage overrides are set
+  (`PLANNER_MODEL` / `GENERATOR_MODEL` / `EVALUATOR_MODEL` / `ESTIMATOR_MODEL` /
+  `TRIAGE_MODEL` env vars in `app.py`; the default is the harness-resolved
+  model). Pointing `TRIAGE_MODEL` / `ESTIMATOR_MODEL` at a fast model keeps the
+  intake stages off a heavy single-slot generator's serialized queue.
 
 ## Tuning knobs
 
@@ -98,13 +134,22 @@ evidence must be marked PARTIAL rather than assumed true.
 | `GENERATOR_MAX_ITERATIONS` | 12 | generator tool-loop iterations per step |
 | `GENERATOR_MAX_OUTPUT_TOKENS` | 4096 | generator output cap per step |
 | `PLANNER_MODEL` / `GENERATOR_MODEL` / `EVALUATOR_MODEL` | resolved model | per-stage model override |
+| `TRIAGE_MODEL` / `ESTIMATOR_MODEL` | planner model | intake-stage model override |
+| `PIPELINE_ENABLE_ESTIMATOR` | off | enable the estimator stage in `run_pipeline` |
+| `PLATFORM_ORCHESTRATION` | auto | force `off`/`always` platform step fan-out |
+| `PLATFORM_CONFIRM_BACK` | 1 | triage confirm-back gate for vague decompose asks |
+| `HARNESS_REASONING_BUDGET_TOKENS` | 8192 | per-request reasoning budget (see below) |
 | `HARNESS_MAX_FUNCTION_ITERATIONS` | 40 | inner tool-call budget (see [harness-invocation-budget.md](harness-invocation-budget.md)) |
 | `TASK_MAX_STEP_SECONDS` | 600 | task-runner per-step timeout (`asyncio.timeout` wrapper) |
 | `TASK_MAX_TOTAL_SECONDS` | 604800 (7 days) | entire durable task deadline |
 | `TASK_MAX_OUTPUT_TOKENS` | 4096 | task-stage completion budget passed by `app.py` |
 
-Stage prompts and budgets live in `pipeline.py` (`PLANNER_CONFIG`,
-`GENERATOR_CONFIG`, `EVALUATOR_CONFIG`); durable per-step prompt composition and
-checkpoints live in `task_runner.py` (`_build_step_prompt`, `_checkpoint`).
+Stage prompts and budgets live in `pipeline.py` (`TRIAGE_CONFIG`,
+`PLANNER_CONFIG`, `ESTIMATOR_CONFIG`, `GENERATOR_CONFIG`, `EVALUATOR_CONFIG`);
+the intake routing, orchestration fan-out, and progress aggregation live in
+`platform_tasks.py`; durable per-step prompt composition and checkpoints live in
+`task_runner.py` (`_build_step_prompt`, `_checkpoint`). Stage prompts are
+first-class, testable agent files under `agents/<stage>.agent.md` (loaded by
+`agent_loader.load_instructions`, deduped via `agents/_shared-ops.md`).
 The image bakes these files, so a Compose rebuild and recreation are required
 for changes to take effect.

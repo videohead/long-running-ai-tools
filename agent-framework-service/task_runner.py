@@ -959,6 +959,9 @@ class TaskRunner:
                     "name": tool,
                     "step": step.step,
                     "ms": ms,
+                    # Wall-clock timestamp so the trace is auditable in order and
+                    # can be diffed against step/tok/s timelines.
+                    "at": datetime.now(timezone.utc).isoformat(),
                     "error": payload.get("success") is False
                     or _tool_result_failed(payload.get("result")),
                 }
@@ -1534,6 +1537,7 @@ class TaskRunner:
                 "name": stage,
                 "step": self.task.current_step,
                 "ms": 0,
+                "at": datetime.now(timezone.utc).isoformat(),
                 "error": False,
                 "tokens": recorded.get("total_token_count"),
                 "reasoning_tokens": recorded.get("reasoning_output_token_count"),

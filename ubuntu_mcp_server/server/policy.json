@@ -7,7 +7,9 @@
       "grep", "head", "tail", "wc", "sort", "uniq", "cut",
       "find", "which", "file", "stat", "du", "df", "apt", "docker",
       "git", "python3", "python", "pytest", "node", "npm", "npx",
-      "pnpm", "yarn", "make", "go", "cargo"
+      "pnpm", "yarn", "make", "go", "cargo",
+      "sed", "awk", "tr", "xargs", "diff", "cp", "mv", "touch", "basename",
+      "dirname", "realpath", "readlink", "tee", "env", "printf"
     ],
     "forbidden_commands": [
       "rm", "rmdir", "dd", "mkfs", "fdisk", "cfdisk", "shutdown",

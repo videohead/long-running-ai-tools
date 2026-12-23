@@ -40,8 +40,36 @@ class HatchetTaskBackend:
         )
 
     async def submit(self, task: SmokeTaskInput) -> str:
+        # Surface a human-readable run name in the Hatchet UI. The engine maps
+        # additional_metadata["name"] to the run's display_name, so each step /
+        # agent / objective shows up as a readable label instead of the static
+        # service workflow name. Falls back to the workflow name when unset.
+        metadata: dict[str, str] = {
+            "workflow": task.workflow,
+            "request_id": task.request_id,
+        }
+        if task.chat_id:
+            metadata["chat_id"] = task.chat_id
+        display = (task.display_name or "").strip()
+        if display:
+            metadata["name"] = display[:200]
+        # Human-readable fields so the dashboard is scannable next to the opaque
+        # auto-injected `traceparent` hex and the agent-v1 session hash. A person
+        # should be able to read objective / step / agent / model without
+        # decoding any ids.
+        objective = " ".join((task.message or "").split()[:10]).strip()
+        if objective:
+            metadata["objective"] = objective[:160]
+        if task.model:
+            metadata["model"] = str(task.model)[:120]
+        if task.subject_id:
+            metadata["subject"] = str(task.subject_id)[:80]
         try:
-            reference = await self.stub.aio_run(input=task, wait_for_result=False)
+            reference = await self.stub.aio_run(
+                input=task,
+                wait_for_result=False,
+                additional_metadata=metadata,
+            )
         except IdempotencyCollisionError as collision:
             return collision.existing_run_external_id
         except (grpc.RpcError, HTTPError, OSError) as error:

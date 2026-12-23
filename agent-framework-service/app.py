@@ -70,6 +70,8 @@ from pipeline import (
     GENERATOR_CONFIG,
     EVALUATOR_CONFIG,
     ESTIMATOR_CONFIG,
+    TRIAGE_CONFIG,
+    _parse_triage,
     HARNESS_MAX_FUNCTION_CALLS,
     HARNESS_MAX_FUNCTION_ITERATIONS,
     INVOCATION_LIMIT_FALLBACK_TEXT,
@@ -220,7 +222,12 @@ MAX_RUN_SECONDS = float(os.environ.get("MAX_RUN_SECONDS", "1800"))
 # Output size is therefore NOT the latency constraint here -- prompt size is,
 # because prefill dominates. Prefer trimming context over trimming this.
 HARNESS_MAX_OUTPUT_TOKENS = int(os.environ.get("HARNESS_MAX_OUTPUT_TOKENS", "2048"))
-HARNESS_CONTEXT_WINDOW_TOKENS = int(os.environ.get("HARNESS_CONTEXT_WINDOW_TOKENS", "262144"))
+# Lowered 262144 -> 49152. Prefill dominates latency on the local reasoning runner,
+# and a 256k cap let the working prompt balloon to ~100k tokens, which the model
+# read entirely in prefill before generating (the 600s step-1 timeout, 2026-12-21).
+# The compaction threshold (now 24576) is the binding target; this cap is the outer
+# ceiling and must not permit a giant prompt either.
+HARNESS_CONTEXT_WINDOW_TOKENS = int(os.environ.get("HARNESS_CONTEXT_WINDOW_TOKENS", "49152"))
 
 # --- Long-running task configuration ----------------------------------------
 # Budgets for the task runner (multi-day plans with sporadic user intervention).
@@ -322,6 +329,214 @@ async def _query_task_memory(task: TaskState, query: str, phase: str) -> dict[st
         }},
     )
     return result
+
+
+async def _store_task_methodology(task: TaskState) -> dict[str, Any] | None:
+    """Capture the WRITE METHODOLOGY of a task into PG/vector on EVERY terminal
+    state -- not just a PASS -- so the planner learns across runs.
+
+    Previously only verdict==PASS stored a thin task-summary, and failures /
+    timeouts stored nothing. That is exactly why two identical hard requests
+    (the 600s timeout, the bad-tool reach) started cold and failed the same
+    way twice. Here we persist:
+      * PASS/PARTIAL -> a ``task-summary`` holding the plan + per-step
+        methodology (titles, details, reasoning depth, what worked).
+      * FAIL/TIMEOUT/stalled -> a ``failure-lesson`` naming the failed step,
+        the failing tool, and the error, so the next planner avoids the same
+        scope/tool choice.
+
+    Retrieved later by _query_task_memory (which already requests both
+    ``task-summary`` and ``failure-lesson`` types), so the planner and step
+    prompts surface prior methodology and prior failures for the same project.
+    """
+    verdict = (task.verdict or "").strip().upper()
+    finish = (task.finish_reason or "").strip().lower()
+    status = (task.status or "").strip().lower()
+    is_failure = (
+        verdict in {"FAIL"}
+        or status in {"failed", "timeout"}
+        or finish in {"timeout", "step_failed", "pause_timeout", "error"}
+    )
+    scope_type = "project" if task.project_profiles or task.project_scopes else "session"
+    scope_id = (
+        str(task.project_profiles[0].get("project_id"))
+        if task.project_profiles
+        else task.project_scopes[0]
+        if task.project_scopes
+        else (task.chat_id or task.session_id)
+    )
+    expires_at = datetime.now(timezone.utc) + timedelta(days=TASK_MEMORY_TTL_DAYS)
+
+    steps_ctx = [
+        {
+            "step": item.get("step"),
+            "title": item.get("title"),
+            "status": item.get("status"),
+            "summary": item.get("summary", "")[:600],
+            "error": (item.get("error") or "")[:300],
+            "duration_s": item.get("duration_s"),
+        }
+        for item in task.working_context.get("steps", [])
+    ]
+
+    if is_failure:
+        # Name the first failing step + its error so the next planner can avoid
+        # the same scope/tool. Prefer the runner-recorded step error.
+        failed_step = next(
+            (s for s in steps_ctx if s.get("status") == "failed"), None
+        )
+        content = json.dumps(
+            {
+                "objective": task.message[:800],
+                "failure_kind": finish or status or "failed",
+                "failed_step": failed_step,
+                "terminal_error": (task.error or "")[:600],
+                "lesson": (
+                    "A prior attempt at this objective failed. "
+                    + (
+                        f"Step {failed_step.get('step')} ({failed_step.get('title')}) "
+                        f"failed: {failed_step.get('error')}. "
+                        if failed_step
+                        else f"It ended with: {(task.error or 'unknown')[:300]}. "
+                    )
+                    + "Break the work into smaller steps, prefer a different tool, "
+                    "or narrow the scope before retrying."
+                ),
+            },
+            ensure_ascii=False,
+        )
+        memory_type = "failure-lesson"
+    else:
+        content = json.dumps(
+            {
+                "objective": task.message[:1000],
+                "verified_outcome": (task.verdict_summary or "completed")[:2000],
+                "methodology": {
+                    "total_steps": task.total_steps,
+                    "plan": [
+                        {
+                            "step": s.get("step"),
+                            "title": s.get("title"),
+                            "detail": (s.get("detail") or "")[:400],
+                        }
+                        for s in (task.plan or [])
+                    ],
+                    "completed_steps": [s for s in steps_ctx if s.get("status") == "completed"],
+                },
+            },
+            ensure_ascii=False,
+        )
+        memory_type = "task-summary"
+
+    try:
+        return await memory_client.store(
+            task.chat_id or task.session_id,
+            content,
+            metadata={
+                "source": "task-runner",
+                "task_id": task.task_id,
+                "run_id": task.run_id,
+                "chat_id": task.chat_id,
+                "verdict": verdict or "unknown",
+                "finish_reason": finish or "unknown",
+            },
+            subject_id=task.subject_id,
+            scope_type=scope_type,
+            scope_id=scope_id,
+            memory_type=memory_type,
+            source_uri=f"task:{task.task_id}",
+            confidence=1.0,
+            expires_at=expires_at.isoformat(),
+        )
+    except Exception as exc:  # noqa: BLE001 - methodology capture must not fail the run
+        logger.warning(
+            "task.methodology_store_error",
+            extra={"fields": {
+                "task_id": task.task_id,
+                "run_id": task.run_id,
+                "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+            }},
+        )
+        return None
+
+
+async def _store_platform_plan(state: "PlatformTaskState") -> str | None:
+    """Persist an authored platform plan as the durable WRITE METHODOLOGY.
+
+    Called by PlatformTaskCoordinator the moment a plan is authored (before
+    fan-out), so the plan exists in PG/vector as a discoverable document that
+    another task agent -- or a future request on the same project -- can pick
+    up. Returns the stored memory id, or None on a store hiccup (non-fatal).
+    """
+    scope_id = (
+        state.subject_id or state.session_id
+    )
+    content = json.dumps(
+        {
+            "objective": state.message[:1000],
+            "methodology": {
+                "mode": state.mode,
+                "total_steps": len(state.plan),
+                "plan": [
+                    {
+                        "step": s.get("step"),
+                        "title": s.get("title"),
+                        "detail": (s.get("detail") or "")[:500],
+                        "tools": s.get("tools") or [],
+                    }
+                    for s in state.plan
+                ],
+            },
+        },
+        ensure_ascii=False,
+    )
+    try:
+        result = await memory_client.store(
+            state.session_id,
+            content,
+            metadata={
+                "source": "platform-planner",
+                "correlation_id": state.correlation_id,
+                "mode": state.mode,
+                "steps": len(state.plan),
+            },
+            subject_id=state.subject_id,
+            scope_type="user",
+            scope_id=scope_id,
+            memory_type="task-summary",
+            source_uri=f"platform-plan:{state.correlation_id}",
+            confidence=1.0,
+        )
+        return str(result.get("memory_id", "")) or None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "platform.plan_store_error",
+            extra={"fields": {"correlation_id": state.correlation_id, "error": str(exc)[:200]}},
+        )
+        return None
+
+
+def _should_orchestrate(message: str, plan: "Plan") -> bool:
+    """Decide whether to fan a plan out into one Hatchet child task per step.
+
+    Orchestrate (True) whenever the planner produced a genuine multi-step plan;
+    run monolithic (False) for single-step/trivial requests so we never pay a
+    child-task round-trip for a one-action ask. An env override forces the
+    legacy monolithic path off/on for debugging.
+    """
+    forced = os.environ.get("PLATFORM_ORCHESTRATION", "").strip().lower()
+    if forced in {"0", "off", "false", "monolithic"}:
+        return False
+    if forced in {"always"}:
+        return True
+    # Depth guard: an orchestrated child task is itself submitted with a message
+    # that opens "## Original objective" (see _submit_orchestrated). Never
+    # orchestrate it again -- otherwise a child whose planner over-decomposes its
+    # single step would spawn grandchildren ad infinitum. Step-children always
+    # run monolithic (one bounded step, one task).
+    if message.lstrip().startswith("## Original objective"):
+        return False
+    return len(plan.steps) > 1
 
 
 async def _store_task_completion_memory(task: TaskState) -> dict[str, Any] | None:
@@ -821,6 +1036,9 @@ def build_pipeline_agents(
         # and token cost is a light reasoning task that should not burn the
         # capable generator model. Independently assignable via ESTIMATOR_MODEL.
         m if model else os.environ.get("ESTIMATOR_MODEL", os.environ.get("PLANNER_MODEL", m)),
+        # Triage defaults to the cheap planner model: classifying a request is a
+        # light reasoning task. Independently assignable via TRIAGE_MODEL.
+        m if model else os.environ.get("TRIAGE_MODEL", os.environ.get("PLANNER_MODEL", m)),
     )
     stage_context_window = context_window_tokens or model_context_window(m)
     cache_key = (*stage_models, stage_context_window)
@@ -863,18 +1081,28 @@ def build_pipeline_agents(
             ESTIMATOR_CONFIG.context_window_tokens, stage_context_window
         ),
     )
+    triage = build_stage_agent(
+        TRIAGE_CONFIG,
+        build_client(stage_models[4]),
+        tools=[],
+        extra_tools=[],
+        context_window_tokens=min(
+            TRIAGE_CONFIG.context_window_tokens, stage_context_window
+        ),
+    )
 
     _pipeline_agents[cache_key] = {
         "planner": planner,
         "generator": generator,
         "evaluator": evaluator,
         "estimator": estimator,
+        "triage": triage,
     }
     logger.info(
         "pipeline agents built",
         extra={
             "fields": {
-                "models": dict(zip(("planner", "generator", "evaluator", "estimator"), stage_models, strict=True)),
+                "models": dict(zip(("planner", "generator", "evaluator", "estimator", "triage"), stage_models, strict=True)),
                 "stages": ["planner", "generator", "evaluator", "estimator"],
             }
         },
@@ -1691,6 +1919,11 @@ class PlatformTaskResponse(BaseModel):
     # ({"step": int, "tool": str, "error": bool}). Mirrored from the
     # underlying task_runner state; empty for older persisted states.
     tool_activity: list[dict[str, Any]] = Field(default_factory=list)
+    # Per-call run ledger: {seq, kind: tool|model, name, step, ms, error,
+    # tokens}. The traceable per-call account (latency + tokens) that makes
+    # stalls and per-call cost measurable. Mirrored from task_runner; empty for
+    # older persisted states. This is what the eval/observability path reads.
+    call_ledger: list[dict[str, Any]] = Field(default_factory=list)
     # The generator's live narration: the most recent streamed text fragments
     # of the running step, so the chatbot card can show "thinking out loud"
     # progress instead of a static step title. Empty for older states.
@@ -1706,6 +1939,18 @@ class PlatformTaskResponse(BaseModel):
     # unreachable or has no data for the model, so consumers must treat the
     # field as optional.
     runner_status: dict[str, Any] | None = None
+    # Orchestration (the plan->fan-out flow). "monolithic" = one Hatchet task for
+    # the whole request (default); "orchestrated" = the planner authored a
+    # multi-step plan that was written to PG/vector (plan_doc_id) and fanned out
+    # into one Hatchet child task per step (child_task_ids / child_statuses).
+    # Defaults keep older persisted/loaded states valid.
+    mode: str = "monolithic"
+    plan_doc_id: str | None = None
+    child_task_ids: list[str] = Field(default_factory=list)
+    child_statuses: dict[str, Any] = Field(default_factory=dict)
+    # Intake-time estimate (duration_s / tokens / overrun_risk) from the
+    # estimator agent, before any run launches. None when unconfigured.
+    estimate: dict[str, Any] | None = None
     created_at: str
     updated_at: str
 
@@ -1757,6 +2002,8 @@ def _platform_coordinator(model: str | None = None) -> PlatformTaskCoordinator:
             session_store=session_store,
             planner_agent=agents["planner"],
             evaluator_agent=agents["evaluator"],
+            triage_agent=agents.get("triage"),
+            estimator_agent=agents.get("estimator"),
             trace_fn=trace_event,
             task_state_lookup=_load_task_state_async,
             default_step_seconds=TASK_MAX_STEP_SECONDS,
@@ -1769,6 +2016,8 @@ def _platform_coordinator(model: str | None = None) -> PlatformTaskCoordinator:
                 or os.environ.get("LITELLM_MASTER_KEY", API_KEY),
             ),
             throughput_observer=_record_model_throughput,
+            plan_store_fn=_store_platform_plan,
+            orchestrate_fn=_should_orchestrate,
         )
     return _platform_coordinators[model_key]
 
@@ -1798,7 +2047,12 @@ async def submit_platform_task(
             },
             context=extracted_context(dict(request.headers)),
         ):
-            state = await coordinator.submit(
+            # Return 202 immediately and run the intake pipeline (triage -> plan
+            # -> estimate -> launch) in the background; the client's poll loop
+            # discovers the routed state (mode/estimate/children) once intake
+            # completes. Blocking the POST on the multi-model intake timed out
+            # clients on slow/local models (60-90s observed).
+            state = await coordinator.submit_async(
                 message=req.message.strip(),
                 subject_id=req.subject_id,
                 session_id=session_id,

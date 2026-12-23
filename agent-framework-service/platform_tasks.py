@@ -5,9 +5,11 @@ import hashlib
 import json
 import logging
 import os
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable
 
 import httpx
@@ -16,10 +18,14 @@ from agent_framework import Agent, AgentResponse, AgentSession
 from context_manager import context_manager
 from pipeline import (
     EVALUATOR_CONFIG,
+    ESTIMATOR_CONFIG,
     PLANNER_CONFIG,
+    TRIAGE_CONFIG,
     Plan,
     PlanStep,
     _extract_text,
+    _parse_estimate,
+    _parse_triage,
     parse_verdict,
     run_planner_stage,
 )
@@ -64,6 +70,40 @@ def agent_task_session_id(session_id: str, correlation_id: str) -> str:
         f"{session_id}\0{correlation_id}".encode("utf-8")
     ).hexdigest()
     return f"agent-v1-{digest}"
+
+
+def _trace_ctx(session_id: str) -> Any:
+    """A minimal state-shaped shim for _trace() when no PlatformTaskState exists
+    yet (intake triage/estimate run before a state is constructed). Provides the
+    three attributes _trace reads: correlation_id, session_id, platform_task_id.
+    """
+    return SimpleNamespace(
+        correlation_id=f"intake:{session_id}",
+        session_id=session_id,
+        platform_task_id="",
+    )
+
+
+def make_task_label(message: str, *, step_title: str = "", model: str = "") -> str:
+    """A short human-readable label for a task, surfaced in Hatchet metadata and
+    the dashboard so a person can tell runs apart at a glance -- instead of the
+    opaque ``traceparent`` hex or the ``agent-v1-<64hex>`` session hash.
+
+    Format: ``"<objective-words>[ · step <title>][ @<model>]"`` -- e.g.
+    "add a game from concepts · step 2 write manifest @qwen4-basalt". The
+    objective is slugified to a few words so the label stays one short line.
+    """
+    words = re.sub(r"[^a-z0-9 ]", " ", (message or "").lower()).split()
+    objective = "-".join(words[:6]) or "task"
+    parts = [objective[:48]]
+    if step_title:
+        step_slug = re.sub(r"[^a-z0-9 ]", "", step_title.lower())[:24].strip()
+        if step_slug:
+            parts.append(f"step {step_slug}")
+    if model:
+        short_model = model.split("/")[-1][:24]
+        parts.append(f"@{short_model}")
+    return " · ".join(parts)[:120]
 
 
 def utc_now() -> str:
@@ -127,6 +167,24 @@ class PlatformTaskState:
     # a real tok/s instead of only a silence hint. Works for local AND
     # remote models (supersedes the basalt-only /status probe).
     runner_status: dict[str, Any] | None = None
+    # Orchestration: when "orchestrated", the parent authored a plan, wrote it
+    # to PG/vector (the write methodology), and fanned out each step as its own
+    # Hatchet child task (one agent_v1 task per step) instead of running the
+    # whole request as a single monolithic task. child_task_ids[i] is the
+    # gateway platform_task_id of step i+1; child_statuses maps that id -> its
+    # last-known gateway status + verdict, and drives the parent's progress.
+    # "monolithic" (default) preserves the legacy single-task behavior for
+    # simple/single-step requests and for older persisted sessions.
+    mode: str = "monolithic"
+    plan_doc_id: str | None = None
+    child_task_ids: list[str] = field(default_factory=list)
+    child_statuses: dict[str, Any] = field(default_factory=dict)
+    # Intake-time forecast from the estimator agent (duration/tokens/overrun
+    # risk), captured right after the plan is authored and BEFORE any gateway
+    # run launches. Surfaced to the client so it can show "~25 min, 3 steps"
+    # up front. None when the estimator is unconfigured or its output was
+    # unparseable (estimation is advisory).
+    estimate: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -167,18 +225,28 @@ class TaskGatewayClient:
         session_id: str,
         chat_id: str,
         model: str | None = None,
+        display_name: str | None = None,
+        step_title: str = "",
     ) -> dict[str, Any]:
+        # Human-readable label carried on the task so the Hatchet dashboard and
+        # metadata show a scannable objective/step/agent instead of only the
+        # opaque traceparent hex and session hash.
+        label = display_name or make_task_label(
+            message, step_title=step_title, model=model or ""
+        )
+        task_payload: dict[str, Any] = {
+            "request_id": correlation_id,
+            "message": message,
+            "workflow": "agent_v1",
+            "session_id": session_id,
+            "subject_id": subject_id,
+            "chat_id": chat_id,
+            "model": model,
+            "display_name": label,
+        }
         payload = {
             "idempotency_key": idempotency_key,
-            "task": {
-                "request_id": correlation_id,
-                "message": message,
-                "workflow": "agent_v1",
-                "session_id": session_id,
-                "subject_id": subject_id,
-                "chat_id": chat_id,
-                "model": model,
-            },
+            "task": task_payload,
         }
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             response = await client.post(
@@ -304,6 +372,44 @@ class LiteLLMActivityClient:
         self.base_url = base_url.rstrip("/").removesuffix("/v1").rstrip("/")
         self.api_key = api_key
         self.timeout = timeout_seconds
+        # Optional local runner /status URL for a TRUE live decode rate. The
+        # LiteLLM sources are completion-based and read 0 during a single long
+        # generation; the runner's /status reports decode_ms/decoded WHILE it is
+        # generating, so it is the only source that shows a rate mid-think. Set
+        # via RUNNER_STATUS_URL (e.g. http://127.0.0.1:8055/status). Applies to
+        # local models only; remote models fall back to the LiteLLM sources.
+        import os as _os
+        self.runner_status_url = _os.environ.get("RUNNER_STATUS_URL") or None
+
+    async def fetch_runner_rate(self) -> float | None:
+        """Live decode tok/s from the local runner's /status, or None.
+
+        The runner reports the CURRENT pass: ``decoded`` (tokens emitted) and
+        ``decode_ms`` (ms spent decoding) for the in-flight request. Rate =
+        decoded / (decode_ms/1000). Returns None when the runner is idle,
+        between phases (no fresh decode yet), unreachable, or not configured --
+        the caller then falls back to the LiteLLM completion-based sources.
+        """
+        if not self.runner_status_url:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.get(self.runner_status_url)
+            if response.status_code != 200:
+                return None
+            body = response.json()
+        except (httpx.HTTPError, ValueError):
+            return None
+        if not isinstance(body, dict):
+            return None
+        decoded = body.get("decoded")
+        decode_ms = body.get("decode_ms")
+        # Only a real in-flight decode counts; idle/queued/prompt-reading do not.
+        if not isinstance(decoded, (int, float)) or not isinstance(decode_ms, (int, float)):
+            return None
+        if decoded <= 0 or decode_ms <= 0:
+            return None
+        return decoded / (decode_ms / 1000.0)
 
     @staticmethod
     def _today() -> str:
@@ -427,17 +533,41 @@ class PlatformTaskCoordinator:
         session_store: RemoteSessionStore,
         planner_agent: Agent,
         evaluator_agent: Agent,
+        triage_agent: Agent | None = None,
+        estimator_agent: Agent | None = None,
         trace_fn: Callable[..., None] | None = None,
         task_state_lookup: Callable[[str], Awaitable[Any]] | None = None,
         default_step_seconds: float = 600.0,
         activity_client: LiteLLMActivityClient | None = None,
         throughput_observer: Callable[[str, dict[str, Any]], None] | None = None,
+        plan_store_fn: Callable[[PlatformTaskState], Awaitable[str | None]] | None = None,
+        orchestrate_fn: Callable[[str, "Plan"], bool] | None = None,
     ) -> None:
         self.gateway = gateway
         self.session_store = session_store
         self.planner_agent = planner_agent
         self.evaluator_agent = evaluator_agent
+        # Optional intake triage agent (the "identify a request" agent). When
+        # present, submit() classifies the raw request first and routes it:
+        # answer/atomic stay monolithic, decompose goes to the planner + fan-out.
+        # None falls back to the step-count orchestrate_fn heuristic.
+        self.triage_agent = triage_agent
+        # Optional estimator agent: estimates the plan's duration/token cost at
+        # INTAKE (right after the plan is authored, before any gateway run is
+        # launched) so routing + the confirm-back message carry a real forecast
+        # ("~25 min, 3 steps") instead of committing blind. None disables it.
+        self.estimator_agent = estimator_agent
         self.trace_fn = trace_fn
+        # Optional callback (injected by app.py) that persists the authored plan
+        # as a write-methodology document in PG/vector and returns its doc id.
+        # None disables the durable plan write (unit tests).
+        self.plan_store_fn = plan_store_fn
+        # Optional policy (injected by app.py) deciding whether a given request
+        # + authored plan should fan out into one Hatchet child task per step
+        # (True) or run as the legacy single monolithic task (False). None uses
+        # the default: orchestrate any multi-step plan, run single-step plans
+        # monolithic.
+        self.orchestrate_fn = orchestrate_fn
         # Optional callback (injected by app.py) that looks up the live
         # task_runner TaskState for a session_id -- kept as a plain callable
         # rather than an import so this module stays decoupled from app.py's
@@ -460,6 +590,89 @@ class PlatformTaskCoordinator:
         # clobber each other's baseline.
         self._activity_baseline: dict[tuple[str, str], dict[str, int]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        # Strong references to in-flight background intake tasks. Raw
+        # asyncio.create_task() during a FastAPI request can be garbage-collected
+        # (or cancelled when the connection closes) before it finishes, which
+        # silently stranded intake in the "routing" state (observed 2026-12-22:
+        # intake_started logged, then nothing for 9+ min). Keeping a reference
+        # prevents GC; the done-callback discards it on completion.
+        self._background_tasks: set[asyncio.Task] = set()
+
+    async def submit_async(
+        self,
+        *,
+        message: str,
+        subject_id: str,
+        session_id: str,
+        correlation_id: str,
+        model: str | None = None,
+    ) -> PlatformTaskState:
+        """Return a 202-accepted "routing" placeholder immediately, then run the
+        full intake pipeline (triage -> plan -> estimate -> launch) in the
+        background, persisting the real state when routing completes.
+
+        The intake pipeline makes several sequential model calls (triage +
+        planner + estimator), which on a slow/local model can take 60-90s --
+        longer than a client's submit timeout. Blocking the POST on it produced
+        client timeouts (the eval harness saw 60s submit timeouts). Instead we
+        persist a routing placeholder synchronously and let the client's normal
+        poll loop discover the routed state (mode/estimate/children) once the
+        background intake finishes.
+        """
+        placeholder = PlatformTaskState(
+            session_id=session_id,
+            platform_task_id=f"routing:{correlation_id}",
+            correlation_id=correlation_id,
+            subject_id=subject_id,
+            message=message,
+            plan=[],
+            model=model or "",
+            gateway_status="routing",
+            status="routing",
+        )
+        session = await self.session_store.get(session_id)
+        if session is None:
+            session = AgentSession(session_id=session_id)
+        session.state[PLATFORM_TASK_STATE_KEY] = placeholder.to_dict()
+        await self.session_store.set(session_id, session)
+        self._trace(placeholder, "platform_intake_started")
+
+        async def _run() -> None:
+            try:
+                await self.submit(
+                    message=message,
+                    subject_id=subject_id,
+                    session_id=session_id,
+                    correlation_id=correlation_id,
+                    model=model,
+                )
+            except Exception as exc:  # noqa: BLE001 - surface intake failure in state
+                logger.exception(
+                    "platform intake failed",
+                    extra={"fields": {"session_id": session_id, "error": str(exc)[:200]}},
+                )
+                try:
+                    session = await self.session_store.get(session_id)
+                    if session is not None:
+                        data = session.state.get(PLATFORM_TASK_STATE_KEY)
+                        state = (
+                            PlatformTaskState.from_dict(data)
+                            if isinstance(data, dict)
+                            else placeholder
+                        )
+                        state.status = "failed"
+                        state.gateway_status = "failed"
+                        state.error = f"Intake failed before a run started: {str(exc)[:300]}"
+                        state.updated_at = utc_now()
+                        session.state[PLATFORM_TASK_STATE_KEY] = state.to_dict()
+                        await self.session_store.set(session_id, session)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        task = asyncio.create_task(_run())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return placeholder
 
     async def submit(
         self,
@@ -475,6 +688,14 @@ class PlatformTaskCoordinator:
             session = AgentSession(session_id=session_id)
         existing = session.state.get(PLATFORM_TASK_STATE_KEY)
         prior_context = ""
+        # A "routing" placeholder is written by submit_async() before it runs the
+        # real intake pipeline in the background. It is NOT an active task: this
+        # submit() IS that background intake. Treat it as if no state existed so
+        # we proceed to triage/plan/launch instead of reading the placeholder as
+        # an in-flight task and returning it unchanged (the 2026-12-22 deadlock
+        # where intake never ran and the task sat in "routing" forever).
+        if isinstance(existing, dict) and existing.get("status") == "routing":
+            existing = None
         if isinstance(existing, dict):
             state = PlatformTaskState.from_dict(existing)
             if state.status not in {"failed", "partial", "verified", "cancelled"}:
@@ -515,7 +736,98 @@ class PlatformTaskCoordinator:
                 del history[:-10]
                 prior_context = json.dumps(history[-3:], separators=(",", ":"))
 
+        # Route the request with the triage agent first (the "identify a
+        # request" agent): answer/atomic stay monolithic, decompose goes to the
+        # planner + fan-out. Skipped for step-children (their message opens
+        # "## Original objective"), which always run monolithic.
+        is_step_child = message.lstrip().startswith("## Original objective")
+        triage = (
+            {"route": "atomic", "clarity": "high", "suggested_steps": []}
+            if is_step_child
+            else await self._triage(message, session_id)
+        )
+
+        # Confirm-back gate: a request the triage agent marked "decompose" but
+        # NOT high-clarity is exactly the "too big / vague" ask that otherwise
+        # becomes a 600s nothing-happens run. Instead of launching blind, hand
+        # the question + suggested breakdown back to the user and wait for them
+        # to narrow scope. No gateway run is burned and no plan is authored yet.
+        # The chatbot (or any client) shows the question; the user's reply is a
+        # new, sharper submit. Bypass: env CONFIRM_BACK=0, or the message already
+        # carries the operator's confirmation marker.
+        if (
+            triage["route"] == "decompose"
+            and triage.get("clarity") != "high"
+            and triage.get("confirm_with_user")
+            and os.environ.get("PLATFORM_CONFIRM_BACK", "1") not in {"0", "false", "off"}
+        ):
+            state = PlatformTaskState(
+                session_id=session_id,
+                platform_task_id=f"confirm:{correlation_id}",
+                correlation_id=correlation_id,
+                subject_id=subject_id,
+                message=message,
+                plan=[],
+                model=model or "",
+                gateway_status="awaiting_confirmation",
+                status="awaiting_confirmation",
+                response=(
+                    f"This looks like a multi-step task I want to get right before "
+                    f"launching a long run.\n\n"
+                    f"**To scope it:** {triage['confirm_with_user']}\n\n"
+                    + (
+                        "**Suggested breakdown:**\n"
+                        + "\n".join(f"  {i+1}. {s}" for i, s in enumerate(triage["suggested_steps"]))
+                        + "\n\n"
+                        if triage.get("suggested_steps")
+                        else ""
+                    )
+                    + "Answer the question above (or pick a step to start with) and "
+                    "I'll launch from there."
+                ),
+            )
+            session.state[PLATFORM_TASK_STATE_KEY] = state.to_dict()
+            await self.session_store.set(session_id, session)
+            self._trace(
+                state, "platform_confirm_back",
+                clarity=triage["clarity"], question=triage["confirm_with_user"][:120],
+            )
+            return state
+
         plan = await self._author_plan(message, session_id, prior_context)
+
+        # Front-load the estimate: forecast duration/tokens/overrun risk from the
+        # authored plan BEFORE committing any gateway run, so the routing and the
+        # client surface a real forecast up front.
+        estimate = await self._estimate_plan(plan, message, session_id)
+
+        # Decide orchestration. The planner's actual decomposition is the most
+        # authoritative signal: a genuine multi-step plan always fans out, even
+        # when triage guessed "atomic" (observed 2026-12-22: morphazoid-inventory
+        # triaged atomic but the planner produced 4 steps, so it ran monolithic
+        # and hit the 500s budget with 27 tool calls -- a routing miss). Triage's
+        # "atomic"/"answer" only suppresses fan-out for a genuinely 1-step plan.
+        if self.orchestrate_fn is not None:
+            orchestrate = self.orchestrate_fn(message, plan)
+        else:
+            orchestrate = len(plan.steps) > 1
+        if len(plan.steps) <= 1 and triage["route"] in {"answer", "atomic"}:
+            orchestrate = False
+
+        if orchestrate:
+            state = await self._submit_orchestrated(
+                plan=plan,
+                message=message,
+                subject_id=subject_id,
+                session_id=session_id,
+                correlation_id=correlation_id,
+                model=model,
+            )
+            state.estimate = estimate
+            session.state[PLATFORM_TASK_STATE_KEY] = state.to_dict()
+            await self.session_store.set(session_id, session)
+            return state
+
         gateway_result = await self.gateway.submit(
             subject_id=subject_id,
             correlation_id=correlation_id,
@@ -534,6 +846,7 @@ class PlatformTaskCoordinator:
             plan=[asdict(step) for step in plan.steps],
             model=model or "",
             gateway_status=str(gateway_result["status"]),
+            estimate=estimate,
         )
         session.state[PLATFORM_TASK_STATE_KEY] = state.to_dict()
         await self.session_store.set(session_id, session)
@@ -550,8 +863,16 @@ class PlatformTaskCoordinator:
             if not isinstance(data, dict):
                 raise LookupError(f"Session {session_id} has no platform task.")
             state = PlatformTaskState.from_dict(data)
-            if state.status in {"failed", "partial", "verified", "cancelled"}:
+            # routing (intake running in the background) and awaiting_confirmation
+            # (parked for the user) have no gateway run to poll yet: return as-is.
+            if state.status in {
+                "failed", "partial", "verified", "cancelled",
+                "awaiting_confirmation", "routing",
+            }:
                 return state
+
+            if state.mode == "orchestrated":
+                return await self._poll_orchestrated(session, state)
 
             gateway_view = await self.gateway.get(
                 subject_id=state.subject_id,
@@ -603,6 +924,109 @@ class PlatformTaskCoordinator:
             session.state[PLATFORM_TASK_STATE_KEY] = state.to_dict()
             await self.session_store.set(session_id, session)
             return state
+
+    async def _poll_orchestrated(
+        self, session: AgentSession, state: PlatformTaskState
+    ) -> PlatformTaskState:
+        """Aggregate per-step child-task statuses into the parent's progress.
+
+        Polls each child Hatchet task, updates child_statuses, computes an
+        overall progress_pct, and resolves the parent's terminal status once
+        every child reaches a terminal state. A child that fails marks the
+        parent failed (fail-fast across steps); a child PASS/PARTIAL folds into
+        the parent's verdict. This is the "report on progress" step: each step's
+        individual Hatchet status/verdict is visible, not one flat line.
+        """
+        completed = 0
+        failed_child: dict[str, Any] | None = None
+        verdicts: list[str] = []
+        for child_id in state.child_task_ids:
+            meta = state.child_statuses.get(child_id) or {}
+            prior = str(meta.get("status") or "")
+            if prior in {"completed", "failed", "cancelled"}:
+                if prior == "completed":
+                    completed += 1
+                    verdicts.append(str(meta.get("verdict") or "PARTIAL"))
+                else:
+                    failed_child = failed_child or meta
+                continue
+            try:
+                view = await self.gateway.get(
+                    subject_id=state.subject_id, platform_task_id=child_id
+                )
+            except Exception as exc:  # noqa: BLE001 - one child poll hiccup is non-fatal
+                meta["status"] = meta.get("status") or "unknown"
+                state.child_statuses[child_id] = meta
+                continue
+            status = str(view.get("status") or "unknown")
+            meta["status"] = status
+            if status == "completed":
+                output = view.get("output")
+                verdict = (
+                    str(output.get("verdict") or "PARTIAL").upper()
+                    if isinstance(output, dict)
+                    else "PARTIAL"
+                )
+                meta["verdict"] = verdict
+                verdicts.append(verdict)
+                completed += 1
+            elif status in {"failed", "cancelled"}:
+                meta["error"] = _platform_failure_summary(view.get("error") or status)
+                failed_child = failed_child or meta
+            state.child_statuses[child_id] = meta
+
+        total = len(state.child_task_ids) or 1
+        state.progress_pct = int(100 * completed / total)
+        state.history = [
+            f"step {meta.get('step')}: {meta.get('title')} -> {meta.get('status')}"
+            + (f" ({meta.get('verdict')})" if meta.get("verdict") else "")
+            for meta in state.child_statuses.values()
+        ][-20:]
+        state.step_status = {
+            "orchestrated": True,
+            "children_total": total,
+            "children_completed": completed,
+            "per_child": list(state.child_statuses.values()),
+        }
+
+        if failed_child is not None:
+            state.status = "failed"
+            state.error = (
+                f"step {failed_child.get('step')} ({failed_child.get('title')}) "
+                f"{failed_child.get('status')}: {failed_child.get('error') or ''}"
+            )[:600]
+            self._trace(
+                state, "platform_task_child_failed",
+                step=failed_child.get("step"), error=state.error[:200],
+            )
+        elif completed == total and total > 0:
+            # All children terminal-successful. Fold child verdicts into the
+            # parent verdict: FAIL > PARTIAL > PASS.
+            if "FAIL" in verdicts:
+                state.verdict = "FAIL"
+            elif "PARTIAL" in verdicts:
+                state.verdict = "PARTIAL"
+            else:
+                state.verdict = "PASS"
+            state.status = {"PASS": "verified", "PARTIAL": "partial"}.get(
+                state.verdict, "failed"
+            )
+            state.verdict_summary = (
+                f"Orchestrated {total} steps; verdicts: "
+                + ", ".join(verdicts)
+            )
+            state.response = state.verdict_summary
+            self._trace(
+                state, "platform_task_orchestrated_complete",
+                verdict=state.verdict, steps=total,
+            )
+        else:
+            state.status = "executing"
+
+        state.updated_at = utc_now()
+        session.state[PLATFORM_TASK_STATE_KEY] = state.to_dict()
+        await self.session_store.set(state.session_id, session)
+        return state
 
     async def _enrich_with_live_progress(self, state: PlatformTaskState) -> None:
         """Copy real sub-step progress from the underlying task_runner task.
@@ -709,14 +1133,30 @@ class PlatformTaskCoordinator:
         tokens_per_s: float | None = None
         source = "window"
 
-        # 1. Recent window from per-request spend logs (primary).
-        try:
-            recent = await self.activity_client.fetch_recent_rate(model)
-        except Exception:  # noqa: BLE001 - rate sampling must never fail the poll
-            recent = None
-        if recent is not None and recent > 0:
-            tokens_per_s = recent
-            source = "recent"
+        # 0. Live decode rate from the local runner's /status (preferred): the
+        # ONLY source that reports a rate WHILE a single long generation is in
+        # flight -- the completion-based sources (spend logs, daily activity)
+        # read 0 during that window, which is exactly when the card should show
+        # a rate. Applies to local models; remote models skip to LiteLLM.
+        if getattr(self.activity_client, "runner_status_url", None) and self._is_local_model(model):
+            try:
+                runner_rate = await self.activity_client.fetch_runner_rate()
+            except Exception:  # noqa: BLE001 - rate sampling must never fail the poll
+                runner_rate = None
+            if runner_rate is not None and runner_rate > 0:
+                tokens_per_s = runner_rate
+                source = "runner"
+
+        # 1. Recent window from per-request spend logs (fallback when the runner
+        #    has no in-flight decode, e.g. idle or a remote model).
+        if tokens_per_s is None:
+            try:
+                recent = await self.activity_client.fetch_recent_rate(model)
+            except Exception:  # noqa: BLE001 - rate sampling must never fail the poll
+                recent = None
+            if recent is not None and recent > 0:
+                tokens_per_s = recent
+                source = "recent"
 
         # 2/3. Daily-activity aggregate + poll delta (fallbacks).
         try:
@@ -761,6 +1201,16 @@ class PlatformTaskCoordinator:
                 self.throughput_observer(model, dict(state.runner_status))
             except Exception:  # noqa: BLE001 - observer must never fail the poll
                 pass
+
+    @staticmethod
+    def _is_local_model(model: str) -> bool:
+        """True for models served by the local runner (which exposes /status).
+
+        Local deployments are prefixed local/ or lan/ in LiteLLM; remote
+        providers (nvidia/, azure/, aws/, gcp/) are not. The runner /status
+        live rate only applies to the local runner.
+        """
+        return model.startswith(("local/", "lan/"))
 
     async def cancel(self, session_id: str) -> PlatformTaskState:
         """Request cancellation of a running platform task.
@@ -813,23 +1263,248 @@ class PlatformTaskCoordinator:
         session_id: str,
         prior_context: str = "",
     ) -> Plan:
-        return Plan(
-            steps=[
-                PlanStep(
-                    step=1,
-                    title="Submit task to Hatchet queue for Agent Framework execution",
-                    detail=(
-                        "The request is submitted to the task platform gateway (the Hatchet "
-                        "task queue), where a worker executes it through the Agent Framework "
-                        "(MAF) task runner's step loop until the work completes or fails. "
-                        "This service polls the gateway and reports the run's progress and "
-                        "final evaluator evidence."
-                    ),
-                    tools=[],
-                )
-            ],
-            raw_text="",
+        """Author a REAL plan with the planner agent (the "best planner writes a
+        work plan" step).
+
+        Previously this returned a hardcoded one-step stub ("submit to Hatchet
+        and poll"), so every request -- however complex -- became ONE monolithic
+        Hatchet task whose internal steps Hatchet never saw. Now the planner
+        decomposes the request into bounded steps up front, the plan is written
+        to PG/vector as the write methodology, and a multi-step plan is fanned
+        out into one child task per step. Falls back to the one-step stub only
+        when the planner agent is unavailable or fails to produce a valid plan,
+        so a planner outage never blocks submission entirely.
+        """
+        planner_input = (
+            message
+            if not prior_context
+            else f"{message}\n\n## Prior related task history\n{prior_context}"
         )
+        planner_session = AgentSession(session_id=f"{session_id}:platform-planner")
+        context_manager.prepare_session(
+            planner_session.session_id,
+            planner_session,
+            context_window_tokens=PLANNER_CONFIG.context_window_tokens,
+        )
+
+        async def _attempt() -> str:
+            async with asyncio.timeout(120):
+                result: AgentResponse = await self.planner_agent.run(
+                    planner_input, session=planner_session
+                )
+            return _extract_text(result)
+
+        try:
+            _, plan = await run_planner_stage(
+                _attempt,
+                fallback_detail=message,
+                trace_fn=self._make_trace_fn(session_id),
+            )
+        except Exception as exc:  # noqa: BLE001 - planner outage must not block submission
+            logger.warning(
+                "platform planner failed; using one-step fallback",
+                extra={"fields": {"session_id": session_id, "error": str(exc)[:200]}},
+            )
+            plan = Plan(
+                steps=[
+                    PlanStep(
+                        step=1,
+                        title="Execute request",
+                        detail=message,
+                        tools=[],
+                    )
+                ],
+                raw_text="",
+            )
+        return plan
+
+    def _make_trace_fn(self, session_id: str) -> Callable[..., None]:
+        """Adapt the coordinator's trace_fn to run_planner_stage's signature."""
+        def _trace(event: str, **kw: Any) -> None:
+            if self.trace_fn is not None:
+                self.trace_fn({"session_id": session_id}, event, **kw)
+        return _trace
+
+    async def _triage(self, message: str, session_id: str) -> dict[str, Any]:
+        """Classify the raw request with the triage agent (the "identify a
+        request" agent). Returns a dict with route/clarity/suggested_steps, or a
+        safe default when no triage agent is configured or classification fails:
+        platform tasks default to "decompose" so a missed classification never
+        suppresses a legitimate multi-step fan-out."""
+        default = {"route": "decompose", "clarity": "medium", "reason": "no triage",
+                   "suggested_steps": [], "confirm_with_user": ""}
+        if self.triage_agent is None:
+            return default
+        triage_session = AgentSession(session_id=f"{session_id}:platform-triage")
+        context_manager.prepare_session(
+            triage_session.session_id,
+            triage_session,
+            context_window_tokens=TRIAGE_CONFIG.context_window_tokens,
+        )
+        try:
+            async with asyncio.timeout(TRIAGE_CONFIG.max_seconds):
+                result: AgentResponse = await self.triage_agent.run(
+                    message, session=triage_session
+                )
+            parsed = _parse_triage(_extract_text(result))
+            if parsed is not None:
+                self._trace(
+                    _trace_ctx(session_id), "platform_triaged",
+                    route=parsed["route"], clarity=parsed["clarity"],
+                )
+                return parsed
+        except Exception as exc:  # noqa: BLE001 - triage failure must not block submit
+            logger.warning(
+                "platform triage failed; defaulting to decompose",
+                extra={"fields": {"session_id": session_id, "error": str(exc)[:200]}},
+            )
+        return default
+
+    async def _estimate_plan(
+        self, plan: Plan, message: str, session_id: str
+    ) -> dict[str, Any] | None:
+        """Estimate the plan's duration/token cost at INTAKE, before any run.
+
+        Front-loading the estimate (a pattern newer harnesses push hard) lets the
+        routing and the confirm-back message carry a real forecast ("~25 min,
+        ~80k tokens, 3 steps, overrun risk medium") so the user can confirm or
+        narrow scope BEFORE the harness commits a long run. Advisory only: a
+        parse/timeout/None estimate never blocks the submit. The estimator's
+        model is independently assignable (ESTIMATOR_MODEL), so a capable model
+        can be explored for higher-fidelity forecasts without touching the
+        planner/generator models.
+        """
+        if self.estimator_agent is None:
+            return None
+        plan_text = "\n".join(
+            f"{s.step}. {s.title}: {s.detail} (tools: {', '.join(s.tools) or 'none'})"
+            for s in plan.steps
+        )
+        estimator_input = (
+            f"## Request\n{message}\n\n## Proposed plan ({len(plan.steps)} steps)\n{plan_text}"
+        )
+        est_session = AgentSession(session_id=f"{session_id}:platform-estimator")
+        context_manager.prepare_session(
+            est_session.session_id,
+            est_session,
+            context_window_tokens=ESTIMATOR_CONFIG.context_window_tokens,
+        )
+        try:
+            async with asyncio.timeout(ESTIMATOR_CONFIG.max_seconds):
+                result: AgentResponse = await self.estimator_agent.run(
+                    estimator_input, session=est_session
+                )
+            estimate = _parse_estimate(_extract_text(result))
+            if estimate is not None:
+                self._trace(
+                    _trace_ctx(session_id), "platform_estimated",
+                    total_duration_s=estimate.get("total_duration_s"),
+                    total_tokens=estimate.get("total_tokens"),
+                    overrun_risk=estimate.get("overrun_risk"),
+                )
+            return estimate
+        except Exception as exc:  # noqa: BLE001 - estimation is advisory
+            logger.warning(
+                "platform estimate failed; continuing without it",
+                extra={"fields": {"session_id": session_id, "error": str(exc)[:200]}},
+            )
+            return None
+
+    async def _write_plan_doc(self, state: PlatformTaskState) -> None:
+        """Persist the authored plan as the durable WRITE METHODOLOGY so another
+        task agent (or a future request on the same project) can pick it up.
+        Best-effort: a store hiccup never blocks orchestration."""
+        if self.plan_store_fn is None:
+            return
+        try:
+            doc_id = await self.plan_store_fn(state)
+            state.plan_doc_id = doc_id
+            self._trace(state, "platform_plan_written", plan_doc_id=doc_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "platform plan write failed",
+                extra={"fields": {"session_id": state.session_id, "error": str(exc)[:200]}},
+            )
+
+    async def _submit_orchestrated(
+        self,
+        *,
+        plan: Plan,
+        message: str,
+        subject_id: str,
+        session_id: str,
+        correlation_id: str,
+        model: str | None,
+    ) -> PlatformTaskState:
+        """Fan a multi-step plan out into ONE Hatchet child task per step.
+
+        Each child is an ``agent_v1`` task whose message is that single step,
+        with the plan's bounded context embedded so the step is self-contained
+        and traceable. Hatchet then shows N individually-tracked, retryable,
+        timeout-scoped tasks instead of one opaque 600s monolith. The parent
+        state records the child ids and aggregates their statuses in poll().
+        """
+        state = PlatformTaskState(
+            session_id=session_id,
+            platform_task_id=f"orchestrator:{correlation_id}",
+            correlation_id=correlation_id,
+            subject_id=subject_id,
+            message=message,
+            plan=[asdict(step) for step in plan.steps],
+            model=model or "",
+            gateway_status="orchestrating",
+            mode="orchestrated",
+        )
+        # Write the plan methodology BEFORE fanning out so the doc exists even
+        # if a child submission fails part-way.
+        await self._write_plan_doc(state)
+
+        plan_outline = "\n".join(
+            f"  {s.step}. {s.title}" for s in plan.steps
+        )
+        for step in plan.steps:
+            # A self-contained step message: the original objective, the plan
+            # outline (for orientation), and THIS step as the work to do. The
+            # child runs a fresh agent_v1 loop scoped to just this step, so its
+            # own timeout/retry/context are bounded to one step's worth of work.
+            step_message = (
+                f"## Original objective\n{message}\n\n"
+                f"## Work plan (step {step.step} of {len(plan.steps)})\n{plan_outline}\n\n"
+                f"## Your task: complete ONLY step {step.step}\n"
+                f"Title: {step.title}\n"
+                f"Detail: {step.detail}\n\n"
+                "Complete this step thoroughly and report what you did. Do not "
+                "attempt the other steps; a separate task handles each."
+            )
+            child = await self.gateway.submit(
+                subject_id=subject_id,
+                correlation_id=f"{correlation_id}:step{step.step}",
+                message=step_message,
+                idempotency_key=f"{session_id}:{correlation_id}:step{step.step}",
+                session_id=agent_task_session_id(
+                    session_id, f"{correlation_id}:step{step.step}"
+                ),
+                chat_id=session_id,
+                model=model,
+                step_title=step.title,
+            )
+            child_id = str(child["platform_task_id"])
+            state.child_task_ids.append(child_id)
+            state.child_statuses[child_id] = {
+                "step": step.step,
+                "title": step.title,
+                "status": str(child["status"]),
+                "verdict": None,
+            }
+        state.status = "executing"
+        self._trace(
+            state,
+            "platform_task_orchestrated",
+            steps=len(plan.steps),
+            children=len(state.child_task_ids),
+            plan_doc_id=state.plan_doc_id,
+        )
+        return state
 
     async def _evaluate(self, state: PlatformTaskState, trace: dict[str, Any]) -> None:
         evaluator_session = AgentSession(

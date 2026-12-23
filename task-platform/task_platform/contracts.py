@@ -32,6 +32,11 @@ class RetrievalEvidence(BaseModel):
 class SmokeTaskInput(BaseModel):
     request_id: str = Field(min_length=1, max_length=128)
     message: str = Field(min_length=1, max_length=20_000)
+    # Human-readable label for this run, surfaced as the Hatchet display_name
+    # (via additional_metadata["name"]) so a person scanning the Hatchet UI sees
+    # the agent / objective / step -- e.g. "play-platform: step 2 add manifest"
+    # -- instead of the static service workflow name "core-services-smoke-v1".
+    display_name: str | None = Field(default=None, max_length=256)
     workflow: Literal["agent_v1", "langgraph_v1", "normalize_v1"] = "normalize_v1"
     graph_name: GraphName | None = None
     session_id: str | None = Field(default=None, min_length=1, max_length=128)

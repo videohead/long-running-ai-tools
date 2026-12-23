@@ -330,6 +330,16 @@ class SecurityChecker:
         Validate that a path is safe to access
         Returns the resolved canonical path if safe
         """
+        # An empty/blank path is a model INPUT error (the model omitted the path),
+        # not a security violation: raise a correctable ValueError so the tool_error
+        # wrapper marks it retryable and the model retries with a real path instead
+        # of the run failing fast on a non-retryable error (observed 2026-12-22:
+        # search_files "Path not in allowed locations: " with an empty root).
+        if not path or not str(path).strip():
+            raise ValueError(
+                f"A path is required for {operation}; provide a non-empty absolute path like /opt/...."
+            )
+
         # Resolve the path safely
         canonical_path = self.resolve_path_safely(path)
 
@@ -507,10 +517,16 @@ class SecurityChecker:
                     f"Potentially dangerous pattern '{pattern}' detected in command: {full_command_str}")
                 if self.policy.use_shell_exec:
                     raise SecurityViolation(f"Dangerous pattern detected in shell command: {desc}")
-                raise SecurityViolation(
+                # Shell-syntax misuse (a pipe/chain/redirect) is a CORRECTABLE
+                # model error: the model can re-express the command without it.
+                # Raise a ValueError (marked retryable by tool_error) so the model
+                # retries instead of the run failing fast on a non-retryable
+                # SecurityViolation (observed 2026-12-22: step 4 died on a pipe).
+                raise ValueError(
                     f"Shell syntax is not supported by execute_command: {desc}. "
                     "Run one command per tool call and use the working_dir argument "
-                    "instead of cd, chaining, pipes, redirects, or shell conditionals."
+                    "instead of cd, chaining, pipes, redirects, or shell conditionals. "
+                    "Re-express this as a single executable plus arguments (no pipe/chain)."
                 )
 
         return cmd_parts
@@ -1857,13 +1873,24 @@ def create_ubuntu_mcp_server(security_policy: SecurityPolicy) -> MCPServer:
 
     @mcp.tool("execute_command")
     async def execute_command(command: str, working_dir: str = None) -> str:
-        """Executes one program directly on the Ubuntu system without a shell.
+        """Executes ONE program directly (no shell). Pass the executable and its
+        arguments as a plain string; do NOT use any shell syntax.
+
+        UNSUPPORTED (will be rejected): pipes `|`, chaining `;` `&&` `||`,
+        redirects `>` `>>` `<`, globs `*`, command substitution `$(...)` or backticks.
+
+        Right vs wrong:
+        - WRONG: "ls /opt | grep foo"        -> RIGHT: run "ls /opt", or use search_files.
+        - WRONG: "cat a.txt && cat b.txt"    -> RIGHT: two separate calls, or read_files [a,b].
+        - WRONG: "grep -r x . > out.txt"     -> RIGHT: search_files content="x" (returns matches).
+        - For file search/grep/read use the search_files / read_file / read_files tools
+          instead of shelling out with find/grep/cat.
+
         Args:
-            command: One executable and its arguments. Shell syntax such as pipes,
-                redirects, semicolons, &&, ||, globs, and substitutions is unsupported.
-            working_dir: Optional working directory for the command.
+            command: One executable plus its arguments (no shell syntax).
+            working_dir: Optional working directory (use this instead of cd).
         Returns:
-            A JSON string with the command results, including stdout, stderr, and return code.
+            A JSON string with stdout, stderr, and return code.
         """
         try:
             result = await controller.execute_command(command, working_dir)

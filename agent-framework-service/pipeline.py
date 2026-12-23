@@ -396,7 +396,13 @@ GENERATOR_CONFIG = StageConfig(
     # speed 4096 tokens is ~80s -- an earlier comment here claimed ~370s from
     # a bogus "11 tok/s" figure -- so this is nowhere near max_seconds (1800s).
     max_output_tokens=int(os.environ.get("GENERATOR_MAX_OUTPUT_TOKENS", "4096")),
-    context_window_tokens=131072,
+    # Lowered 131072 -> 49152 and made env-tunable. A large context window let the
+    # accumulated prompt balloon toward ~100k tokens, which a reasoning model reads
+    # entirely in prefill before generating (the 600s step-1 timeout). A tighter
+    # window + the lowered compaction threshold keep the working prompt small so the
+    # model generates instead of re-reading history. Retrieved content is recalled
+    # from the vector store on demand, not held in-context.
+    context_window_tokens=int(os.environ.get("GENERATOR_CONTEXT_WINDOW_TOKENS", "49152")),
 )
 
 EVALUATOR_CONFIG = StageConfig(
@@ -427,6 +433,57 @@ ESTIMATOR_CONFIG = StageConfig(
     max_output_tokens=1024,
     context_window_tokens=32768,
 )
+
+# Intake triage stage. Runs BEFORE planning to classify the raw request into
+# answer / atomic / decompose (the "identify a request" agent), so the harness
+# routes trivial asks to a direct answer, single bounded tasks to a monolithic
+# run, and multi-step/vague asks to the planner (the "decompose it" agent).
+# Light + fast; its model is independently assignable via TRIAGE_MODEL.
+TRIAGE_CONFIG = StageConfig(
+    name="triage",
+    description="Classify the request and route it (answer / atomic / decompose).",
+    # Prompt lives in agents/triage.agent.md.
+    system_prompt=load_instructions("triage"),
+    has_tools=False,
+    max_iterations=1,
+    max_seconds=60,
+    max_output_tokens=1024,
+    context_window_tokens=32768,
+)
+
+
+def _parse_triage(text: str) -> dict[str, Any] | None:
+    """Extract the TRIAGE: {...} JSON object from the triage agent's output.
+
+    Tolerates markdown-fenced JSON and surrounding prose, mirroring the plan
+    parser's robustness. Returns None when no valid route is found so the caller
+    falls back to a safe default (decompose for platform tasks).
+    """
+    marker = text.find("TRIAGE:")
+    candidate = text[marker + len("TRIAGE:"):] if marker >= 0 else text
+    fence = re.search(r"```(?:json)?\s*(\{)", candidate)
+    if fence:
+        candidate = candidate[fence.start(1):]
+    start = candidate.find("{")
+    if start < 0:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(candidate[start:])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    route = str(obj.get("route") or "").lower()
+    if route not in {"answer", "atomic", "decompose"}:
+        return None
+    steps = obj.get("suggested_steps")
+    return {
+        "route": route,
+        "clarity": str(obj.get("clarity") or "medium").lower(),
+        "reason": str(obj.get("reason") or "")[:300],
+        "suggested_steps": [str(s) for s in steps] if isinstance(steps, list) else [],
+        "confirm_with_user": str(obj.get("confirm_with_user") or "")[:300],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -499,6 +556,37 @@ def _decode_plan_array(json_text: str) -> list[dict[str, Any]] | None:
     return items or None
 
 
+def _decode_fenced_plan(text: str) -> list[dict[str, Any]] | None:
+    """Recover a plan from a bare or markdown-fenced JSON array of step objects.
+
+    Some planner models emit the plan as ```json [...] ``` (or a bare [...])
+    with no ``PLAN:`` sentinel. Observed live 2026-12-22: the bounded-survey
+    planner produced an excellent multi-step plan but wrapped it in a code
+    fence, so the sentinel search failed and the run fell back to a degenerate
+    single step. Only accept the array when its elements look like plan steps
+    (objects with a ``title``), so we never mistake an unrelated JSON array in
+    the prose for a plan.
+    """
+    # Strip a leading ```json / ``` fence if present so the decoder sees the array.
+    candidate = text
+    fence = re.search(r"```(?:json)?\s*(\[)", text)
+    if fence:
+        candidate = text[fence.start(1):]
+    start = candidate.find("[")
+    if start < 0:
+        return None
+    decoded = _decode_plan_array(candidate[start:])
+    if not isinstance(decoded, list) or not decoded:
+        return None
+    # Require plan-shaped objects: dicts with a non-empty string title.
+    if all(
+        isinstance(item, dict) and isinstance(item.get("title"), str) and item.get("title").strip()
+        for item in decoded
+    ):
+        return decoded
+    return None
+
+
 # Matches markdown step headings the planner sometimes emits instead of the
 # ``PLAN:`` JSON sentinel, e.g. "### Step 1 — Reconnaissance (structure &
 # manifests)" or "## Step 2: Build the HELP document". Requires the literal
@@ -560,6 +648,10 @@ def parse_plan(text: str) -> Plan:
         plan_json = _decode_plan_array(text[marker + len("PLAN:"):])
     if not isinstance(plan_json, list) or not plan_json:
         plan_json = _extract_markdown_steps(text)
+    # Recover a bare/markdown-fenced JSON array of step objects when neither the
+    # PLAN: sentinel nor markdown Step headings are present.
+    if not isinstance(plan_json, list) or not plan_json:
+        plan_json = _decode_fenced_plan(text)
     if not isinstance(plan_json, list) or not plan_json:
         raise ValueError("Planner response must include a non-empty PLAN JSON array.")
     if len(plan_json) > 12:
@@ -730,6 +822,26 @@ def _score_estimate_accuracy(
 # Stage agent builders
 # ---------------------------------------------------------------------------
 
+def _reasoning_budget_tokens() -> int | None:
+    """Per-request cap on the reasoning model's thinking, so it answers.
+
+    The local Qwen4-basalt runner repeatedly logged "max tokens reached while
+    thinking, no answer" (2026-12-21): on an open-ended step the reasoning model
+    burns the whole output budget thinking and emits nothing. The runner reads
+    ``reasoning_budget_tokens`` from the REQUEST body (no relaunch needed) and
+    its answer_room logic reserves answer space. Setting a per-request thinking
+    cap forces the model to stop reasoning and produce output -- the same
+    behavior that makes it useful in Copilot. HARNESS_REASONING_BUDGET_TOKENS
+    overrides; "0"/unset disables (runner default).
+    """
+    raw = os.environ.get("HARNESS_REASONING_BUDGET_TOKENS", "8192")
+    try:
+        value = int(raw)
+    except ValueError:
+        return 8192
+    return value if value > 0 else None
+
+
 def build_stage_agent(
     config: StageConfig,
     client: OpenAIChatCompletionClient,
@@ -744,6 +856,16 @@ def build_stage_agent(
     - Evaluator: no tools, so it cannot make changes.
     """
     context_window = context_window_tokens or config.context_window_tokens
+    default_options: dict[str, Any] = {"max_tokens": config.max_output_tokens}
+    budget = _reasoning_budget_tokens()
+    if budget:
+        # reasoning_budget_tokens is NOT a standard OpenAI param: passed as a
+        # top-level option it lands in AsyncCompletions.create() kwargs and is
+        # rejected ("unexpected keyword argument"). It must ride in extra_body,
+        # which the openai client forwards into the JSON body -- where LiteLLM
+        # and the basalt runner read it. Observed live 2026-12-22 as a planner
+        # TypeError that failed the run before any model work.
+        default_options["extra_body"] = {"reasoning_budget_tokens": budget}
     if not config.has_tools:
         return Agent(
             client=client,
@@ -751,7 +873,7 @@ def build_stage_agent(
             instructions=config.system_prompt,
             tools=[],
             middleware=[context_manager.middleware],
-            default_options={"max_tokens": config.max_output_tokens},
+            default_options=default_options,
         )
 
     kwargs: dict[str, Any] = dict(
@@ -762,6 +884,7 @@ def build_stage_agent(
         max_output_tokens=config.max_output_tokens,
         max_context_window_tokens=context_window,
         disable_file_memory=True,
+        default_options=default_options,
     )
 
     kwargs.update(

@@ -114,7 +114,11 @@ class PlatformTaskCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.platform_task_id, "platform-1")
         self.assertEqual(state.subject_id, "user-a")
         self.assertEqual(state.model, "model-a")
-        self.assertEqual(state.plan[0]["title"], "Submit task to Hatchet queue for Agent Framework execution")
+        # The planner now authors the plan for real (single-step plan here, so
+        # the request runs monolithic, not orchestrated).
+        self.assertEqual(state.plan[0]["title"], "Execute request")
+        self.assertEqual(state.mode, "monolithic")
+        self.assertEqual(self.planner.calls, 1)
         self.assertEqual(self.gateway.last_submission["subject_id"], "user-a")
         self.assertEqual(
             self.gateway.last_submission["session_id"],
@@ -129,7 +133,9 @@ class PlatformTaskCoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(second.platform_task_id, first.platform_task_id)
         self.assertEqual(self.gateway.submissions, 1)
-        self.assertEqual(self.planner.calls, 0)
+        # The planner runs once for the first submit; the resubmit returns the
+        # cached active state without re-authoring a plan.
+        self.assertEqual(self.planner.calls, 1)
 
     async def test_terminal_resubmit_preserves_prior_turn_history(self):
         await self.submit()
@@ -424,7 +430,7 @@ class PlatformTaskCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.verdict_summary, "Evaluator unavailable.")
         self.assertEqual(self.evaluator.calls, 0)
 
-    async def test_outer_plan_is_deterministic_supervision_only(self):
+    async def test_multi_step_plan_fans_out_into_per_step_child_tasks(self):
         self.planner.text = (
             'PLAN: [{"step":1,"title":"Read files","detail":"inspect",'
             '"tools":["read_file"]},{"step":2,"title":"Write",'
@@ -433,12 +439,17 @@ class PlatformTaskCoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
         state = await self.submit()
 
-        self.assertEqual(len(state.plan), 1)
-        self.assertEqual(state.plan[0]["title"], "Submit task to Hatchet queue for Agent Framework execution")
-        self.assertEqual(state.plan[0]["tools"], [])
-        self.assertEqual(self.planner.calls, 0)
+        # A genuine multi-step plan is orchestrated: one child task per step,
+        # each carrying that step's title as a readable label.
+        self.assertEqual(state.mode, "orchestrated")
+        self.assertEqual(len(state.plan), 2)
+        self.assertEqual(state.plan[0]["title"], "Read files")
+        self.assertEqual(state.plan[1]["title"], "Write")
+        self.assertEqual(len(state.child_task_ids), 2)
+        self.assertEqual(self.gateway.submissions, 2)
+        self.assertEqual(self.planner.calls, 1)
 
-    async def test_outer_plan_does_not_depend_on_planner_availability(self):
+    async def test_planner_outage_falls_back_to_monolithic_single_step(self):
         async def fail(prompt, session=None):
             raise RuntimeError("model unavailable")
 
@@ -446,9 +457,12 @@ class PlatformTaskCoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
         state = await self.submit()
 
+        # A planner outage never blocks submission: the request falls back to a
+        # single monolithic step and still submits exactly one task.
         self.assertEqual(self.gateway.submissions, 1)
+        self.assertEqual(state.mode, "monolithic")
         self.assertEqual(len(state.plan), 1)
-        self.assertEqual(state.plan[0]["title"], "Submit task to Hatchet queue for Agent Framework execution")
+        self.assertEqual(state.plan[0]["title"], "Execute request")
         self.assertEqual(state.plan[0]["tools"], [])
 
     def test_verdict_parser_accepts_markdown_emphasis(self):
@@ -511,9 +525,19 @@ class PlatformTaskRouteTests(unittest.IsolatedAsyncioTestCase):
 
         response = await self.service.submit_platform_task(request, self.http_request())
 
+        # Submit is async (202 + background intake): the immediate response is a
+        # routing placeholder, not the authored state.
         self.assertEqual(response.session_id, "route-session")
-        self.assertEqual(response.platform_task_id, "platform-1")
         self.assertEqual(response.correlation_id, "route-run")
+        self.assertEqual(response.status, "routing")
+
+        # Let the background intake task run, then the authored state is in the
+        # store with the gateway's platform task id.
+        if self.coordinator._background_tasks:
+            await asyncio.gather(*self.coordinator._background_tasks, return_exceptions=True)
+        state = await self.coordinator.poll("route-session")
+        self.assertEqual(state.platform_task_id, "platform-1")
+        self.assertEqual(state.correlation_id, "route-run")
 
     async def test_poll_route_hides_task_from_other_subject(self):
         request = self.service.PlatformTaskSubmitRequest(

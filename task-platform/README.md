@@ -111,3 +111,15 @@ The worker writes structured `execution.started`, `execution.completed`, and
 `execution.failed` records to Hatchet task logs. Failures have a stable category
 and code plus retryable and ambiguous-outcome flags, then propagate so Hatchet
 remains authoritative for failure and retry state.
+
+## Human-readable run labels
+
+A task may carry a `display_name` on its contract (`SmokeTaskInput.display_name`).
+The Gateway backend forwards it to Hatchet as `additional_metadata["name"]`,
+which Hatchet surfaces as the run's display name in the dashboard, alongside
+readable `objective`, `model`, `subject`, and `workflow` metadata keys. The
+Agent Framework platform orchestrator sets this so each fanned-out step shows a
+scannable label (objective · step title · model) instead of only the static
+service workflow name and the auto-injected, opaque `traceparent` trace-context
+hex. `request_id` and `chat_id` are still attached for joins, but a person can
+read the objective/step/agent without decoding any ids.

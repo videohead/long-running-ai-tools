@@ -286,7 +286,15 @@ class ContextManager:
         keep_recent_messages: int = 8,
     ) -> None:
         self.threshold_tokens = threshold_tokens or int(
-            os.environ.get("CONTEXT_COMPACTION_THRESHOLD_TOKENS", "98304")
+            # Default lowered 98304 -> 24576. The harness was observed sending
+            # ~100k-token prompts (runner prompt_tokens: 103499), so the reasoning
+            # model spent the whole step budget in PREFILL reading the accumulated
+            # context instead of generating (the 600s step-1 timeout, 2026-12-21).
+            # A tight working budget forces truncation+compaction every call so the
+            # model GENERATES (like Copilot's incremental context) rather than
+            # re-reading a giant history blob. Retrieved content belongs in the
+            # vector store, recalled on demand -- not accumulated in-context.
+            os.environ.get("CONTEXT_COMPACTION_THRESHOLD_TOKENS", "24576")
         )
         self.keep_recent_messages = keep_recent_messages
         self.hooks = HookRegistry()

@@ -41,7 +41,10 @@ class PolicyConfigTests(unittest.TestCase):
         payload = json.loads(result.content[0].text)
         self.assertTrue(payload["error"])
         self.assertEqual(payload["tool"], "execute_command")
-        self.assertEqual(payload["error_type"], "SecurityViolation")
+        # Shell-syntax misuse is a correctable model error: ValueError (retryable),
+        # not a non-retryable SecurityViolation. The model re-expresses the command.
+        self.assertEqual(payload["error_type"], "ValueError")
+        self.assertTrue(payload["retryable"])
         self.assertIn("Run one command per tool call", payload["message"])
         self.assertIn("working_dir", payload["suggestion"])
 
@@ -116,8 +119,9 @@ class PolicyConfigTests(unittest.TestCase):
     def test_direct_execution_rejects_shell_syntax_with_actionable_error(self):
         checker = SecurityChecker(create_secure_policy())
 
+        # Correctable model error: ValueError (retryable), not SecurityViolation.
         with self.assertRaisesRegex(
-            SecurityViolation,
+            ValueError,
             "Run one command per tool call",
         ):
             checker.validate_command("ls /opt; echo done")
