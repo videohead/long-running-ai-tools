@@ -146,6 +146,7 @@ const platformTaskSchema = z.object({
   correlation_id: z.string(),
   status: z.enum([
     "routing",
+    "awaiting_confirmation",
     "admitted",
     "executing",
     "paused",
@@ -220,7 +221,7 @@ const platformTaskSchema = z.object({
     .object({
       tokens_per_s: z.number().nullable().optional(),
       model: z.string().optional(),
-      source: z.enum(["recent", "delta", "window"]).optional(),
+      source: z.string().optional(),
     })
     .nullable()
     .optional(),
@@ -466,20 +467,22 @@ export function getDurableTaskSnapshot(chatId: string) {
  * closed (refresh, navigation, or the ~31-minute route budget expiring).
  * `chatId` is the durable session identity: durable delegations are keyed by
  * session on the harness side, so a new delegation for the same chat
- * replaces the previous registration.
+ * replaces the previous terminal registration.
  *
  * Returns true when this call registered a task (the caller should then
  * stop its own in-stream poll loop -- the browser gets updates from the D1
  * channel instead), false when a task for this chat was already registered
  * (the caller keeps its in-stream loop so the existing card keeps working).
+ * Completion follows persistence; terminal snapshots expire after one hour.
  */
 export function registerDurableTask(
   chatId: string,
   delegationId: string,
   promise: Promise<string>,
-  onSnapshot: (snapshot: DurableTaskSnapshot) => void
+  onSnapshot: (snapshot: DurableTaskSnapshot) => void,
+  persistResult?: (text: string) => Promise<unknown>
 ): boolean {
-  if (durableTaskRegistry.has(chatId)) {
+  if (durableTaskRegistry.has(chatId) && !durableTaskRegistry.get(chatId)?.snapshot.terminal) {
     return false;
   }
   const entry: {
@@ -492,12 +495,31 @@ export function registerDurableTask(
     snapshot: { delegationId },
   };
   durableTaskRegistry.set(chatId, entry);
-  // Mirror the browser-visible snapshot and drop the registration once the
-  // task settles, so a later refresh does not re-attach to finished work.
   void promise
-    .catch(() => undefined)
+    .then(async (text) => {
+      await persistResult?.(text);
+      entry.snapshot = {
+        ...entry.snapshot,
+        status: "completed",
+        terminal: true,
+        message: "Task report is ready.",
+      };
+    })
+    .catch(() => {
+      entry.snapshot = {
+        ...entry.snapshot,
+        status: "failed",
+        terminal: true,
+        message: "Task report delivery failed. Check the existing task before retrying work.",
+      };
+    })
     .finally(() => {
-      durableTaskRegistry.delete(chatId);
+      const cleanup = setTimeout(() => {
+        if (durableTaskRegistry.get(chatId) === entry) {
+          durableTaskRegistry.delete(chatId);
+        }
+      }, 60 * 60 * 1000);
+      cleanup.unref();
     });
   entry.snapshot = {
     ...entry.snapshot,
@@ -894,6 +916,9 @@ export async function callAgentFrameworkPlatformTask(
     // from a hang. Real sub-steps (when the harness reports step_status) and
     // a rough time estimate are included so the user knows what is actually
     // happening and roughly how much longer to expect.
+    if (state.status === "awaiting_confirmation") {
+      return state.response || "Please clarify the task scope before execution can begin.";
+    }
     const steps = state.step_status?.steps ?? [];
     const stepLines = steps.length
       ? steps.map((step) => `${step.step}. ${step.title} (${step.status})`)
@@ -1036,6 +1061,7 @@ export async function callAgentFrameworkPlatformTask(
       logger.warn("agent_framework.platform.poll_parse_error", {
         consecutivePollFailures,
         sessionId,
+        issues: parsed.error.issues.map((issue) => ({ code: issue.code, path: issue.path })),
       });
       if (consecutivePollFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
         return "The Agent Framework harness returned repeatedly malformed responses while polling a durable task. The task may still be running server-side; its session is persisted and can be re-checked later. No new work was started for this request.";

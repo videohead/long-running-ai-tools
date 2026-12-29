@@ -728,16 +728,56 @@ test("durable-task registry backs the browser re-attach channel", async () => {
     );
     release();
     await gate;
-    // The registration self-removes after the promise settles (microtask
-    // boundary), so a later refresh does not re-attach to finished work.
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(
-      getDurableTaskSnapshot("registry-session"),
-      undefined,
-      "settled tasks must leave the registry"
+      getDurableTaskSnapshot("registry-session")?.terminal,
+      true,
+      "settled tasks must remain observable"
     );
   } finally {
     delete process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS;
+    fetch.mock.restore();
+  }
+});
+
+test("durable completion waits for persistence before becoming terminal", async () => {
+  let releaseSave: () => void = () => {};
+  const saved = new Promise<void>((resolve) => { releaseSave = resolve; });
+  const persisted: string[] = [];
+  registerDurableTask("save-order", "save-order-call", Promise.resolve("final evidence"), () => {}, async (text) => {
+    persisted.push(text);
+    await saved;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(persisted, ["final evidence"]);
+  assert.notEqual(getDurableTaskSnapshot("save-order")?.terminal, true);
+  releaseSave();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(getDurableTaskSnapshot("save-order")?.status, "completed");
+  assert.equal(getDurableTaskSnapshot("save-order")?.terminal, true);
+  assert.equal(registerDurableTask("save-order", "next-call", Promise.resolve("next"), () => {}), true);
+});
+
+test("durable persistence failure remains visible without claiming delivery", async () => {
+  registerDurableTask("save-failure", "save-failure-call", Promise.resolve("evidence"), () => {}, async () => {
+    throw new Error("Database unavailable");
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(getDurableTaskSnapshot("save-failure")?.status, "failed");
+  assert.match(getDurableTaskSnapshot("save-failure")?.message ?? "", /delivery failed/);
+});
+
+test("platform clarification is returned without repeated polling", async () => {
+  const fetch = mock.method(globalThis, "fetch", () => Promise.resolve(Response.json({
+    session_id: "clarify", platform_task_id: "confirm:clarify", correlation_id: "clarify",
+    status: "awaiting_confirmation", gateway_status: "awaiting_confirmation",
+    response: "Which project should I read?",
+  })));
+  try {
+    const result = await callAgentFrameworkPlatformTask("Read the project", "clarify", "user", "run");
+    assert.equal(result, "Which project should I read?");
+    assert.equal(fetch.mock.callCount(), 1);
+  } finally {
     fetch.mock.restore();
   }
 });

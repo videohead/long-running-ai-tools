@@ -613,6 +613,23 @@ export async function POST(request: Request) {
           // response open with the in-stream status writes) rather than
           // losing one of the two tasks' visibility -- the registry holds
           // one slot per chat.
+          const persistDurableResult = async (text: string) => {
+            try {
+              await saveMessages({
+                messages: [{
+                  attachments: [],
+                  chatId: id,
+                  createdAt: new Date(),
+                  id: generateUUID(),
+                  parts: [{ text, type: "text" }],
+                  role: "assistant",
+                }],
+              });
+            } catch (error) {
+              logger.error("chat.durable.persist_failed", { chatId: id, error, runId: runIdForTask });
+              throw error;
+            }
+          };
           const registered = registerDurableTask(
             id,
             `durable-${runIdForTask}`,
@@ -630,7 +647,8 @@ export async function POST(request: Request) {
                   type: "data-waiting-status",
                 });
               }
-            }
+            },
+            persistDurableResult
           );
           if (!registered) {
             const text = await execution;
@@ -653,30 +671,6 @@ export async function POST(request: Request) {
             }
             return;
           }
-          // Persist the final report when the task settles so the outcome
-          // survives the stream regardless of how long the task ran.
-          void execution
-            .then((text) =>
-              saveMessages({
-                messages: [
-                  {
-                    attachments: [],
-                    chatId: id,
-                    createdAt: new Date(),
-                    id: generateId(),
-                    parts: [{ text, type: "text" }],
-                    role: "assistant",
-                  },
-                ],
-              })
-            )
-            .catch((error) => {
-              logger.error("chat.durable.persist_failed", {
-                chatId: id,
-                error,
-                runId: runIdForTask,
-              });
-            });
           dataStream.write({
             data: { model: chatModel, modelName },
             type: "data-model-attribution",

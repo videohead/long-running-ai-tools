@@ -18,8 +18,12 @@ import { useDataStream } from "@/components/chat/data-stream-provider";
 // not own it) and polling stops until a new delegation appears.
 const PROGRESS_REATTACH_INTERVAL_MS = 5000;
 
-export function useDurableTaskReattach(chatId: string, enabled: boolean) {
-  const { delegationStatuses, recordDelegationStatus } = useDataStream();
+export function useDurableTaskReattach(
+  chatId: string,
+  enabled: boolean,
+  onComplete: () => Promise<void>
+) {
+  const { recordDelegationStatus } = useDataStream();
 
   useEffect(() => {
     if (!enabled) {
@@ -50,6 +54,7 @@ export function useDurableTaskReattach(chatId: string, enabled: boolean) {
             runnerTokensPerS?: number;
             silentSinceS?: number;
             status?: string;
+            terminal?: boolean;
             tokensUsed?: number;
             toolActivity?: Array<{ error: boolean; step: number; tool: string }>;
           };
@@ -73,10 +78,14 @@ export function useDurableTaskReattach(chatId: string, enabled: boolean) {
               toolActivity: snapshot.toolActivity,
             });
           }
+          if (snapshot.terminal) {
+            await onComplete();
+            return;
+          }
+        } else if (response.status === 404 || response.status === 403) {
+          await onComplete();
+          return;
         }
-        // Any non-ok response (404 settled, 403, transient) ends this
-        // polling window; the effect re-runs if a new delegation shows up.
-        return;
       } catch {
         // Network blip: keep polling; the harness snapshot is idempotent.
       }
@@ -85,12 +94,12 @@ export function useDurableTaskReattach(chatId: string, enabled: boolean) {
       }
     };
 
-    timer = setTimeout(poll, PROGRESS_REATTACH_INTERVAL_MS);
+    void poll();
     return () => {
       stopped = true;
       if (timer) {
         clearTimeout(timer);
       }
     };
-  }, [chatId, enabled, recordDelegationStatus]);
+  }, [chatId, enabled, onComplete, recordDelegationStatus]);
 }

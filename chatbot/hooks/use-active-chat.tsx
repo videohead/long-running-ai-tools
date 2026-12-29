@@ -345,7 +345,27 @@ function ActiveChatSessionProvider({
       .map((part) => (part as { toolCallId: string }).toolCallId)
   );
   const hasRunningDelegation = runningDelegationToolCallIds.length > 0;
-  useDurableTaskReattach(chatId, !isNewChat && hasRunningDelegation);
+  const refreshDurableMessages = useCallback(async () => {
+    const response = await fetch(
+      `${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/api/messages?chatId=${encodeURIComponent(chatId)}`
+    );
+    if (!response.ok) {
+      throw new Error("Could not refresh task results.");
+    }
+    const data = await response.json() as { messages: ChatMessage[] };
+    setMessages((current) => {
+      const persistedIds = new Set(data.messages.map((message) => message.id));
+      if (current.some((message) => message.role === "user" && !persistedIds.has(message.id))) {
+        return current;
+      }
+      return data.messages;
+    });
+  }, [chatId, setMessages]);
+  useDurableTaskReattach(
+    chatId,
+    !isNewChat && status === "ready",
+    refreshDurableMessages
+  );
 
   useEffect(() => {
     if (status !== "submitted" && status !== "ready" && status !== "error") {

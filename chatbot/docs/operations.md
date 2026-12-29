@@ -74,6 +74,14 @@ distinct. Delegation prompts, tool inputs, correlation IDs, and full backend
 diagnostics remain in structured chatbot and Agent Framework logs rather than
 the end-user transcript.
 
+Explicit `/durable` reports are saved with UUID message IDs before the progress
+endpoint marks delivery complete. Terminal snapshots remain available for one
+hour so open chats can retrieve the persisted report without a refresh. A later
+task can replace a terminal snapshot. Delivery failure remains visible rather
+than being reported as successful completion. The progress registry is still
+process-local: restarting the web service loses active subscriptions, but
+already persisted reports remain in chat history.
+
 Agent Framework and Task Platform failures render as operational prose, not
 fenced code or raw tracebacks. Structured `task_platform_failure` metadata is
 reduced to the failing stage/code, specific cause, whether any host work may
