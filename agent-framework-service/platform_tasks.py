@@ -968,6 +968,10 @@ class PlatformTaskCoordinator:
                     else "PARTIAL"
                 )
                 meta["verdict"] = verdict
+                meta["response"] = str(output.get("response") or "") if isinstance(output, dict) else ""
+                if verdict == "FAIL":
+                    meta["error"] = "Child verification failed."
+                    failed_child = failed_child or meta
                 verdicts.append(verdict)
                 completed += 1
             elif status in {"failed", "cancelled"}:
@@ -975,7 +979,31 @@ class PlatformTaskCoordinator:
                 failed_child = failed_child or meta
             state.child_statuses[child_id] = meta
 
-        total = len(state.child_task_ids) or 1
+        total = len(state.plan) or 1
+        if failed_child is None and completed == len(state.child_task_ids) and completed < total:
+            step = state.plan[completed]
+            prior_evidence = "\n\n".join(
+                f"Step {meta.get('step')} ({meta.get('verdict')}): {str(meta.get('response') or '')[:8000]}"
+                for meta in state.child_statuses.values()
+            )
+            step_message = (
+                f"## Original objective\n{state.message}\n\n"
+                f"## Prior step evidence\n{prior_evidence}\n\n"
+                f"## Your task: complete ONLY step {step['step']}\n"
+                f"Title: {step['title']}\nDetail: {step['detail']}\n"
+                "Use prior evidence; do not repeat completed work. Report actual results."
+            )
+            child = await self.gateway.submit(
+                subject_id=state.subject_id,
+                correlation_id=f"{state.correlation_id}:step{step['step']}",
+                message=step_message,
+                idempotency_key=f"{state.session_id}:{state.correlation_id}:step{step['step']}",
+                session_id=agent_task_session_id(state.session_id, f"{state.correlation_id}:step{step['step']}"),
+                chat_id=state.session_id, model=state.model, step_title=step["title"],
+            )
+            child_id = str(child["platform_task_id"])
+            state.child_task_ids.append(child_id)
+            state.child_statuses[child_id] = {"step": step["step"], "title": step["title"], "status": str(child["status"]), "verdict": None}
         state.progress_pct = int(100 * completed / total)
         state.history = [
             f"step {meta.get('step')}: {meta.get('title')} -> {meta.get('status')}"
@@ -1015,7 +1043,10 @@ class PlatformTaskCoordinator:
                 f"Orchestrated {total} steps; verdicts: "
                 + ", ".join(verdicts)
             )
-            state.response = state.verdict_summary
+            state.response = state.verdict_summary + "\n\n" + "\n\n".join(
+                f"## Step {meta.get('step')}: {meta.get('title')}\n{meta.get('response') or 'No report recorded.'}"
+                for meta in state.child_statuses.values()
+            )
             self._trace(
                 state, "platform_task_orchestrated_complete",
                 verdict=state.verdict, steps=total,
@@ -1230,13 +1261,12 @@ class PlatformTaskCoordinator:
             if not isinstance(data, dict):
                 raise LookupError(f"Session {session_id} has no platform task.")
             state = PlatformTaskState.from_dict(data)
-            if state.status in {"failed", "partial", "verified", "cancelled"}:
+            if state.status in {"partial", "verified", "cancelled"} or (state.status == "failed" and state.mode != "orchestrated"):
                 return state
             try:
-                await self.gateway.cancel(
-                    subject_id=state.subject_id,
-                    platform_task_id=state.platform_task_id,
-                )
+                targets = state.child_task_ids if state.mode == "orchestrated" else [state.platform_task_id]
+                for target in targets:
+                    await self.gateway.cancel(subject_id=state.subject_id, platform_task_id=target)
             except Exception as error:  # noqa: BLE001 - best-effort cancel
                 # The gateway cancel is best-effort: the inner task_runner
                 # task may also be cancelled directly (session-scoped), and
@@ -1462,7 +1492,7 @@ class PlatformTaskCoordinator:
         plan_outline = "\n".join(
             f"  {s.step}. {s.title}" for s in plan.steps
         )
-        for step in plan.steps:
+        for step in plan.steps[:1]:
             # A self-contained step message: the original objective, the plan
             # outline (for orientation), and THIS step as the work to do. The
             # child runs a fresh agent_v1 loop scoped to just this step, so its

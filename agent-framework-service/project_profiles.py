@@ -183,8 +183,40 @@ PROJECT_PROFILES: tuple[ProjectProfile, ...] = (
 )
 
 
+def explicit_project_root(message: str) -> str | None:
+    matches = re.findall(
+        r"(?im)^[ \t]*(?:confirmed[ \t]+)?project[ \t]+root[ \t]*:[ \t]*(?:\"([^\"\n]+)\"|'([^'\n]+)'|(/[^\s;]*))[ \t]*[.;]?[ \t]*$",
+        message,
+    )
+    if not matches:
+        return None
+    roots = {next(value for value in match if value).rstrip(".;") for match in matches}
+    if len(roots) != 1:
+        raise ValueError("Specify one unambiguous Project root for this task.")
+    root = pathlib.PurePosixPath(roots.pop())
+    if not root.is_absolute() or str(root) == "/" or ".." in root.parts or str(root).startswith("//"):
+        raise ValueError("Project root must be an absolute, bounded directory without parent traversal.")
+    return str(root)
+
+
 def resolve_project_profiles(message: str) -> list[ProjectProfile]:
     """Resolve @project-id tags, explicit paths, and aliases to project profiles."""
+    override = explicit_project_root(message)
+    if override:
+        registered = next((profile for profile in PROJECT_PROFILES if profile.root == override), None)
+        if registered:
+            return [registered]
+        return [ProjectProfile(
+            project_id=pathlib.PurePosixPath(override).name,
+            aliases=(), root=override,
+            architecture="Unknown; inspect source and instructions at the user-selected root.",
+            runtime="Unknown; verify project instructions before execution.",
+            toolchain_strategy="discover-from-project-instructions",
+            start_command="Not established; inspect project instructions.",
+            validation_command="Not established; inspect project instructions.",
+            instructions=(f"{override}/AGENTS.md",),
+            notes=("Explicit user-selected root; verify directly through MCP. Existing filesystem policy still applies.",),
+        )]
     lowered = message.lower()
     resolved: list[ProjectProfile] = []
     for profile in PROJECT_PROFILES:
@@ -364,6 +396,8 @@ def _unresolved_tokens(message: str) -> list[str]:
 
 def resolve_project_resolution(message: str) -> ProjectResolution:
     """Resolve profiles and surface near-miss project tokens as blockers."""
+    if explicit_project_root(message):
+        return ProjectResolution(resolve_project_profiles(message), [])
     return ProjectResolution(
         profiles=resolve_project_profiles(message),
         unresolved=[
@@ -373,8 +407,11 @@ def resolve_project_resolution(message: str) -> ProjectResolution:
     )
 
 
-def resolve_verified_projects(message: str, directory_names: list[str]) -> ProjectResolution:
+def resolve_verified_projects(message: str, directory_names: list[str], verified_roots: tuple[str, ...] = ()) -> ProjectResolution:
     """Resolve project tags against a host inventory without guessing a path."""
+    override = explicit_project_root(message)
+    if override:
+        return ProjectResolution(resolve_project_profiles(message), []) if override in verified_roots else ProjectResolution([], [ProjectUnresolved(override, ())])
     names = {name for name in directory_names if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name)}
     tags = re.findall(r"(?<![\w/])@([A-Za-z][A-Za-z0-9_-]*)", message)
     explicit = re.findall(r"/opt/dev-projects/([A-Za-z0-9_-]+)(?=[/\s.,:]|$)", message)
@@ -396,7 +433,7 @@ def resolve_verified_projects(message: str, directory_names: list[str]) -> Proje
             unresolved.append(ProjectUnresolved(token, candidates or tuple(sorted(names))))
     verified: dict[str, ProjectProfile] = {}
     for profile in profiles:
-        if pathlib.PurePosixPath(profile.root).name in names:
+        if profile.root in verified_roots or (str(pathlib.PurePosixPath(profile.root).parent) == _KNOWN_PROJECT_ROOT and pathlib.PurePosixPath(profile.root).name in names):
             verified[profile.root] = profile
         else:
             unresolved.append(ProjectUnresolved(profile.project_id, tuple(sorted(names))))
@@ -409,7 +446,7 @@ def profiles_to_prompt(profiles: list[dict[str, Any]], unresolved: list[ProjectU
         return ""
     lines: list[str] = ["## Project profiles (authoritative operational context)"]
     lines.append(
-        "Project tags refer to /opt/dev-projects. For a resolved profile, use its canonical "
+        "Project tags resolve to registered roots, usually /opt/dev-projects; @core-services resolves to /opt/core-services. For a resolved profile, use its canonical "
         "Root even when a delegated request guesses another path. Verify that root directly "
         "with list_directory/read_file; do not search all of /opt to prove uniqueness. "
         "For execute_command, use the canonical Root as working_dir and relative file paths."

@@ -1,5 +1,7 @@
 # play-platform: game selection + build plan (Copilot agent trace, 2026-12-21)
 
+Task evidence: historical execution record, not an active improvement proposal.
+
 Companion to `harness-vs-copilot-complex-task-2026-12-21.md`. That file proves
 *which harness finished* the `@play-platform` concept-game task. This file is the
 **thinking record**: how the Copilot agent enumerated the 25 concepts, decided

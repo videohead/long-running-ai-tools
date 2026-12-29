@@ -4,6 +4,10 @@ Documents in this directory are proposals or historical plans. They do not
 describe deployed behavior unless current source and manifests independently
 confirm it.
 
+Completed decision records belong in [`docs/decisions`](../../docs/decisions).
+Task execution evidence belongs in [`docs/task-logs`](../../docs/task-logs) so
+this directory remains an active backlog and reference for unresolved work.
+
 Proposals are evaluated against one product intent: Core Services should provide
 long-running chat sessions that can implement, validate, checkpoint, and resume
 real project work. A redesign is useful only if it strengthens that contract,
@@ -17,9 +21,9 @@ Statuses below were last verified against source on 2026-12-12.
 
 | Document | Status | Purpose |
 | --- | --- | --- |
+| [Architecture improvement assessment](architecture-improvement-assessment-2026-12-29.md) | **Implemented in part — hardening plan adopted** | Evidence-grounded assessment, scorecard, prioritized options, implemented improvements, and remaining acceptance gates |
 | [Hatchet adoption plan](hatchet-adoption-plan.md) | **Partial — operator cutover** | Hatchet, LangGraph, Gateway, authorization, idempotency, mapping, projection, stack lifecycle, and a nine-boundary failure matrix exist. The document's own claim that the worker executes only `normalize_v1` is stale; see the corrections below |
 | [Hatchet implementation roadmap](hatchet-implementation-roadmap.md) | **Partial — operator cutover** | Control plane, Gateway, worker, checkpointing, chatbot/MAF adapter, and stack lifecycle are live. Its host/browser-workflow gap is stale; see the corrections below |
-| [Existing Task Service projects](existing-task-service-projects.md) | **Completed — decision** | Hatchet was selected over the compared alternatives for the POC; this status records the decision, not production adoption |
 | [Task Service with independent LangGraph runtime](task-service-langgraph-runtime.md) | **Superseded — reference** | Retains the custom control-plane acceptance contract if Hatchet fails a required gate |
 | [Task Service authz, fencing, and queue options](task-service-authz-fencing-and-queues.md) | **Reference — partial proof** | Gateway object authorization is implemented. Mutating-effect fencing remains unproven, and the reassignment harness observes stale-worker behavior rather than fencing it |
 | [LangChain as an Agent Framework subtool](langchain-agent-framework-subtool.md) | **Superseded — rejected** | Historical nested-child design; must not be deployed alongside the selected Hatchet direction |

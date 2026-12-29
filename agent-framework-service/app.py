@@ -2192,16 +2192,27 @@ async def _project_preflight(task: TaskState) -> str | None:
             or re.search(r"(?<![\w/])@[A-Za-z]", message)):
         return None
     try:
-        async with asyncio.timeout(15):
-            raw = await mcp_tool.call_tool("list_directory", path="/opt/dev-projects")
-        inventory = _mcp_json_list(raw)
+        selected_profiles = resolve_project_profiles(message)
+        needs_inventory = not selected_profiles or any(profile.root.startswith("/opt/dev-projects/") for profile in selected_profiles)
+        inventory = []
+        if needs_inventory:
+            async with asyncio.timeout(15):
+                raw = await mcp_tool.call_tool("list_directory", path="/opt/dev-projects")
+            inventory = _mcp_json_list(raw)
         names = [item["name"] for item in inventory
                  if isinstance(item, dict) and item.get("type") == "directory"
                  and isinstance(item.get("name"), str) and not item.get("is_symlink")]
-        resolution = resolve_verified_projects(message, names)
+        verified_roots = []
+        for profile in selected_profiles:
+            if not profile.root.startswith("/opt/dev-projects/"):
+                async with asyncio.timeout(15):
+                    root_result = await mcp_tool.call_tool("list_directory", path=profile.root)
+                _mcp_json_list(root_result)
+                verified_roots.append(profile.root)
+        resolution = resolve_verified_projects(message, names, tuple(verified_roots))
         if not resolution.profiles and not resolution.unresolved and task.project_profiles:
             resolution = resolve_verified_projects(
-                " ".join(str(profile["root"]) for profile in task.project_profiles), names
+                " ".join(str(profile["root"]) for profile in task.project_profiles), names, tuple(verified_roots)
             )
         task.unresolved_projects = [{"token": item.token, "suggestions": list(item.suggestions)}
                                     for item in resolution.unresolved]

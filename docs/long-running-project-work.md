@@ -149,6 +149,31 @@ If effects may already have occurred, the system must say so. Do not blindly
 retry a timed-out, failed, or partially completed task; inspect the same
 session and project state first.
 
+## Recovery after interruption
+
+A checkpoint is durable state, not an atomic transaction for external work.
+The generator may write a file, change a container, interact with a browser, or
+call an external API before the completed-step checkpoint is persisted. The
+recovery path must therefore distinguish a safe completed step from an
+interrupted step whose effect is ambiguous.
+
+Before continuing after a timeout, worker replacement, cancellation, or lost
+terminal report:
+
+1. inspect the task and project associated with the same chat/run lineage;
+2. identify the interrupted step and whether it had access to mutation tools;
+3. inspect the actual project, service, browser, or API state for the intended
+   postcondition;
+4. prefer an idempotent operation that recognizes already-applied state;
+5. record confirmed effects and continue from a safe boundary instead of
+   replaying the whole step blindly.
+
+A cancellation request means the supervisor asked execution to stop. It does
+not prove that an in-flight tool was stopped or that any effect was rolled
+back. Likewise, a delivery failure or an `unknown` status is not evidence of
+failure or completion and must remain distinct until authoritative state or
+evidence is recovered.
+
 ## State and memory
 
 The platform uses distinct state for distinct purposes:

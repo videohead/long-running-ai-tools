@@ -1,10 +1,14 @@
 # Existing Task Service and Durable Runtime Projects
 
-Status: **Completed — Hatchet selected for proof of concept (decision only)**
+Status: **Accepted decision — Hatchet selected for proof of concept**
+
+This is a completed decision record. Active implementation gaps remain tracked
+in the current architecture baseline and partial proposals.
 
 Last reviewed: 2026-12-08
 
-Decision outcome: proceed with [Hatchet Adoption Plan](hatchet-adoption-plan.md).
+Decision outcome: proceed with the
+[Hatchet Adoption Plan](../../.github/improvements/hatchet-adoption-plan.md).
 
 ## Executive recommendation
 
@@ -337,7 +341,7 @@ clearer than adapting a generic queue.
 ## 9. Celery
 
 Celery remains an optional dispatcher, as documented in
-[the authz/fencing/queue addendum](task-service-authz-fencing-and-queues.md).
+[the authz/fencing/queue addendum](../../.github/improvements/task-service-authz-fencing-and-queues.md).
 It does not replace Task Service state, authorization, fencing, or LangGraph
 checkpoints. If eventually needed, prefer RabbitMQ and carry only task references
 through Celery messages.
@@ -483,5 +487,5 @@ reassignment without stale completion/effect fencing is the central proof.
 - [Trigger.dev repository](https://github.com/triggerdotdev/trigger.dev)
 - [Procrastinate repository](https://github.com/procrastinate-org/procrastinate)
 - [Microsoft Durable Task Python](https://github.com/microsoft/durabletask-python)
-- [Task Service proposal](task-service-langgraph-runtime.md)
-- [Task Service authz/fencing addendum](task-service-authz-fencing-and-queues.md)
+- [Task Service proposal](../../.github/improvements/task-service-langgraph-runtime.md)
+- [Task Service authz/fencing addendum](../../.github/improvements/task-service-authz-fencing-and-queues.md)

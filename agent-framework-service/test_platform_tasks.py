@@ -49,7 +49,7 @@ class FakeGateway:
         self.submissions += 1
         self.last_submission = kwargs
         return {
-            "platform_task_id": "platform-1",
+            "platform_task_id": f"platform-{self.submissions}",
             "status": "queued",
             "duplicate": False,
         }
@@ -445,9 +445,34 @@ class PlatformTaskCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(state.plan), 2)
         self.assertEqual(state.plan[0]["title"], "Read files")
         self.assertEqual(state.plan[1]["title"], "Write")
+        self.assertEqual(len(state.child_task_ids), 1)
+        self.assertEqual(self.gateway.submissions, 1)
+        self.assertEqual(self.planner.calls, 1)
+        self.gateway.status = "completed"
+        state = await self.coordinator.poll("session-a")
         self.assertEqual(len(state.child_task_ids), 2)
         self.assertEqual(self.gateway.submissions, 2)
-        self.assertEqual(self.planner.calls, 1)
+        self.assertIn("Prior step evidence", self.gateway.last_submission["message"])
+        self.assertIn("Durable work completed.", self.gateway.last_submission["message"])
+        state = await self.coordinator.poll("session-a")
+        self.assertEqual(state.status, "verified")
+        self.assertIn("Durable work completed.", state.response)
+
+    async def test_cancel_orchestrated_run_cancels_children_not_parent_placeholder(self):
+        self.planner.text = 'PLAN: [{"step":1,"title":"Read","detail":"read","tools":[]},{"step":2,"title":"Write","detail":"write","tools":[]}]'
+        state = await self.submit()
+        cancelled = await self.coordinator.cancel("session-a")
+        self.assertEqual(cancelled.status, "cancelled")
+        self.assertEqual(self.gateway.cancelled_with["platform_task_id"], state.child_task_ids[0])
+
+    async def test_failed_child_verdict_does_not_launch_next_step(self):
+        self.planner.text = 'PLAN: [{"step":1,"title":"Read","detail":"read","tools":[]},{"step":2,"title":"Write","detail":"write","tools":[]}]'
+        await self.submit()
+        self.gateway.status = "completed"
+        self.gateway.output["verdict"] = "FAIL"
+        state = await self.coordinator.poll("session-a")
+        self.assertEqual(state.status, "failed")
+        self.assertEqual(self.gateway.submissions, 1)
 
     async def test_planner_outage_falls_back_to_monolithic_single_step(self):
         async def fail(prompt, session=None):

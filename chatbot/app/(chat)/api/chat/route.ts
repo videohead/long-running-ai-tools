@@ -371,9 +371,6 @@ export async function POST(request: Request) {
         let liveTickTimer: ReturnType<typeof setInterval> | undefined;
         let stallWatchdog: ReturnType<typeof setTimeout> | undefined;
 
-        // Live token/activity tracking so a long reasoning-first burn reads as
-        // "working: N tokens at M tok/s" instead of a silent stall. The AI SDK
-        // only exposes usage on finish, so we count streamed deltas ourselves.
         let reasoningChunks = 0;
         let textChunks = 0;
         let reasoningChars = 0;
@@ -392,33 +389,14 @@ export async function POST(request: Request) {
           }
         };
 
-        const liveMetrics = (): {
-          tokensUsed: number;
-          runnerTokensPerS?: number;
-          runnerBusy: boolean;
-        } => {
-          const tokensUsed = reasoningChars + textChars;
-          // Rate over the active generation window (first chunk -> now).
-          const activeMs =
-            firstChunkAt !== undefined ? Date.now() - firstChunkAt : 0;
-          const runnerTokensPerS =
-            activeMs > 500 && tokensUsed > 0
-              ? Math.round((tokensUsed / (activeMs / 1000)) * 10) / 10
-              : undefined;
-          return { tokensUsed, runnerTokensPerS, runnerBusy: textChars > 0 };
-        };
+        const liveMetrics = () => ({ runnerBusy: reasoningChars + textChars > 0 });
 
         const liveMessage = (): string => {
-          const { tokensUsed, runnerTokensPerS } = liveMetrics();
-          const rate =
-            typeof runnerTokensPerS === "number"
-              ? ` at ~${Math.round(runnerTokensPerS)} tok/s`
-              : "";
           if (textChars > 0) {
-            return `Generating${rate}…`;
+            return `Generating... (${textChars} characters received)`;
           }
           if (reasoningChars > 0) {
-            return `Reasoning${rate}… (${tokensUsed} tokens so far)`;
+            return "Reasoning...";
           }
           return "Waiting for the model…";
         };
@@ -453,8 +431,6 @@ export async function POST(request: Request) {
           liveTickTimer = setInterval(() => {
             const metrics = liveMetrics();
             writeWaitingStatus("thinking", liveMessage(), {
-              tokensUsed: metrics.tokensUsed,
-              runnerTokensPerS: metrics.runnerTokensPerS,
               runnerBusy: metrics.runnerBusy,
             });
           }, 2000);
@@ -568,7 +544,7 @@ export async function POST(request: Request) {
           chatId: id,
           messageCount: modelMessages.length,
           model: chatModel,
-          modelMessagesTokensHint: JSON.stringify(modelMessages).length,
+          contextChars: JSON.stringify(modelMessages).length,
           runId,
         });
         if (forceDurableDelegation) {
@@ -756,6 +732,7 @@ export async function POST(request: Request) {
             if (isModelStreamActivity(chunk)) {
               if (firstChunkAt === undefined) {
                 firstChunkAt = Date.now();
+                logger.info("chat.model.first_activity", { chatId: id, model: chatModel, runId, durationMs: firstChunkAt - startedAt });
               }
               markModelActive();
               // Accumulate a rough live token count from the streamed deltas so
@@ -801,6 +778,10 @@ export async function POST(request: Request) {
             });
           },
           onStepFinish(step) {
+            logger.info("chat.model.usage", {
+              chatId: id, runId, model: chatModel,
+              inputUnits: step.usage.inputTokens, outputUnits: step.usage.outputTokens,
+            });
             const toolCalls = step.toolCalls;
             if (toolCalls && toolCalls.length > 0) {
               for (const tc of toolCalls) {

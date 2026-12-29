@@ -36,6 +36,8 @@ test("chat route does not automatically adopt a suggested model", () => {
   assert.match(route, /const chatModel = selectedChatModel/);
   assert.doesNotMatch(route, /chatModel = orchestrationModel|makeStream\(fallbackId\)|stall_failover/);
   assert.match(route, /abortSignal: modelAbortController.signal/);
+  assert.doesNotMatch(route, /tokensUsed = reasoningChars|modelMessagesTokensHint/);
+  assert.match(route, /contextChars: JSON.stringify\(modelMessages\).length/);
 });
 
 test("an unavailable default never switches to an available remote model", () => {

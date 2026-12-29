@@ -33,7 +33,12 @@ Service-scoped docs stay with their service: chatbot keeps `README.md`,
 `DEPLOYMENT.md`, `docs/operations.md`; agent-framework keeps `README.md` /
 `AGENTS.md`; etc.
 
+Completed cross-cutting decisions live under [decisions/](decisions/), and
+bounded execution evidence lives under [task-logs/](task-logs/). These records
+are historical context; they do not become active backlog items in
+`.github/improvements`.
+
 Documentation authority, in order: implementation and Compose manifests,
 service README and operations docs, current cross-cutting docs, then historical
-material under `../.github/improvements`. Runtime health must be verified
-separately from repository intent.
+material under `../.github/improvements`, `decisions/`, and `task-logs/`.
+Runtime health must be verified separately from repository intent.

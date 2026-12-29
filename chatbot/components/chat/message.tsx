@@ -41,7 +41,7 @@ import { Weather } from "./weather";
 function VerificationResult({ verdict, verification }: { verdict?: string; verification?: string }) {
   if (!verdict && !verification) return null;
   return (
-    <section className={cn("my-2 border-l-2 pl-3", verdict === "PASS" ? "border-emerald-600" : "border-amber-600")} data-testid="task-verification">
+    <section className={cn("my-2 border-l-2 pl-3", verdict === "PASS" ? "border-emerald-600" : verdict === "FAIL" ? "border-red-600" : "border-amber-600")} data-testid="task-verification">
       <strong>Verification: {verdict ?? "Not established"}</strong>
       {verification ? <p className="mt-1 whitespace-pre-wrap break-words text-foreground">{verification.replace(/^## Verification:[^\n]*\n?/, "")}</p> : null}
     </section>
@@ -854,10 +854,10 @@ const PurePreviewMessage = ({
       }
 
       if (state === "output-available" && outputText) {
-        if (hasAssistantText) {
-          return null;
-        }
         const presentation = presentAgentFrameworkOutput(outputText);
+        if (hasAssistantText) {
+          return <VerificationResult key={toolCallId} verdict={presentation.verdict} verification={presentation.verification} />;
+        }
         return (
           <MessageContent
             className={cn("text-[13px] leading-[1.65]", {

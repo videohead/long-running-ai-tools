@@ -180,12 +180,37 @@ def _make_runner(*, generator, max_total_seconds: float) -> tuple[TaskRunner, Ta
 
 
 class TaskRunnerTests(unittest.TestCase):
+    def test_explicit_root_overrides_tag_without_reusing_default_commands(self):
+        from project_profiles import resolve_project_resolution, resolve_verified_projects
+
+        request = "Project root: /srv/workspaces/custom-app\n@audiobrain inspect documentation"
+        result = resolve_project_resolution(request)
+        self.assertEqual([profile.root for profile in result.profiles], ["/srv/workspaces/custom-app"])
+        self.assertEqual(result.unresolved, [])
+        self.assertNotIn("audiobrain/start.sh", result.profiles[0].validation_command)
+        self.assertFalse(resolve_verified_projects(request, ["custom-app"]).profiles)
+        self.assertTrue(resolve_verified_projects(request, [], ("/srv/workspaces/custom-app",)).profiles)
+
+    def test_explicit_root_rejects_ambiguous_and_unbounded_paths(self):
+        from project_profiles import explicit_project_root
+
+        for request in ("Project root: /", "Project root: /srv/../etc", "Project root: /srv/one\nProject root: /srv/two"):
+            with self.subTest(request=request):
+                with self.assertRaises(ValueError):
+                    explicit_project_root(request)
+        self.assertEqual(explicit_project_root('Project root: "/srv/my project"'), "/srv/my project")
+
     def test_core_services_profile_resolves_tag_and_explicit_path(self):
-        from project_profiles import resolve_project_profiles
+        from project_profiles import resolve_project_profiles, resolve_verified_projects
 
         for request in ("@core-services update documentation", "read /opt/core-services/README.md"):
             profiles = resolve_project_profiles(request)
             self.assertEqual([profile.root for profile in profiles], ["/opt/core-services"])
+            self.assertFalse(resolve_verified_projects(request, ["core-services"]).profiles)
+            self.assertEqual(
+                [profile.root for profile in resolve_verified_projects(request, [], ("/opt/core-services",)).profiles],
+                ["/opt/core-services"],
+            )
 
     def test_evaluator_receives_recorded_evidence_and_coverage_limits(self):
         captured = []

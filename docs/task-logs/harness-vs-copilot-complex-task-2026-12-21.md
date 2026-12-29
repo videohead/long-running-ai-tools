@@ -1,5 +1,7 @@
 # Harness vs. Copilot Chat: complex @play-platform task (2026-12-21)
 
+Task evidence: historical execution record, not an active improvement proposal.
+
 A head-to-head trace of the SAME complex, multi-step, long-running task run
 through two harnesses on the SAME model where applicable. The point is
 traceability: which harness finishes, where each fails, and the metrics (steps,

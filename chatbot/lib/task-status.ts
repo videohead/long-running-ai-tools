@@ -12,14 +12,46 @@ export const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
 };
 
 export function taskStatusFromReport(report: string): TaskStatus {
-  if (report.startsWith("The Agent Framework task finished (verdict: PASS)")) return "verified";
-  if (report.startsWith("The Agent Framework task finished (verdict: PARTIAL)")) return "partial";
-  if (report.startsWith("The Agent Framework task finished (verdict: FAIL)") || report.startsWith("The Agent Framework task FAILED")) return "failed";
-  if (report.startsWith("The Agent Framework task was cancelled")) return "cancelled";
-  if (report.startsWith("The durable task completed and MAF verified the evidence")) return "verified";
-  if (report.startsWith("The durable task completed without a passing verification")) return "partial";
-  if (report.startsWith("The durable task FAILED")) return "failed";
-  if (report.startsWith("The durable task was cancelled")) return "cancelled";
+  const text = report.trimStart();
+  if (
+    /^(?:The Agent Framework|The durable) task\b.*(?:report delivery failed|could not deliver the report)/i.test(
+      text
+    )
+  ) {
+    return "delivery_failed";
+  }
+  if (
+    /^(?:The Agent Framework|The durable) task\b.*(?:needs|requires) (?:user )?input\b/i.test(
+      text
+    )
+  ) {
+    return "attention";
+  }
+  if (
+    text.startsWith("The Agent Framework task was cancelled") ||
+    text.startsWith("The durable task was cancelled")
+  ) {
+    return "cancelled";
+  }
+  if (
+    text.startsWith("The Agent Framework task finished (verdict: FAIL)") ||
+    text.startsWith("The Agent Framework task FAILED") ||
+    text.startsWith("The durable task FAILED")
+  ) {
+    return "failed";
+  }
+  if (
+    text.startsWith("The Agent Framework task finished (verdict: PASS)") ||
+    text.startsWith("The durable task completed and MAF verified the evidence")
+  ) {
+    return "verified";
+  }
+  if (
+    text.startsWith("The Agent Framework task finished (verdict: PARTIAL)") ||
+    text.startsWith("The durable task completed without a passing verification")
+  ) {
+    return "partial";
+  }
   return "unknown";
 }
 

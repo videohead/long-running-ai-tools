@@ -37,6 +37,229 @@ agent_api_edge() {
   fi
 }
 
+compose_project() {
+  project="$1"
+  shift
+  case "$project" in
+    chatbot) chatbot "$@" ;;
+    litellm) litellm "$@" ;;
+    ubuntu-mcp-server) ubuntu_mcp "$@" ;;
+    agent-framework-service) agent_framework "$@" ;;
+    agent-vector-db) vector_db "$@" ;;
+    browser-mcp) browser_mcp "$@" ;;
+    hatchet-control) hatchet "$@" ;;
+    task-platform) task_platform "$@" ;;
+    agent-api-edge) agent_api_edge "$@" ;;
+    *) return 2 ;;
+  esac
+}
+
+preflight_config_files_and_ports() {
+  project="$1"
+
+  python3 -c '
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
+
+project = sys.argv[1]
+
+try:
+    config = json.load(sys.stdin)
+except Exception as exc:
+    print(f"preflight: {project}: could not inspect resolved Compose config ({exc})", file=sys.stderr)
+    raise SystemExit(1)
+
+issues = []
+
+def require_file(path, description):
+    if not path:
+        return
+    try:
+        mode = os.stat(path).st_mode
+    except FileNotFoundError:
+        issues.append(f"missing required {description}: {path}")
+    except PermissionError:
+        return
+    else:
+        if not stat.S_ISREG(mode):
+            issues.append(f"required {description} is not a file: {path}")
+
+for secret in config.get("secrets", {}).values():
+    require_file(secret.get("file"), "secret file")
+
+for service in config.get("services", {}).values():
+    for entry in service.get("env_file") or []:
+        if isinstance(entry, str):
+            path = entry
+            required = True
+        else:
+            path = entry.get("path")
+            required = entry.get("required", True)
+        if required:
+            require_file(path, "env file")
+
+    for volume in service.get("volumes") or []:
+        if volume.get("type") != "bind":
+            continue
+        source = volume.get("source", "")
+        target = volume.get("target", "")
+        if target.startswith("/run/secrets/") or target.startswith("/run/task-gateway/"):
+            require_file(source, "secret file")
+
+ports = {}
+for service_name, service in config.get("services", {}).items():
+    for entry in service.get("ports") or []:
+        published = str(entry.get("published") or "")
+        if not published:
+            continue
+        if "-" in published:
+            first, last = published.split("-", 1)
+        else:
+            first = last = published
+        try:
+            host_ports = range(int(first), int(last) + 1)
+        except ValueError:
+            issues.append(
+                f"{service_name}: unsupported published port value: {published}"
+            )
+            continue
+        for host_port in host_ports:
+            key = (
+                entry.get("host_ip") or "0.0.0.0",
+                host_port,
+                entry.get("protocol") or "tcp",
+            )
+            ports[key] = service_name
+
+busy = []
+for host_ip, host_port, protocol in ports:
+    family = socket.AF_INET6 if ":" in host_ip else socket.AF_INET
+    kind = socket.SOCK_DGRAM if protocol == "udp" else socket.SOCK_STREAM
+    candidate = socket.socket(family, kind)
+    try:
+        candidate.bind((host_ip, host_port))
+    except OSError:
+        busy.append((host_ip, host_port, protocol))
+    finally:
+        candidate.close()
+
+own_ports = set()
+if busy:
+    try:
+        ids = subprocess.run(
+            ["docker", "container", "ls", "--quiet"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+        containers = []
+        if ids:
+            containers = json.loads(
+                subprocess.run(
+                    ["docker", "container", "inspect", *ids],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+            )
+        for container in containers:
+            labels = container.get("Config", {}).get("Labels") or {}
+            owner = labels.get("com.docker.compose.project")
+            state = container.get("State") or {}
+            health = (state.get("Health") or {}).get("Status")
+            running = state.get("Status") == "running"
+            healthy = health in (None, "healthy")
+            service = labels.get("com.docker.compose.service")
+            if owner != project or not (running and healthy):
+                continue
+            for binding_key, bindings in (
+                (container.get("NetworkSettings") or {}).get("Ports") or {}
+            ).items():
+                port_protocol = binding_key.rsplit("/", 1)[-1]
+                for binding in bindings or []:
+                    try:
+                        own_ports.add(
+                            (
+                                binding.get("HostIp") or "0.0.0.0",
+                                int(binding["HostPort"]),
+                                port_protocol,
+                                service,
+                            )
+                        )
+                    except (TypeError, ValueError):
+                        pass
+    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError):
+        pass
+
+def owned_by_healthy_stack(binding):
+    host_ip, host_port, protocol = binding
+    desired_service = ports[binding]
+    for own_ip, own_port, own_protocol, own_service in own_ports:
+        if (
+            host_port != own_port
+            or protocol != own_protocol
+            or desired_service != own_service
+        ):
+            continue
+        if host_ip == own_ip:
+            return True
+        if host_ip in ("0.0.0.0", "::") or own_ip in ("0.0.0.0", "::"):
+            return True
+    return False
+
+for binding in busy:
+    if not owned_by_healthy_stack(binding):
+        host_ip, host_port, protocol = binding
+        issues.append(
+            f"published port is already in use: {host_ip}:{host_port}/{protocol}"
+        )
+
+for issue in dict.fromkeys(issues):
+    print(f"preflight: {project}: {issue}", file=sys.stderr)
+raise SystemExit(1 if issues else 0)
+' "$project"
+}
+
+preflight_stack() {
+  failed=0
+  project_count=0
+  projects="chatbot litellm ubuntu-mcp-server agent-framework-service agent-vector-db browser-mcp hatchet-control task-platform agent-api-edge"
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "preflight: python3 is required for port and file validation" >&2
+    return 1
+  fi
+
+  for project in $projects; do
+    project_count=$((project_count + 1))
+    if ! compose_error=$(compose_project "$project" config --quiet 2>&1); then
+      first_line=$(printf '%s\n' "$compose_error" | sed -n '1p')
+      echo "preflight: $project: invalid Compose configuration: $first_line" >&2
+      failed=1
+      continue
+    fi
+    if config_json=$(compose_project "$project" config --format json --no-env-resolution 2>&1); then
+      if ! printf '%s' "$config_json" | preflight_config_files_and_ports "$project"; then
+        failed=1
+      fi
+    else
+      first_line=$(printf '%s\n' "$config_json" | sed -n '1p')
+      echo "preflight: $project: could not resolve Compose config: $first_line" >&2
+      failed=1
+    fi
+  done
+
+  if [ "$failed" -ne 0 ]; then
+    echo "Preflight failed." >&2
+    return 1
+  fi
+  echo "Preflight passed: $project_count Compose projects; required file references checked; published ports available."
+}
+
 start_stack() {
   /opt/core-services/hatchet-control/scripts/init-env.sh
   hatchet up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 postgres hatchet
@@ -254,12 +477,13 @@ rebuild_stack() {
 }
 
 case "${1:-}" in
-  start) start_stack ;;
+  preflight) preflight_stack ;;
+  start) preflight_stack && start_stack ;;
   stop) stop_stack ;;
   down) down_stack ;;
   restart) stop_stack; start_stack ;;
   build) build_stack ;;
-  rebuild) rebuild_stack ;;
+  rebuild) preflight_stack && rebuild_stack ;;
   status) status_stack ;;
   doctor) doctor_stack ;;
   projects) list_projects ;;
@@ -267,7 +491,7 @@ case "${1:-}" in
   memory-list) list_project_memory "${2:-}" "${3:-}" ;;
   memory-purge) purge_project_memory "${2:-}" "${3:-}" "${4:-30}" "${5:-}" ;;
   *)
-    echo "Usage: $0 {start|stop|down|restart|build|rebuild|status|doctor|projects|trace <run_id>|memory-list <subject_id> <project_id>|memory-purge <subject_id> <project_id> [days] [apply]}" >&2
+    echo "Usage: $0 {preflight|start|stop|down|restart|build|rebuild|status|doctor|projects|trace <run_id>|memory-list <subject_id> <project_id>|memory-purge <subject_id> <project_id> [days] [apply]}" >&2
     exit 2
     ;;
 esac

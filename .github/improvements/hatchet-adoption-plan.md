@@ -470,6 +470,6 @@ Not yet accepted:
 - [Hatchet cancellation](https://docs.hatchet.run/v1/cancellation)
 - [Hatchet API token capabilities](https://docs.hatchet.run/home/api-tokens)
 - [Hatchet OpenTelemetry](https://docs.hatchet.run/v1/opentelemetry)
-- [Technology evaluation](existing-task-service-projects.md)
+- [Technology evaluation and accepted decision](../../docs/decisions/hatchet-task-runtime-selection.md)
 - [Superseded custom Task Service proposal](task-service-langgraph-runtime.md)
 - [Security acceptance contract](task-service-authz-fencing-and-queues.md)
