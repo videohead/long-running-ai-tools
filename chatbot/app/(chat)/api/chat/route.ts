@@ -21,12 +21,11 @@ import {
   getAllowedModelIds,
   getCapabilities,
   getDefaultChatModel,
-  getFirstHealthyModelId,
   getModelAvailability,
   getModelConfig,
   getToolOrchestrationModelId,
 } from "@/lib/ai/litellm";
-import { resolveAvailableModelId } from "@/lib/ai/models";
+import { modelSwitchPrompt, resolveAvailableModelId } from "@/lib/ai/models";
 import { type RequestHints, systemPrompt } from "@/lib/ai/prompts";
 import { getLanguageModel } from "@/lib/ai/providers";
 import {
@@ -72,10 +71,6 @@ import { type PostRequestBody, postRequestBodySchema } from "./schema";
 export const maxDuration = 1860;
 
 const HEALTH_CHECK_DELAY_MS = 9000;
-// If the model produces zero stream chunks in this window, treat it as stalled
-// and fail over once to a healthy model. Long enough to tolerate a cold local
-// runner's first token, short enough to catch a true hang before the user
-// gives up.
 const STALL_TIMEOUT_MS = 60000;
 
 /**
@@ -196,11 +191,15 @@ export async function POST(request: Request) {
     }
 
     const allowedModelIds = await getAllowedModelIds();
-    let chatModel = resolveAvailableModelId(
+    const suggestedModel = resolveAvailableModelId(
       selectedChatModel,
       Array.from(allowedModelIds),
       getDefaultChatModel()
     );
+    const chatModel = selectedChatModel;
+    let modelApprovalPrompt = !allowedModelIds.has(chatModel)
+      ? modelSwitchPrompt(chatModel, "The selected model is unavailable.", suggestedModel)
+      : "";
 
     await checkIpRateLimit(ipAddress(request));
 
@@ -247,7 +246,9 @@ export async function POST(request: Request) {
         userId: session.user.id,
         visibility: selectedVisibilityType,
       });
-      titlePromise = generateTitleFromUserMessage({ message });
+      if (!modelApprovalPrompt) {
+        titlePromise = generateTitleFromUserMessage({ message });
+      }
     }
 
     let uiMessages: ChatMessage[];
@@ -312,18 +313,10 @@ export async function POST(request: Request) {
       });
     }
 
-    let modelConfig = await getModelConfig(chatModel as string);
+    const modelConfig = await getModelConfig(chatModel as string);
     const modelCapabilities = await getCapabilities();
-    let capabilities = modelCapabilities[chatModel as string];
+    const capabilities = modelCapabilities[chatModel as string];
     const selectedTurnModel = chatModel;
-    if (capabilities?.tools !== true) {
-      const orchestrationModel = await getToolOrchestrationModelId(chatModel);
-      if (orchestrationModel) {
-        chatModel = orchestrationModel;
-        modelConfig = await getModelConfig(chatModel);
-        capabilities = modelCapabilities[chatModel];
-      }
-    }
     const isReasoningModel = capabilities?.reasoning === true;
     const supportsTools = capabilities?.tools === true;
     const platformOperator = new Set(
@@ -339,6 +332,13 @@ export async function POST(request: Request) {
       .trim() ?? "";
     const forceDurableDelegation =
       platformOperator && latestUserText.toLowerCase().startsWith("/durable ");
+    if (!modelApprovalPrompt && forceDurableDelegation && !supportsTools) {
+      modelApprovalPrompt = modelSwitchPrompt(
+        chatModel,
+        "The harness requires a tool-capable model, but this selection has tools disabled.",
+        await getToolOrchestrationModelId(chatModel)
+      );
+    }
 
     const modelMessages = await convertToModelMessages(uiMessages);
 
@@ -357,6 +357,13 @@ export async function POST(request: Request) {
 
     const stream = createUIMessageStream<ChatMessage>({
       execute: async ({ writer: dataStream }) => {
+        if (modelApprovalPrompt) {
+          const textId = generateId();
+          dataStream.write({ id: textId, type: "text-start" });
+          dataStream.write({ delta: modelApprovalPrompt, id: textId, type: "text-delta" });
+          dataStream.write({ id: textId, type: "text-end" });
+          return;
+        }
         const modelName = modelConfig?.name ?? chatModel;
         let hasModelActivity = false;
         let healthCheckTimer: ReturnType<typeof setTimeout> | undefined;
@@ -496,15 +503,9 @@ export async function POST(request: Request) {
             modelId: chatModel,
             session,
           }),
-          // Deliberately do not forward chatModel here: the harness's own
-          // resolve_model() health-checks LiteLLM and picks a known
-          // tool-capable, currently-healthy model for multi-step host work.
-          // Forwarding the chat picker's model would let a user's casual
-          // chat selection (or an unreliable provider) override that
-          // safeguard for sensitive filesystem/tool-calling runs.
           delegateToAgentFramework: createAgentFrameworkTool(
             id,
-            undefined,
+            chatModel,
             {
               dataStream,
               modelName,
@@ -586,7 +587,7 @@ export async function POST(request: Request) {
             id,
             session.user.id,
             runIdForTask,
-            undefined,
+            chatModel,
             (update) => {
               dataStream.write({
                 data: {
@@ -725,16 +726,11 @@ export async function POST(request: Request) {
           }
           chatSpan.end();
         };
-        // Active model id: starts at the selected model, but the stall watchdog
-        // below can switch it to a healthy fallback once if the selected model
-        // produces zero chunks before STALL_TIMEOUT_MS. Kept in a let so the
-        // status writes reflect the model actually in use after a failover.
-        let activeChatModel = chatModel;
-        let activeModelName = modelName;
-        let failoverUsed = false;
+        const modelAbortController = new AbortController();
 
         const makeStream = (modelId: string) =>
           streamText({
+          abortSignal: modelAbortController.signal,
           activeTools: forceDurableDelegation
             ? ["delegateToAgentFramework"]
             : supportsTools
@@ -908,80 +904,25 @@ export async function POST(request: Request) {
           tools,
           });
 
-        // Zero-chunk stall watchdog + single failover. If the selected model
-        // produces NO stream chunks (not even reasoning) within the window, we
-        // assume it is hung/unavailable, notify the user persistently, and retry
-        // once against a healthy model. This is the "it did nothing for several
-        // minutes" case: previously the stream just sat until maxDuration.
-        let modelResult = context.with(
+        const modelResult = context.with(
           trace.setSpan(context.active(), chatSpan),
-          () => makeStream(activeChatModel)
+          () => makeStream(chatModel)
         );
 
-        stallWatchdog = setTimeout(async () => {
-          if (firstChunkAt !== undefined || failoverUsed) {
-            return; // Model already producing, or we already failed over.
+        stallWatchdog = setTimeout(() => {
+          if (firstChunkAt !== undefined) {
+            return;
           }
-          failoverUsed = true;
-          try {
-            const fallbackId = await getFirstHealthyModelId();
-            if (!fallbackId || fallbackId === activeChatModel) {
-              writeWaitingStatus(
-                "health",
-                `${activeModelName} is not responding, and no healthy fallback model is available right now. Try again in a moment.`
-              );
-              return;
-            }
-            logger.warn("chat.stream.stall_failover", {
-              chatId: id,
-              fromModel: activeChatModel,
-              toModel: fallbackId,
-              stallMs: STALL_TIMEOUT_MS,
-            });
-            activeChatModel = fallbackId;
-            activeModelName = fallbackId;
-            // Persistent (non-transient) notice so it survives the stream.
-            dataStream.write({
-              data: {
-                message: `${modelName} is not responding — switching to ${fallbackId}…`,
-                modelId: fallbackId,
-                modelName: fallbackId,
-                phase: "health",
-              },
-              transient: true,
-              type: "data-waiting-status",
-            });
-            // Reset activity tracking and restart the stream on the fallback.
-            firstChunkAt = undefined;
-            reasoningChunks = 0;
-            textChunks = 0;
-            reasoningChars = 0;
-            textChars = 0;
-            hasModelActivity = false;
-            modelResult = context.with(
-              trace.setSpan(context.active(), chatSpan),
-              () => makeStream(activeChatModel)
-            );
-            dataStream.merge(
-              toUIMessageStream({
-                messageMetadata: createMessageMetadataHandler({
-                  modelId: activeChatModel,
-                  modelName: activeModelName,
-                }),
-                sendReasoning: isReasoningModel,
-                stream: modelResult.stream,
-              })
-            );
-          } catch (failoverError) {
-            logger.error("chat.stream.stall_failover_failed", {
-              chatId: id,
-              error: failoverError,
-            });
-            writeWaitingStatus(
-              "health",
-              `${activeModelName} is not responding and failover failed. Please try again.`
-            );
-          }
+          stopWaitingStatus();
+          const textId = generateId();
+          dataStream.write({ id: textId, type: "text-start" });
+          dataStream.write({
+            delta: modelSwitchPrompt(chatModel, "The model did not respond within 60 seconds."),
+            id: textId,
+            type: "text-delta",
+          });
+          dataStream.write({ id: textId, type: "text-end" });
+          modelAbortController.abort();
         }, STALL_TIMEOUT_MS);
 
         dataStream.merge(

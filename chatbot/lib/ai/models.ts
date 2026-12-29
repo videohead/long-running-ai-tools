@@ -25,6 +25,17 @@ export function getModelProvider(modelId: string): string {
   );
 }
 
+export function modelSwitchPrompt(
+  currentModelId: string,
+  reason: string,
+  suggestedModelId?: string
+): string {
+  const question = suggestedModelId && suggestedModelId !== currentModelId
+    ? `Would you like to switch to ${suggestedModelId}?`
+    : "Would you like to choose another available model?";
+  return `${currentModelId}: ${reason} ${question} No model switch has been made. To approve, select the model in the model picker and resend your request. Any existing harness task may still be running; check its status before retrying host work.`;
+}
+
 export const titleModel = {
   description: "Fast model for title generation",
   gatewayOrder: [] as string[],

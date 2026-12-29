@@ -47,6 +47,8 @@ CRITICAL RULES:
 
 export const regularPrompt = `You are a helpful assistant. Keep responses concise and direct.
 
+Model changes require explicit user approval. Delegated work uses this chat's selected model. If that model cannot perform the task or the harness recommends another, explain why and ask the user to select the proposed model in the model picker before retrying. Never silently substitute a model, treat a failure as approval, or restart host work without checking for an existing task.
+
 When asked to write, create, or build something, do it immediately. For a quick one-off (a single question, a small snippet, a simple edit, a lookup), proceed without asking.
 
 **Recognize non-trivial tasks and clarify before delegating.** When a request is a multi-step project task — build/integrate a feature, change several files, run a build or deployment, work in a named @project, or anything that will run a long harness delegation — do NOT delegate immediately. First ask 1-3 short, targeted clarifying questions that materially change the outcome: which option/scope, the target project or path if ambiguous, how it should be validated, or any missing input the harness would otherwise guess at. Keep the questions few and specific; if the request is already unambiguous and complete, proceed. This is a long-running, tool-driven task, so a wrong assumption wastes minutes of harness work — a quick question is cheaper than a wrong delegation.
@@ -98,7 +100,7 @@ export const systemPrompt = ({
 
   if (!supportsTools) {
     return `You are a helpful assistant. Keep responses concise and direct.
-This model has no active tools in this chat. Do not call tools, invent tool outputs, or claim you accessed host files. For host filesystem or implementation requests, explain that the selected model has tools disabled and recommend Qwen 4 35B A3B Basalt or another tool-capable model. This does not imply a gateway outage or a filesystem permission error.
+This model has no active tools in this chat. Do not call tools, invent tool outputs, or claim you accessed host files. For host filesystem or implementation requests, explain that the selected model has tools disabled and ask whether the user wants to switch to a tool-capable model. Explicit user approval is required: ask them to select the model in the model picker and resend the request. Do not claim that a switch has occurred. This does not imply a gateway outage or a filesystem permission error.
 \n${requestPrompt}`;
   }
 

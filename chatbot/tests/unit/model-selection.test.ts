@@ -1,9 +1,36 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   DEFAULT_CHAT_MODEL,
+  modelSwitchPrompt,
   resolveAvailableModelId,
 } from "../../lib/ai/models";
+
+test("both chat delegation paths forward the selected model", () => {
+  const route = readFileSync("app/(chat)/api/chat/route.ts", "utf8");
+  assert.match(route, /createAgentFrameworkTool\(\s*id,\s*chatModel,/);
+  assert.match(
+    route,
+    /callAgentFrameworkPlatformTask\(\s*durableRequest,\s*id,\s*session\.user\.id,\s*runIdForTask,\s*chatModel,/
+  );
+});
+
+test("model switches require an explicit picker selection and retry", () => {
+  const prompt = modelSwitchPrompt("local/current", "Unavailable.", "remote/proposed");
+  assert.match(prompt, /Would you like to switch to remote\/proposed/);
+  assert.match(prompt, /No model switch has been made/);
+  assert.match(prompt, /select the model in the model picker and resend/);
+  assert.match(prompt, /existing harness task may still be running/);
+  assert.match(modelSwitchPrompt("local/current", "Unavailable.", "local/current"), /choose another available model/);
+});
+
+test("chat route does not automatically adopt a suggested model", () => {
+  const route = readFileSync("app/(chat)/api/chat/route.ts", "utf8");
+  assert.match(route, /const chatModel = selectedChatModel/);
+  assert.doesNotMatch(route, /chatModel = orchestrationModel|makeStream\(fallbackId\)|stall_failover/);
+  assert.match(route, /abortSignal: modelAbortController.signal/);
+});
 
 test("an unavailable default never switches to an available remote model", () => {
   assert.equal(

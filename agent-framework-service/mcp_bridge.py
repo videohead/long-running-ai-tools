@@ -10,7 +10,6 @@ authenticated streamable HTTP. Both transports expose the same three tools:
 
 from __future__ import annotations
 
-import json
 import os
 
 import httpx
@@ -47,19 +46,6 @@ def _validated_harness_status(value: object) -> str:
     return status
 
 
-def _mcp_error(error_type: str, message: str, **fields: object) -> str:
-    """Return transport/tool failures as visible structured MCP content."""
-    return json.dumps(
-        {
-            "error": True,
-            "error_type": error_type,
-            "message": message,
-            **fields,
-        },
-        indent=2,
-    )
-
-
 @mcp.tool()
 async def agent_chat(message: str, session_id: str = "", model: str = "") -> str:
     """Send a message to the agent-framework harness.
@@ -80,61 +66,14 @@ async def agent_chat(message: str, session_id: str = "", model: str = "") -> str
     if model:
         body["model"] = model
 
-    try:
-        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-            resp = await client.post(_url("/chat"), json=body)
-        if not resp.is_success:
-            try:
-                detail = resp.json()
-            except ValueError:
-                detail = resp.text[:1000]
-            return _mcp_error(
-                "HarnessHTTPError",
-                f"Agent Framework returned HTTP {resp.status_code}.",
-                http_status=resp.status_code,
-                detail=detail,
-            )
+    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+        resp = await client.post(_url("/chat"), json=body)
+        resp.raise_for_status()
         data = resp.json()
-    except httpx.TimeoutException as exc:
-        return _mcp_error(
-            "HarnessTimeout",
-            f"Agent Framework did not respond within {TIMEOUT:g} seconds.",
-            retryable=True,
-            detail=str(exc),
-        )
-    except httpx.RequestError as exc:
-        return _mcp_error(
-            "HarnessUnavailable",
-            "Agent Framework could not be reached.",
-            retryable=True,
-            detail=f"{type(exc).__name__}: {exc}",
-        )
-    except (TypeError, ValueError) as exc:
-        return _mcp_error(
-            "InvalidHarnessResponse",
-            "Agent Framework returned a response that could not be decoded.",
-            detail=str(exc),
-        )
-    if not isinstance(data, dict):
-        return _mcp_error(
-            "InvalidHarnessResponse",
-            "Agent Framework returned a non-object response.",
-            detail=repr(data)[:1000],
-        )
 
     sid = data.get("session_id", "")
     used_model = data.get("model", "unknown")
-    try:
-        status = _validated_harness_status(data.get("status"))
-    except ValueError as exc:
-        return _mcp_error(
-            "InvalidHarnessStatus",
-            str(exc),
-            session_id=sid,
-            model=used_model,
-            received_status=data.get("status"),
-            response=data.get("response", ""),
-        )
+    status = _validated_harness_status(data.get("status"))
     text = data.get("response", "")
     return f"[session: {sid} | model: {used_model} | status: {status}]\n\n{text}"
 
@@ -146,6 +85,8 @@ async def agent_diagnostics() -> str:
     Includes dependency health (LiteLLM), MCP runtime status,
     harness agent roles, and recent issues.
     """
+    import json
+
     async with httpx.AsyncClient(timeout=10) as client:
         resp = await client.get(_url("/diagnostics"))
         resp.raise_for_status()

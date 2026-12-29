@@ -46,9 +46,15 @@ list. If it is absent, the container selects the advertised chat model with
 the lowest combined input and output token cost. Models without price metadata
 sort after priced models. This is a catalog check, not an inference audit. The
 resolved default is returned to the browser so stale model cookies are corrected.
-Tool-capable picker selections remain the conversational and orchestration
-model. If a selected model is marked tool-disabled, the turn uses the resolved
-default when it supports tools, or another advertised tool-capable model.
+Picker selections remain the conversational and delegated model. Model changes
+require explicit user approval: the chatbot asks the user to select another
+model in the picker and resend, rather than silently substituting one. A
+tool-disabled model can still answer ordinary questions; host work requires the
+user to choose a tool-capable model. Explicit `/durable` requests with a
+tool-disabled model return the approval prompt without submitting work. An
+unavailable selection or a 60-second zero-activity stall also prompts instead
+of automatically failing over. Existing harness work must be checked before
+retrying; changing the picker does not migrate or restart an active task.
 Delegated Agent Framework tasks inherit the pinned model from the chat.
 Title generation always uses the configured default and falls back to a
 local text title if that request fails. If the default is absent from the

@@ -84,6 +84,8 @@ test("tool-disabled models are not instructed to use unavailable tools", () => {
   });
   assert.match(prompt, /no active tools/);
   assert.match(prompt, /Do not call tools/);
+  assert.match(prompt, /Explicit user approval is required/);
+  assert.match(prompt, /select the model in the model picker/);
   assert.doesNotMatch(prompt, /delegateToAgentFramework|call execute_command/);
 });
 
