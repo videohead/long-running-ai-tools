@@ -1,6 +1,6 @@
 # Core Services Architecture Baseline
 
-Last verified from repository source: 2026-12-12
+Last verified from repository source: 2026-12-28
 
 ## Purpose and evidence policy
 
@@ -31,9 +31,12 @@ requests prove what is currently deployed and working.
 ## Executive summary
 
 The platform is a single-host, Docker-only agent system organized as independent
-Compose projects. The Next.js chatbot is the user-facing control plane. LiteLLM
-is the shared OpenAI-compatible model gateway for both chatbot and Agent
-Framework requests. Microsoft Agent Framework owns
+Compose projects. Three client harnesses are supported: the Next.js `/chatbot`,
+Open WebUI, and a direct GitHub Copilot BYOK provider. The chatbot retains its
+browser session and delegation route. The Docker-managed Agent API Edge
+authenticates Open WebUI and Copilot clients and exposes both LiteLLM model IDs
+and a virtual `core-services-agent` durable-work model. LiteLLM is the shared
+OpenAI-compatible model gateway for all three paths. Microsoft Agent Framework owns
 long-running, multi-stage work and invokes two MCP peers: an Ubuntu host-control
 service and a headless browser service. Agent sessions and semantic memory are
 split behind HTTP APIs backed by a dedicated pgvector PostgreSQL instance.
@@ -65,7 +68,10 @@ enough isolation to justify the coupling and operational cost.
 ```mermaid
 flowchart LR
     User[User browser] --> Traefik[Traefik TLS and routing]
+    OpenWebUI[Open WebUI] --> Traefik
+    Copilot[GitHub Copilot BYOK] --> Traefik
     Traefik --> Web[Chatbot web :3000]
+    Traefik -->|/agent-api-edge| Edge[Agent API Edge :8030]
     Traefik --> AF[Agent Framework API :8000]
     Traefik --> AFMCP[Agent Framework MCP :8642]
     Traefik --> FB[File Browser :8090]
@@ -75,6 +81,10 @@ flowchart LR
     Web --> ChatDB[(Chat database on :5433)]
     Web --> LLM[LiteLLM :4200]
     Web --> AF
+
+    Edge --> Auth
+    Edge --> LLM
+    Edge --> AF
 
     AF --> LLM
     AF --> Sessions[Session API :8012]
@@ -98,7 +108,11 @@ flowchart LR
 ```
 
 Traefik and model-serving projects are dependencies but are not owned or
-lifecycle-managed by `/opt/core-services/scripts/stack`.
+lifecycle-managed by `/opt/core-services/scripts/stack`. Agent API Edge is
+owned by the stack script; it is loopback-only at the container/service level.
+Traefik publishes the reviewed HTTPS path
+`https://videohead.duckdns.org/agent-api-edge` and strips that prefix before
+forwarding to `127.0.0.1:8030`.
 
 ## Service ownership and responsibilities
 
@@ -107,6 +121,7 @@ lifecycle-managed by `/opt/core-services/scripts/stack`.
 | `chatbot` | Next.js web, auth FastAPI, auth PostgreSQL | User sessions, chat UI, model interaction, delegation, application-owned tools | Chat data on the PostgreSQL server at `:5433`; auth data at `:5434`; bind-mounted logs | LiteLLM, Agent Framework, Traefik |
 | `litellm` | LiteLLM proxy, PostgreSQL | OpenAI-compatible model inventory, routing, provider credentials, spend/usage data | `litellm_postgres_data` | Model providers and deployments |
 | `agent-framework-service` | Harness API, MAF MCP bridge, session API, memory API | Plan, execute, evaluate, checkpoint, expose long-running tasks and external MCP access | Sessions and memory in agent pgvector DB; embedding-model cache in a volume; MCP key in a host file | LiteLLM, Ubuntu MCP, Browser MCP, agent vector DB |
+| `agent-api-edge` | Authenticated external facade | Authenticated OpenAI-compatible model proxy for Open WebUI/Copilot plus optional durable Agent Framework delegation; static-key or chatbot-auth bearer credentials | Agent task state remains in the session API; model usage remains in LiteLLM | Auth FastAPI, LiteLLM, Agent Framework |
 | `agent-vector-db` | pgvector PostgreSQL | Durable Agent Framework session state and semantic memory | `agent_vector_postgres_data` | None beyond local secret file |
 | `ubuntu_mcp_server` | Streamable HTTP MCP server | Policy-controlled filesystem mutation, command execution, package/system inspection, Docker CLI, skills, and background jobs | Named MCP data volume; independent host filesystem and Docker mutations | Host filesystem and Docker daemon |
 | `browser-mcp` | FastMCP and Playwright/Chromium | Stateful web navigation, extraction, interaction, screenshots, PDFs, browser storage | Bind-mounted browser artifacts under `data/` | Shared MCP bearer-key volume |
@@ -125,6 +140,20 @@ lifecycle-managed by `/opt/core-services/scripts/stack`.
 3. The chat route resolves a model and calls LiteLLM through its OpenAI-compatible API.
 4. The AI SDK executes chatbot-owned tools in the web process.
 5. Chat messages and metadata are persisted to the chat database.
+
+### External OpenAI-compatible client completion
+
+Open WebUI or an OpenAI-compatible Copilot harness can use the edge's
+`/v1/chat/completions` endpoint instead of the chatbot. Real models returned by
+the edge are forwarded to LiteLLM for the client's native tool/harness loop;
+the virtual `core-services-agent` model submits durable Agent Framework work.
+The edge accepts either an explicitly configured static key or a chatbot JWT,
+revalidates JWT authorization against the current auth database row, uses the
+chatbot database user ID as the common subject, and never exposes the internal
+LiteLLM key. Agent task polling, resume, cancellation, and progress remain
+subject-owned. Session identity is supplied by `X-Agent-Session-Id`/body
+metadata when available and otherwise derived from the authenticated principal
+and first user message.
 
 ### Delegated host or research work (legacy production path)
 
@@ -218,7 +247,9 @@ not the effective security boundary for host mutation.
 - The stack start sequence is: Hatchet control plane and token provisioning,
   Task Platform databases/worker/Gateway, LiteLLM DB, LiteLLM, agent vector DB,
   MCP key provisioning, Ubuntu MCP, Browser MCP, session and memory APIs,
-  Agent Framework, Agent Framework MCP bridge, auth DB, auth API, chatbot web.
+  Agent Framework, Agent Framework MCP bridge, auth DB, auth API, chatbot web,
+  then Agent API Edge. The stack's start, stop, restart, build, rebuild, down,
+  status, and doctor operations include the edge container.
 - The stack script does not build, pull, recreate, or manage Traefik and model
   servers. Deployment and lifecycle are therefore separate concerns.
 - `hatchet-control` and `task-platform` retain focused project control scripts,
@@ -232,12 +263,19 @@ not the effective security boundary for host mutation.
    configured outside this directory and must be reviewed with this architecture.
 2. **User identity:** Chatbot authentication is delegated to FastAPI and its
    dedicated database. File Browser separately trusts the same user records.
+   The external edge can additionally accept deployment-owned static keys;
+   chatbot JWTs are checked against the current authorization row rather than
+   treated as valid indefinitely.
    Registration currently creates unauthorized users and NextAuth rejects those
    users through `/api/verify`; however, the login/token endpoints and JWT
    fallback secret configuration require hardening before they are treated as a
    complete authorization boundary.
 3. **Model access:** Chatbot and Agent Framework authenticate to LiteLLM; provider
-   keys are mounted into LiteLLM from host-managed files.
+   keys are mounted into LiteLLM from host-managed files. Agent API Edge mounts
+   a read-only LiteLLM client key and replaces external `user` values with the
+   authenticated edge subject for model-attribution purposes. External clients
+   receive only their edge bearer credential and cannot use that credential
+   directly against an internal LiteLLM endpoint.
 4. **MCP access:** All three MCP servers — Ubuntu MCP, Browser MCP, and the
    external Agent Framework MCP bridge — enforce the same shared bearer secret
    and fail closed when it is absent. The key is a host file bind-mounted
@@ -261,6 +299,12 @@ not the effective security boundary for host mutation.
 9. **Internal APIs:** Several loopback APIs have no independent application auth.
    Loopback is a deployment boundary, not tenant isolation. Public Traefik routes
    to such APIs materially change the threat model.
+10. **External client edge:** Port `8030` enforces static bearer keys or
+    database-revalidated chatbot JWTs before any model or task operation. Real
+    model requests retain the Open WebUI/Copilot client tool loop; the virtual
+    `core-services-agent` request route enforces per-subject durable task
+    ownership. Binding `0.0.0.0` or publishing the port requires a firewall,
+    trusted reverse proxy, TLS, and credential-rotation plan.
 
 ## Reliability and observability
 
@@ -302,6 +346,9 @@ Limitations and open questions:
 - Session and memory APIs isolate persistence code from the harness.
 - Independent Compose projects allow targeted rebuilds and failure inspection.
 - Loopback binding limits accidental LAN exposure for most internal services.
+- One authenticated OpenAI-compatible surface supports chatbot-adjacent clients
+  without exposing LiteLLM's internal credential or the unauthenticated Agent
+  Framework loopback API.
 - The repository includes lifecycle, diagnostics, and cross-service tracing tools.
 
 ## Risks and decision points for review

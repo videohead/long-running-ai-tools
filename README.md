@@ -5,10 +5,13 @@ chat sessions to implement project work. A session can plan a change, edit host
 projects through policy-controlled tools, run containerized validation, preserve
 progress across turns, and report only work supported by execution evidence.
 
-This is not a generic chatbot template. The chat UI is the front door; Agent
-Framework is the implementation harness; the Task Gateway and Hatchet supervise
-durable operator tasks; LiteLLM supplies model routing; and Ubuntu/Browser MCP
-provide the execution capabilities.
+This is not a generic chatbot template. The chatbot, Open WebUI, and a direct
+GitHub Copilot BYOK client are three supported harnesses over the same model
+and durable-work plane. The chatbot retains its browser session flow; Agent API
+Edge authenticates external OpenAI-compatible clients; LiteLLM supplies model
+routing; Agent Framework owns durable project execution; the Task Gateway and
+Hatchet supervise selected operator tasks; and Ubuntu/Browser MCP provide
+execution capabilities.
 
 Start with the end-to-end behavior in
 [`docs/long-running-project-work.md`](docs/long-running-project-work.md), then
@@ -20,6 +23,7 @@ use the focused documents below for architecture and operations.
 | --- | --- |
 | `chatbot/` | Authenticated Next.js chat sessions, project requests, progress UI, and Agent Framework delegation |
 | `agent-framework-service/` | Planner, tool-enabled generator, evaluator, durable tasks, project profiles, sessions, and memory APIs |
+| `agent-api-edge/` | Authenticated task and OpenAI-compatible API for Open WebUI, Copilot, and other external clients |
 | `task-platform/` | Authenticated Task Gateway, Hatchet worker, typed workflows, and LangGraph checkpoints |
 | `hatchet-control/` | Self-hosted Hatchet control plane and scoped token provisioning |
 | `litellm/` | OpenAI-compatible model routing, usage, and spend accounting |
@@ -36,6 +40,10 @@ use the focused documents below for architecture and operations.
   generator, evaluator boundaries and step checkpoints;
 - [`docs/agent-task-routing.md`](docs/agent-task-routing.md) for direct chat,
   Agent Framework, Hatchet, and LangGraph routing;
+- [`docs/agent-api-client-contract.md`](docs/agent-api-client-contract.md) and
+  [`agent-api-edge/README.md`](agent-api-edge/README.md) for Open WebUI and
+  GitHub Copilot BYOK configuration, bearer authentication, and the
+  `core-services-agent` delegation model;
 - [`docs/structured-task-cookbook.md`](docs/structured-task-cookbook.md) for
   project tags, structured durable requests, LangGraph JSON, and authoring;
 - [`.github/architecture-summary.md`](.github/architecture-summary.md) for the
@@ -77,6 +85,23 @@ work. Inspect the final report for actual file changes and successful validation
 If a failed or timed-out task may already have changed the host, inspect the same
 session and project before retrying.
 
+## Supported harnesses
+
+| Harness | Authentication | Model behavior |
+| --- | --- | --- |
+| `/chatbot` | Existing NextAuth browser session backed by the chatbot auth database | Uses LiteLLM directly and delegates durable work to Agent Framework |
+| Open WebUI | Static bearer key from `agent-api-edge/.env`, or a chatbot JWT | Real model IDs retain Open WebUI's native loop; `core-services-agent` delegates to the durable Agent Framework harness |
+| GitHub Copilot BYOK | Static bearer key in Copilot's secure OpenAI-compatible provider | Real model IDs retain Copilot's tool/agent loop; `core-services-agent` delegates to the durable server-side harness |
+
+The external edge listens on loopback port `8030` by default and is a
+Docker-managed service in the integrated stack. Its public bearer credentials
+are separate from the internal LiteLLM client key, which is mounted read-only
+and never returned to external clients. Traefik exposes the authenticated,
+TLS-terminated endpoint at
+`https://videohead.duckdns.org/agent-api-edge/v1`; the direct loopback port
+remains local-only. Use the exact Copilot provider JSON in
+[`agent-api-edge/README.md`](agent-api-edge/README.md).
+
 ## Lifecycle
 
 ```bash
@@ -99,8 +124,14 @@ session and project before retrying.
 `restart` reuses existing images and is fast but will not pick up code changes.
 Use `rebuild` when you need containers to reflect new code — it tears down the
 stack, rebuilds every service image (chatbot, task-platform, agent-framework,
-browser-mcp, ubuntu-mcp), and starts the stack fresh. `build` can also be run
-standalone if you want to rebuild images without stopping or starting anything.
+agent-api-edge, browser-mcp, ubuntu-mcp), and starts the stack fresh. `build`
+can also be run standalone if you want to rebuild images without stopping or
+starting anything.
+
+The edge is included in `start`, `stop`, `restart`, `build`, `rebuild`, `down`,
+`status`, and `doctor`. It starts after chatbot auth services and depends at
+runtime on `:8002` for JWT validation, `:4200` for LiteLLM model access, and
+`:8000` for durable Agent Framework tasks.
 
 `memory-purge` is a dry run unless the final argument is `apply`. Review the
 returned provenance and content previews before deletion. See

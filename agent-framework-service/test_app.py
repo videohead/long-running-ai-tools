@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from fastapi import HTTPException
 
@@ -46,6 +47,25 @@ class ScriptedClient(BaseChatClient):
 
 
 class HarnessCompletionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_task_status_exposes_owner_and_pending_input_for_edge_authz(self):
+        task = service.TaskState(
+            task_id="owned-task",
+            session_id="owned-session",
+            run_id="owned-run",
+            message="work",
+            subject_id="user@example.com",
+            pending_user_input="Which project?",
+        )
+        with patch.object(
+            service.task_registry,
+            "get",
+            return_value=SimpleNamespace(task=task),
+        ):
+            response = await service.get_task_status("owned-task")
+
+        self.assertEqual(response.subject_id, "user@example.com")
+        self.assertEqual(response.pending_user_input, "Which project?")
+
     async def test_project_preflight_uses_mcp_inventory_before_model_work(self):
         task = service.TaskState(task_id="preflight", session_id="session", run_id="run",
                                  message="Build @playplatform under /opt/wrong")

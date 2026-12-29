@@ -150,13 +150,12 @@ async def verify_user(email: str, password: str) -> Optional[Dict[str, Any]]:
 async def get_user_from_token(token: str) -> Optional[Dict[str, Any]]:
     """Decode and validate a JWT token."""
     import jwt
+    from jwt.exceptions import ExpiredSignatureError, InvalidTokenError
     
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         return payload
-    except jwt.ExpiredError:
-        return None
-    except jwt.InvalidTokenError:
+    except (ExpiredSignatureError, InvalidTokenError):
         return None
 
 
@@ -265,14 +264,36 @@ async def create_access_token(data: Dict[str, Any], expires_minutes: Optional[in
 
 @app.get("/api/users/me")
 async def get_current_user(token: str = Depends(oauth2_scheme)):
-    """Get current user information from token."""
+    """Get an authorized user's information from the JWT and User database."""
     payload = await get_user_from_token(token)
     if payload is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid authentication credentials",
         )
-    return {"email": payload.get("sub"), "id": payload.get("id")}
+    email = payload.get("sub")
+    if not isinstance(email, str) or not email:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication credentials",
+        )
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        user = await conn.fetchrow(
+            'SELECT id, email, "isAuthorized" FROM "User" WHERE email = $1',
+            email,
+        )
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication credentials",
+        )
+    if not user["isAuthorized"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User is not authorized",
+        )
+    return {"email": user["email"], "id": str(user["id"])}
 
 
 @app.post("/api/token", response_model=Token)

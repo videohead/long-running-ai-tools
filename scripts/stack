@@ -23,10 +23,18 @@ task_platform() {
     "$@"
 }
 agent_api_edge() {
-  docker compose \
-    -p agent-api-edge \
-    -f /opt/core-services/agent-api-edge/docker-compose.yml \
-    "$@"
+  if [ -f /opt/core-services/agent-api-edge/.env ]; then
+    docker compose \
+      -p agent-api-edge \
+      --env-file /opt/core-services/agent-api-edge/.env \
+      -f /opt/core-services/agent-api-edge/docker-compose.yml \
+      "$@"
+  else
+    docker compose \
+      -p agent-api-edge \
+      -f /opt/core-services/agent-api-edge/docker-compose.yml \
+      "$@"
+  fi
 }
 
 start_stack() {
@@ -190,6 +198,7 @@ purge_project_memory() {
 # volumes (MCP secrets, embedding-model cache, Postgres data) are preserved.
 down_stack() {
   failed=0
+  agent_api_edge down --remove-orphans || failed=1
   chatbot down --remove-orphans || failed=1
   agent_framework down --remove-orphans || failed=1
   browser_mcp down --remove-orphans || failed=1
@@ -218,6 +227,8 @@ build_stack() {
   browser_mcp build --pull || failed=1
   echo "Building ubuntu-mcp..."
   ubuntu_mcp build --pull || failed=1
+  echo "Building agent-api-edge..."
+  agent_api_edge build --pull agent-api-edge || failed=1
   if [ "$failed" -ne 0 ]; then
     echo "One or more builds failed." >&2
     return 1

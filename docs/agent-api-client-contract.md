@@ -1,7 +1,7 @@
 # Agent API client contract (draft v0.1)
 
-**Status:** draft, informed by client research on 2026-12-13. Nothing in this
-contract is deployed yet. It defines how external chat-capable clients
+**Status:** implemented for the task API and OpenAI-compatible facade. It
+defines how external chat-capable clients
 (songbrain, audiobrain, videobrain via controlbrain, VSCode, later
 WorldGraphStudio) consume Agent Framework capabilities over plain HTTP.
 
@@ -29,14 +29,16 @@ Non-goals:
 
 ## 2. Transport and identity
 
-- Base URL: the Agent API edge (loopback in production; Traefik route later if
-  public access is decided). All requests and responses are JSON except the
-  progress stream (SSE).
-- Identity: the existing chatbot auth service (`auth-fastapi`, :8002). Clients
-  obtain a JWT via `POST /api/login` and send it as
-  `Authorization: Bearer <token>`. Plain user logins; no per-client service
-  accounts (the user base is small). Tokens expire in 30 minutes by default,
-  so every client must handle 401 by re-authenticating or prompting the user.
+- Base URL: `https://videohead.duckdns.org/agent-api-edge/v1` for remote
+  clients. The service remains bound to loopback `127.0.0.1:8030`; Traefik
+  provides TLS and strips `/agent-api-edge`. All requests and responses are
+  JSON except streaming responses (SSE).
+- Identity: static `AGENT_API_KEYS` values or the existing chatbot auth
+  service (`auth-fastapi`, :8002). JWT clients obtain a token via
+  `POST /api/login`. The edge rechecks the current user authorization row for
+  every JWT, so revoked or deleted users are denied immediately. Tokens expire
+  in 30 minutes by default, so every JWT client must handle 401/403 by
+  re-authenticating or prompting the user.
 - Every request carries a `caller` field (e.g. `songbrain`, `audiobrain`,
   `vscode`) used only for correlation logging and future rate limiting.
 
@@ -47,6 +49,8 @@ operations; the edge may map them to existing MAF routes or thin wrappers.
 
 | Operation | MAF route today | Purpose |
 | --- | --- | --- |
+| OpenAI compatibility | `POST /v1/chat/completions` | Native model inference or a durable task via `core-services-agent` |
+| Model discovery | `GET /v1/models` | Advertise LiteLLM models plus `core-services-agent` |
 | Submit task | `POST /tasks` (202) | Admit a durable task for a session |
 | Session state | `GET /tasks/session/{session_id}` | Poll task status, result, pending input |
 | Progress stream | `GET /runs/{session_id}/progress` (SSE) | Best-effort live progress |
@@ -57,6 +61,15 @@ operations; the edge may map them to existing MAF routes or thin wrappers.
 Session identity: the client owns `session_id` (one per chat/conversation).
 Same-session continuation is how a client keeps conversational context across
 task submissions.
+
+The OpenAI adapter forwards requests for real LiteLLM model IDs unchanged apart
+from internal identity attribution, allowing Open WebUI and Copilot BYOK to
+retain their own tool loops. `core-services-agent` instead maps `messages` to a
+bounded current request with nearby client history, derives or accepts a stable
+session ID, and polls the durable task to a terminal state. Streaming requests
+receive SSE framing; the final assistant content contains the task's
+evidence-backed report. Static and JWT credentials are both enforced by the
+same task-ownership check, including poll, resume, cancel, and progress calls.
 
 ## 4. Request shape
 
@@ -142,6 +155,14 @@ server-side. Deep, project-aware work (multi-step implementation, research,
 file/Docker/host effects, LangGraph workflows) delegates to the Agent API.
 Clients decide the split; the contract only guarantees that delegated work
 carries `project_tag` and bounded `local_context`.
+
+For GitHub Copilot BYOK, configure the installed **OpenAI Compatible** model
+provider with the edge's `/v1/chat/completions` URL, an
+`Authorization: Bearer` value from its secure `apiKey` field, and a real model ID
+from `GET /v1/models`. This preserves Copilot's native tool loop. Selecting the
+virtual `core-services-agent` model instead delegates the request to the
+server-side durable Agent Framework harness. The full JSON entry is maintained
+in [`../agent-api-edge/README.md`](../agent-api-edge/README.md).
 
 ## 8. Client sequencing
 

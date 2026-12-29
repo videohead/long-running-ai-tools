@@ -9,11 +9,30 @@ services:
     # Framework over loopback. Do not publish this port without independent
     # auth review (see docs/new-architecture.md "External callers decision").
     network_mode: host
+    command:
+      - python
+      - -m
+      - uvicorn
+      - main:app
+      - --host
+      - "${AGENT_API_EDGE_HOST:-127.0.0.1}"
+      - --port
+      - "8030"
     environment:
       AF_BASE_URL: "http://127.0.0.1:8000"
       AUTH_BASE_URL: "http://127.0.0.1:8002"
+      LITELLM_BASE_URL: "http://127.0.0.1:4200/v1"
+      LITELLM_API_KEY_FILE: "/run/secrets/litellm-client-key"
       AGENT_API_EDGE_PORT: "8030"
+      AGENT_API_KEYS: "${AGENT_API_KEYS:-}"
+      AGENT_API_MODEL_ID: "${AGENT_API_MODEL_ID:-core-services-agent}"
+      AGENT_API_CORS_ORIGINS: "${AGENT_API_CORS_ORIGINS:-}"
+      AGENT_API_COMPLETION_TIMEOUT_SECONDS: "${AGENT_API_COMPLETION_TIMEOUT_SECONDS:-1800}"
     restart: unless-stopped
+    volumes:
+      - /etc/chatbot/secrets/litellm-client.key:/run/secrets/litellm-client-key:ro
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8030/health', timeout=3)"]
       interval: 30s

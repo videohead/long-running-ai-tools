@@ -1841,6 +1841,7 @@ class TaskStatusResponse(BaseModel):
     """Response for polling task status."""
     task_id: str
     session_id: str
+    subject_id: str
     status: str
     progress_pct: int
     current_step: int
@@ -1865,6 +1866,7 @@ class TaskStatusResponse(BaseModel):
     working_context: dict[str, Any]
     memory_events: list[dict[str, Any]]
     project_profiles: list[dict[str, Any]]
+    pending_user_input: str | None
     active: bool
 
 
@@ -2533,6 +2535,7 @@ async def get_task_status(task_id: str) -> TaskStatusResponse:
     return TaskStatusResponse(
         task_id=task_state.task_id,
         session_id=task_state.session_id,
+        subject_id=task_state.subject_id,
         status=task_state.status,
         progress_pct=task_state.progress_pct,
         current_step=task_state.current_step,
@@ -2557,6 +2560,7 @@ async def get_task_status(task_id: str) -> TaskStatusResponse:
         working_context=task_state.working_context,
         memory_events=task_state.memory_events,
         project_profiles=task_state.project_profiles,
+        pending_user_input=task_state.pending_user_input,
         active=active,
     )
 
@@ -2576,6 +2580,8 @@ async def get_task_by_session(session_id: str) -> dict[str, Any]:
     return {
         "task_id": task_state.task_id,
         "session_id": task_state.session_id,
+        "subject_id": task_state.subject_id,
+        "chat_id": task_state.chat_id,
         "status": task_state.status,
         "progress_pct": task_state.progress_pct,
         "current_step": task_state.current_step,
@@ -2598,6 +2604,7 @@ async def get_task_by_session(session_id: str) -> dict[str, Any]:
         "tokens_used": task_state.tokens_used,
         "tokens_budget": task_state.tokens_budget,
         "user_interventions": task_state.user_interventions,
+        "pending_user_input": task_state.pending_user_input,
         "active": active,
     }
 

@@ -439,6 +439,7 @@ Traefik routes `videohead.duckdns.org` to services via
 | `/` (root) | chatbot | `127.0.0.1:3000` |
 | `/agent-framework` | agent-framework | `127.0.0.1:8000` |
 | `/agent-framework-mcp` | agent-framework-mcp | `127.0.0.1:8642` |
+| `/agent-api-edge` | agent-api-edge | `127.0.0.1:8030` |
 | `/litellm` | litellm | `127.0.0.1:4200` |
 
 There is **no route** for `ubuntu-mcp-server` in the
