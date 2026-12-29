@@ -82,6 +82,20 @@ than being reported as successful completion. The progress registry is still
 process-local: restarting the web service loses active subscriptions, but
 already persisted reports remain in chat history.
 
+Chat history shows the latest recorded task outcome beside each thread title:
+blue for running, green for verified, amber for partial verification or input
+needed, red for a failed task or report-delivery failure, and gray for cancelled
+or unknown outcomes. Icons and tooltips distinguish these states without relying
+on color. History refreshes every ten seconds while visible. Live registrations
+take precedence over saved outcomes; completion of report delivery alone is not
+verified task success. Saved task-status parts use the existing message JSON
+column and are removed from model-facing context. Older durable report wrappers
+and delegation tool outputs are recognized where available. Threads without
+recorded task evidence have no indicator; absence of an indicator is not success.
+Active status and delivery failures held only in the process registry do not
+survive a web-process restart. Opening a thread shows its existing task report;
+this is a latest-outcome indicator, not a complete run audit log.
+
 Agent Framework and Task Platform failures render as operational prose, not
 fenced code or raw tracebacks. Structured `task_platform_failure` metadata is
 reduced to the failing stage/code, specific cause, whether any host work may

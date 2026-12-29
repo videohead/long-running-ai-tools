@@ -11,6 +11,7 @@ import {
   inArray,
   lt,
   type SQL,
+  sql,
 } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
@@ -31,6 +32,24 @@ import {
   vote,
 } from "./schema";
 import { generateHashedPassword } from "./utils";
+import { taskStatusFromParts } from "../task-status";
+
+export async function getChatTaskStatuses(chatIds: string[]) {
+  if (!chatIds.length) return new Map();
+  const rows = await db.selectDistinctOn([message.chatId], {
+    chatId: message.chatId,
+    parts: message.parts,
+  }).from(message).where(and(
+    inArray(message.chatId, chatIds),
+    eq(message.role, "assistant"),
+    sql`exists (
+      select 1 from jsonb_array_elements(${message.parts}::jsonb) part
+      where part->>'type' in ('data-task-status', 'tool-delegateToAgentFramework')
+      or (part->>'type' = 'text' and part->>'text' like 'The durable task %')
+    )`
+  )).orderBy(message.chatId, desc(message.createdAt), desc(message.id));
+  return new Map(rows.map((row) => [row.chatId, taskStatusFromParts(row.parts)]));
+}
 
 const client = postgres(process.env.POSTGRES_URL ?? "");
 const db = drizzle(client);

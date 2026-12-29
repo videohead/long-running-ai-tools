@@ -1,4 +1,5 @@
 import type { ChatMessage } from "./types";
+import { taskStatusFromParts } from "./task-status";
 
 const ATTRIBUTION_PART = "data-model-attribution";
 
@@ -6,12 +7,16 @@ const ATTRIBUTION_PART = "data-model-attribution";
 export function persistMessageParts(
   message: ChatMessage
 ): ChatMessage["parts"] {
+  const taskStatus = message.role === "assistant" ? taskStatusFromParts(message.parts) : null;
+  const parts: ChatMessage["parts"] = taskStatus
+    ? [...message.parts.filter((part) => part.type !== "data-task-status"), { type: "data-task-status", data: { status: taskStatus } }]
+    : message.parts;
   if (message.role !== "assistant" || !message.metadata?.model) {
-    return message.parts;
+    return parts;
   }
 
   return [
-    ...message.parts.filter((part) => part.type !== ATTRIBUTION_PART),
+    ...parts.filter((part) => part.type !== ATTRIBUTION_PART),
     {
       data: {
         model: message.metadata.model,
@@ -38,6 +43,6 @@ export function restoreMessageParts(parts: unknown) {
             typeof data?.modelName === "string" ? data.modelName : model,
         }
       : {},
-    parts: stored.filter((part) => part?.type !== ATTRIBUTION_PART),
+    parts: stored.filter((part) => part?.type !== ATTRIBUTION_PART && part?.type !== "data-task-status"),
   };
 }

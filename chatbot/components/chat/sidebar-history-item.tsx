@@ -1,5 +1,8 @@
 import Link from "next/link";
 import { memo, useCallback } from "react";
+import { CircleCheck, CircleHelp, CircleX, Clock3, MessageCircleWarning, OctagonAlert, PauseCircle, TriangleAlert } from "lucide-react";
+import { TASK_STATUS_LABELS, type TaskStatus } from "@/lib/task-status";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { useChatVisibility } from "@/hooks/use-chat-visibility";
 import type { Chat } from "@/lib/db/schema";
 import {
@@ -26,13 +29,24 @@ import {
   TrashIcon,
 } from "./icons";
 
+const taskIndicators = {
+  running: { icon: Clock3, color: "text-sky-600 dark:text-sky-400" },
+  verified: { icon: CircleCheck, color: "text-emerald-600 dark:text-emerald-400" },
+  partial: { icon: TriangleAlert, color: "text-amber-600 dark:text-amber-400" },
+  failed: { icon: CircleX, color: "text-red-600 dark:text-red-400" },
+  cancelled: { icon: PauseCircle, color: "text-muted-foreground" },
+  attention: { icon: MessageCircleWarning, color: "text-amber-600 dark:text-amber-400" },
+  unknown: { icon: CircleHelp, color: "text-muted-foreground" },
+  delivery_failed: { icon: OctagonAlert, color: "text-red-600 dark:text-red-400" },
+};
+
 const PureChatItem = ({
   chat,
   isActive,
   onDelete,
   setOpenMobile,
 }: {
-  chat: Chat;
+  chat: Chat & { taskStatus?: TaskStatus | null };
   isActive: boolean;
   onDelete: (chatId: string) => void;
   setOpenMobile: (open: boolean) => void;
@@ -57,6 +71,9 @@ const PureChatItem = ({
     onDelete(chat.id);
   }, [chat.id, onDelete]);
 
+  const indicator = chat.taskStatus ? taskIndicators[chat.taskStatus] : null;
+  const StatusIcon = indicator?.icon;
+
   return (
     <SidebarMenuItem>
       <SidebarMenuButton
@@ -65,7 +82,23 @@ const PureChatItem = ({
         isActive={isActive}
       >
         <Link href={`/chat/${chat.id}`} onClick={closeMobile}>
-          <span className="truncate">{chat.title}</span>
+          {indicator && StatusIcon && chat.taskStatus ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span
+                  aria-label={TASK_STATUS_LABELS[chat.taskStatus]}
+                  className={`flex size-4 shrink-0 items-center justify-center ${indicator.color}`}
+                  data-testid="thread-task-status"
+                  data-task-status={chat.taskStatus}
+                  role="img"
+                >
+                  <StatusIcon aria-hidden="true" size={14} />
+                </span>
+              </TooltipTrigger>
+              <TooltipContent side="right">{TASK_STATUS_LABELS[chat.taskStatus]}</TooltipContent>
+            </Tooltip>
+          ) : null}
+          <span className="min-w-0 flex-1 truncate">{chat.title}</span>
         </Link>
       </SidebarMenuButton>
 
@@ -124,9 +157,4 @@ const PureChatItem = ({
   );
 };
 
-export const ChatItem = memo(PureChatItem, (prevProps, nextProps) => {
-  if (prevProps.isActive !== nextProps.isActive) {
-    return false;
-  }
-  return true;
-});
+export const ChatItem = memo(PureChatItem);

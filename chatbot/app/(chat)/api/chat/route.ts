@@ -58,6 +58,7 @@ import {
 import type { DBMessage } from "@/lib/db/schema";
 import { ChatbotError } from "@/lib/errors";
 import { logger } from "@/lib/logger";
+import { taskStatusPart } from "@/lib/task-status";
 import { persistMessageParts } from "@/lib/message-attribution";
 import { checkIpRateLimit } from "@/lib/ratelimit";
 import type { ChatMessage, WaitingStatusData } from "@/lib/types";
@@ -621,7 +622,7 @@ export async function POST(request: Request) {
                   chatId: id,
                   createdAt: new Date(),
                   id: generateUUID(),
-                  parts: [{ text, type: "text" }],
+                  parts: [{ text, type: "text" }, taskStatusPart(text)],
                   role: "assistant",
                 }],
               });

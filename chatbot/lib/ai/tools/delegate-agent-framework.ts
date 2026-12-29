@@ -5,6 +5,7 @@ import { context, propagation } from "@opentelemetry/api";
 import { classifyUpstreamErrorMessage } from "@/lib/ai/classify-upstream-error";
 import { logger } from "@/lib/logger";
 import type { ChatMessage } from "@/lib/types";
+import { taskStatusFromReport, type TaskStatus } from "@/lib/task-status";
 
 import { AGENT_FRAMEWORK_URL } from "@/lib/ai/harness-url";
 
@@ -410,6 +411,7 @@ async function watchBusySession(
  * "platform task registered but pre-first-poll".
  */
 export type DurableTaskSnapshot = {
+  taskStatus?: TaskStatus;
   delegationId?: string;
   elapsedS?: number;
   history?: string[];
@@ -501,6 +503,7 @@ export function registerDurableTask(
       entry.snapshot = {
         ...entry.snapshot,
         status: "completed",
+        taskStatus: taskStatusFromReport(text),
         terminal: true,
         message: "Task report is ready.",
       };
@@ -509,6 +512,7 @@ export function registerDurableTask(
       entry.snapshot = {
         ...entry.snapshot,
         status: "failed",
+        taskStatus: "delivery_failed",
         terminal: true,
         message: "Task report delivery failed. Check the existing task before retrying work.",
       };
@@ -526,6 +530,7 @@ export function registerDurableTask(
     message:
       "Durable task registered -- this card stays live across refreshes; the chat reply follows when the task finishes.",
     status: "submitted",
+    taskStatus: "running",
   };
   onSnapshot(entry.snapshot);
   return true;
@@ -918,6 +923,10 @@ export async function callAgentFrameworkPlatformTask(
     // happening and roughly how much longer to expect.
     if (state.status === "awaiting_confirmation") {
       return state.response || "Please clarify the task scope before execution can begin.";
+    }
+    const registryEntry = durableTaskRegistry.get(sessionId);
+    if (registryEntry) {
+      registryEntry.snapshot.taskStatus = state.status === "paused" ? "attention" : "running";
     }
     const steps = state.step_status?.steps ?? [];
     const stepLines = steps.length

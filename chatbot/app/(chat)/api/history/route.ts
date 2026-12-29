@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { auth } from "@/app/(auth)/auth";
-import { deleteAllChatsByUserId, getChatsByUserId } from "@/lib/db/queries";
+import { deleteAllChatsByUserId, getChatsByUserId, getChatTaskStatuses } from "@/lib/db/queries";
+import { getDurableTaskSnapshot } from "@/lib/ai/tools/delegate-agent-framework";
 import { ChatbotError } from "@/lib/errors";
 
 export async function GET(request: NextRequest) {
@@ -33,7 +34,14 @@ export async function GET(request: NextRequest) {
     startingAfter,
   });
 
-  return Response.json(chats);
+  const statuses = await getChatTaskStatuses(chats.chats.map((chat) => chat.id));
+  return Response.json({
+    ...chats,
+    chats: chats.chats.map((chat) => ({
+      ...chat,
+      taskStatus: getDurableTaskSnapshot(chat.id)?.taskStatus ?? statuses.get(chat.id) ?? null,
+    })),
+  });
 }
 
 export async function DELETE() {

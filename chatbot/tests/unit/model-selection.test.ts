@@ -18,8 +18,8 @@ test("both chat delegation paths forward the selected model", () => {
 
 test("durable reports use database-compatible message UUIDs", () => {
   const route = readFileSync("app/(chat)/api/chat/route.ts", "utf8");
-  assert.match(route, /id: generateUUID\(\),\s*parts: \[\{ text, type: "text" \}\]/);
-  assert.doesNotMatch(route, /id: generateId\(\),\s*parts: \[\{ text, type: "text" \}\]/);
+  assert.match(route, /id: generateUUID\(\),\s*parts: \[\{ text, type: "text" \}, taskStatusPart\(text\)\]/);
+  assert.doesNotMatch(route, /id: generateId\(\),\s*parts: \[\{ text, type: "text" \}/);
 });
 
 test("model switches require an explicit picker selection and retry", () => {

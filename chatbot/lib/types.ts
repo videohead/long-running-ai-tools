@@ -7,6 +7,7 @@ import type { getWeather } from "./ai/tools/get-weather";
 import type { requestSuggestions } from "./ai/tools/request-suggestions";
 import type { updateDocument } from "./ai/tools/update-document";
 import type { Suggestion } from "./db/schema";
+import type { TaskStatus } from "./task-status";
 
 export const messageMetadataSchema = z.object({
   createdAt: z.string(),
@@ -76,6 +77,7 @@ export type WaitingStatusData = {
 };
 
 export type CustomUIDataTypes = {
+  "task-status": { status: TaskStatus };
   "model-attribution": { model: string; modelName: string };
   textDelta: string;
   imageDelta: string;

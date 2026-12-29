@@ -755,6 +755,7 @@ test("durable completion waits for persistence before becoming terminal", async 
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(getDurableTaskSnapshot("save-order")?.status, "completed");
   assert.equal(getDurableTaskSnapshot("save-order")?.terminal, true);
+  assert.equal(getDurableTaskSnapshot("save-order")?.taskStatus, "unknown");
   assert.equal(registerDurableTask("save-order", "next-call", Promise.resolve("next"), () => {}), true);
 });
 
@@ -764,6 +765,7 @@ test("durable persistence failure remains visible without claiming delivery", as
   });
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(getDurableTaskSnapshot("save-failure")?.status, "failed");
+  assert.equal(getDurableTaskSnapshot("save-failure")?.taskStatus, "delivery_failed");
   assert.match(getDurableTaskSnapshot("save-failure")?.message ?? "", /delivery failed/);
 });
 

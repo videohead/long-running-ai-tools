@@ -24,10 +24,13 @@ import {
   SidebarMenu,
   useSidebar,
 } from "@/components/ui/sidebar";
-import type { Chat } from "@/lib/db/schema";
+import type { Chat as StoredChat } from "@/lib/db/schema";
+import type { TaskStatus } from "@/lib/task-status";
 import { fetcher } from "@/lib/utils";
 import { LoaderIcon } from "./icons";
 import { ChatItem } from "./sidebar-history-item";
+
+type Chat = StoredChat & { taskStatus?: TaskStatus | null };
 
 type GroupedChats = {
   today: Chat[];
@@ -112,7 +115,7 @@ export function SidebarHistory({ user }: { user: User | undefined }) {
   } = useSWRInfinite<ChatHistory>(
     user ? getChatHistoryPaginationKey : () => null,
     fetcher,
-    { fallbackData: [], revalidateOnFocus: false }
+    { fallbackData: [], revalidateOnFocus: true, refreshInterval: 10000 }
   );
 
   const router = useRouter();
