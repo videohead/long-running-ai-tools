@@ -247,7 +247,7 @@ class HarnessCompletionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resolution.unresolved, [])
 
             prompt = profiles.profiles_to_prompt([profile.to_dict() for profile in resolution.profiles])
-            self.assertIn("Project tags refer to /opt/dev-projects", prompt)
+            self.assertIn("Project tags resolve to registered roots", prompt)
             self.assertIn("do not search all of /opt", prompt)
             self.assertIn("Root as working_dir", prompt)
 
