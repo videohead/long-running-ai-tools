@@ -187,6 +187,41 @@ class HttpBridgeTests(unittest.TestCase):
             ):
                 mcp_bridge._validated_harness_status(status)
 
+    def test_unknown_harness_status_is_visible_in_mcp_content(self):
+        upstream = httpx.Response(
+            200,
+            json={
+                "session_id": "session-1",
+                "model": "chosen-model",
+                "status": "routing",
+                "response": "Intake is still running.",
+            },
+            request=httpx.Request("POST", "http://upstream/chat"),
+        )
+        context, _ = async_client(upstream)
+        with patch.object(mcp_bridge.httpx, "AsyncClient", return_value=context):
+            response = self.client.post(
+                "/mcp",
+                headers=HEADERS,
+                json=rpc_request(
+                    "tools/call",
+                    3,
+                    {
+                        "name": "agent_chat",
+                        "arguments": {"message": "Continue"},
+                    },
+                ),
+            )
+
+        self.assertEqual(response.status_code, 200)
+        result = rpc_result(response)["result"]
+        payload = json.loads(result["content"][0]["text"])
+        self.assertTrue(payload["error"])
+        self.assertEqual(payload["error_type"], "InvalidHarnessStatus")
+        self.assertEqual(payload["received_status"], "routing")
+        self.assertIn("Intake is still running.", payload["response"])
+        self.assertFalse(result["isError"])
+
     def test_untrusted_origin_and_host_are_rejected(self):
         request = rpc_request("tools/list", 1)
         response = self.client.post(

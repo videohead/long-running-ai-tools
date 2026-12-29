@@ -342,7 +342,7 @@ test("a cancelled durable task settles as cancelled, not failed", async () => {
 // present; every inner field needs its own `.default()`. Without that,
 // platformTaskSchema.parse() throws on literally every platform-task
 // delegation, surfacing as a generic "harness is down" schema error.
-test("parses a platform response whose step_status is an empty object", async () => {
+test("parses an asynchronous routing response with an empty step_status", async () => {
   process.env.CHATBOT_PLATFORM_POLL_INTERVAL_MS = "0";
   const fetch = mock.method(
     globalThis,
@@ -354,14 +354,14 @@ test("parses a platform response whose step_status is an empty object", async ()
           Response.json({
             correlation_id: "platform-run",
             eta_seconds: null,
-            gateway_status: "queued",
+            gateway_status: "routing",
             history: [],
-            plan: [{ step: 1, title: "Normalize", detail: "Normalize", tools: [] }],
-            platform_task_id: "platform-task",
+            plan: [],
+            platform_task_id: "routing:platform-run",
             progress_pct: 0,
             response: "",
             session_id: "platform-session",
-            status: "admitted",
+            status: "routing",
             step_status: {},
             verdict: null,
             verdict_summary: null,

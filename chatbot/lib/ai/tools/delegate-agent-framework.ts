@@ -145,6 +145,7 @@ const platformTaskSchema = z.object({
   platform_task_id: z.string(),
   correlation_id: z.string(),
   status: z.enum([
+    "routing",
     "admitted",
     "executing",
     "paused",
