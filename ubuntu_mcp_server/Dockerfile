@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     procps \
     docker-cli \
     git \
+    ripgrep \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --create-home --shell /usr/sbin/nologin mcp

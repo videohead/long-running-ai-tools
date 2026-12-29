@@ -28,6 +28,24 @@ def _url(path: str) -> str:
     return f"{AF_BASE.rstrip('/')}{path}"
 
 
+def _validated_harness_status(value: object) -> str:
+    """Validate the harness response `status` field.
+
+    The Agent Framework chat contract uses its pipeline/task statuses rather
+    than a generic success/error pair. Accept case/whitespace variants and
+    normalize them so stale or malformed upstream responses remain explicit.
+    """
+    status = "" if value is None else str(value)
+    status = status.strip().lower()
+    if status not in {"completed", "incomplete", "failed"}:
+        raise ValueError(
+            "Invalid harness response.status; expected one of "
+            "{'completed','incomplete','failed'} (case-insensitive). "
+            f"Got: {value!r}"
+        )
+    return status
+
+
 @mcp.tool()
 async def agent_chat(message: str, session_id: str = "", model: str = "") -> str:
     """Send a message to the agent-framework harness.
@@ -55,7 +73,7 @@ async def agent_chat(message: str, session_id: str = "", model: str = "") -> str
 
     sid = data.get("session_id", "")
     used_model = data.get("model", "unknown")
-    status = data.get("status", "unknown")
+    status = _validated_harness_status(data.get("status"))
     text = data.get("response", "")
     return f"[session: {sid} | model: {used_model} | status: {status}]\n\n{text}"
 

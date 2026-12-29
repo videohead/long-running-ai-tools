@@ -48,6 +48,11 @@ class PolicyConfigTests(unittest.TestCase):
         self.assertIn("Run one command per tool call", payload["message"])
         self.assertIn("working_dir", payload["suggestion"])
 
+    def test_secure_policy_allows_ripgrep(self):
+        policy = create_secure_policy()
+
+        self.assertIn("rg", policy.allowed_commands)
+
     def test_nonzero_command_exit_is_structured_error_data(self):
         server = create_ubuntu_mcp_server(create_secure_policy())
 

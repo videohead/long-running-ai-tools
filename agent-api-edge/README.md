@@ -163,6 +163,32 @@ retaining Copilot's own tools, add another model with
 limits such as 32768/8192, `toolCalling: false`, and `vision: false`. The native
 model entry above is the recommended default for Copilot agent mode.
 
+## Timeout diagnosis
+
+Real model IDs are proxied directly to LiteLLM; they do not enter Agent
+Framework and do not acquire a durable Agent Framework session. Only the
+virtual `core-services-agent` ID takes the durable task path.
+
+The LiteLLM VS Code extension applies
+`litellm-vscode-chat.chat.timeout` (300000 ms by default) to its request. A
+timeout with that exact message is therefore client-side cancellation of a
+native-model request, not evidence that Agent Framework held the session open.
+Check the edge log for `native model request` versus `task submitted`:
+
+```text
+native model request caller=... model=... auth_source=...
+task submitted caller=... session=... auth_source=...
+```
+
+Before raising `chat.timeout`, probe the same model directly through LiteLLM or
+through the edge. If it produces no response headers in 120-300 seconds there,
+the deployment backend is stalled and increasing the VS Code timeout only keeps
+the failing request alive. Select another advertised model (for example
+`local/spark-qwen4-35b-a3b-basalt`) or repair the LiteLLM deployment route.
+For healthy models with intentionally slow generation, raising the extension
+timeout is appropriate; the edge's completion timeout must be at least as
+large.
+
 Recommended credential choices:
 
 | Harness | Authentication |

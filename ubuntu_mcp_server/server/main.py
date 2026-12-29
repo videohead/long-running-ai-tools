@@ -1624,6 +1624,7 @@ def create_secure_policy() -> SecurityPolicy:
             "ls", "cat", "echo", "pwd", "whoami", "date", "uname",
             "grep", "head", "tail", "wc", "sort", "uniq", "cut",
             "find", "which", "file", "stat", "du", "df",
+            "rg",
             "apt",  # For package search/list
             # Container management via the docker CLI against the bind-mounted
             # host socket. Mutations are additionally gated by

@@ -5,7 +5,7 @@
     "allowed_commands": [
       "ls", "cat", "echo", "pwd", "whoami", "date", "uname",
       "grep", "head", "tail", "wc", "sort", "uniq", "cut",
-      "find", "which", "file", "stat", "du", "df", "apt", "docker",
+      "find", "which", "file", "stat", "du", "df", "rg", "apt", "docker",
       "git", "python3", "python", "pytest", "node", "npm", "npx",
       "pnpm", "yarn", "make", "go", "cargo",
       "sed", "awk", "tr", "xargs", "diff", "cp", "mv", "touch", "basename",

@@ -102,6 +102,12 @@ TLS-terminated endpoint at
 remains local-only. Use the exact Copilot provider JSON in
 [`agent-api-edge/README.md`](agent-api-edge/README.md).
 
+Native model IDs are transparent LiteLLM requests and never enter Agent
+Framework. A `litellm-vscode-chat.chat.timeout` error on a native model is not
+a held Agent Framework session; compare the model directly against LiteLLM
+before increasing the client timeout. Only `core-services-agent` creates a
+durable task and waits for task state.
+
 ## Lifecycle
 
 ```bash

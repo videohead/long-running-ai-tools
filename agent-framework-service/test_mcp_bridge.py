@@ -173,6 +173,20 @@ class HttpBridgeTests(unittest.TestCase):
             json={"message": "Continue", "session_id": "session-1", "model": "chosen-model"},
         )
 
+    def test_harness_status_contract_matches_chat_response(self):
+        for status in ("completed", "incomplete", "failed"):
+            with self.subTest(status=status):
+                self.assertEqual(
+                    mcp_bridge._validated_harness_status(f"  {status.upper()}  "),
+                    status,
+                )
+
+        for status in (None, "", "success", "error", "unknown"):
+            with self.subTest(status=status), self.assertRaisesRegex(
+                ValueError, "Invalid harness response.status"
+            ):
+                mcp_bridge._validated_harness_status(status)
+
     def test_untrusted_origin_and_host_are_rejected(self):
         request = rpc_request("tools/list", 1)
         response = self.client.post(
