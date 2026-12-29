@@ -25,8 +25,9 @@ Read:
 - Keep the chat UUID as the Agent Framework session identity. Keep the selected
   model scoped to that chat and forward it with platform and direct task
   submissions.
-- A turn may have one shared Agent Framework execution. Do not create a second
-  delegation to work around a busy, partial, failed, or timed-out session.
+- A turn may have only one active Agent Framework execution. Identical
+  delegations reuse their result; distinct requests are serialized in the
+  same session rather than returning the first request's settled result.
 - Configured platform operators use `/platform/tasks` through Task
   Gateway/Hatchet. Other authenticated users use the direct Agent Framework
   `/tasks` path.

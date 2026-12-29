@@ -1221,14 +1221,17 @@ export function createAgentFrameworkTool(
   originalRequest?: string,
   subjectId?: string,
 ) {
-  let execution: Promise<string> | undefined;
+  const executions = new Map<string, Promise<string>>();
+  let executionTail: Promise<void> = Promise.resolve();
   return tool({
     description:
       "Delegate host project implementation, complex model-broker, MCP, stack-diagnostics, research, or multiagent work to the Microsoft Agent Framework harness. It can read, edit, browse the web, and validate host projects. Supports long-running multi-step tasks with checkpointing and user intervention. Use direct tools for simple single operations.",
     execute: ({ request }, { toolCallId }) => {
-      if (execution) {
+      const requestKey = request.trim();
+      const existing = executions.get(requestKey);
+      if (existing) {
         logger.warn("agent_framework.delegate.duplicate", { sessionId });
-        return execution;
+        return existing;
       }
       const onProgress = progress
         ? (update: AgentFrameworkProgressUpdate) => {
@@ -1276,32 +1279,43 @@ export function createAgentFrameworkTool(
       const delegatedRequest = projectTags.length
         ? `Original user project references: ${projectTags.join(", ")}. These refer to projects under /opt/dev-projects. Resolve them using the registered project profiles and use the canonical root. Do not substitute /opt/<name> or recursively search all of /opt. If a tag is unknown, inspect only /opt/dev-projects or ask for clarification. This project context takes precedence over guessed paths in the delegated request.\n\nDelegated request:\n${request}`
         : request;
-      execution = platform
-        ? callAgentFrameworkPlatformTask(
-            delegatedRequest,
-            sessionId,
-            platform.subjectId,
-            progress?.runId ?? crypto.randomUUID(),
-            modelId,
-            onProgress
-          )
-        : callAgentFrameworkTask(
-          delegatedRequest,
-            sessionId,
-            modelId,
-            progress?.runId ?? "",
-          onProgress,
-          subjectId
-          );
-      // D1/D3: register this delegation in the process-level durable-task
-      // registry keyed by chat id. The registry entry backs
-      // GET /api/tasks/progress, so a refreshed page can re-attach to a
-      // still-running task after the originating /api/chat response is gone
-      // (route budget expiry, navigation, refresh). The entry self-removes
-      // when the promise settles.
-      if (progress) {
-        registerDurableTask(sessionId, toolCallId, execution, () => {});
-      }
+      const delegationNumber = executions.size + 1;
+      const baseRunId = progress?.runId || crypto.randomUUID();
+      const delegationRunId =
+        delegationNumber === 1
+          ? baseRunId
+          : `${baseRunId}-delegation-${delegationNumber}`;
+      const execution = executionTail.then(async () => {
+        const task = platform
+          ? callAgentFrameworkPlatformTask(
+              delegatedRequest,
+              sessionId,
+              platform.subjectId,
+              delegationRunId,
+              modelId,
+              onProgress
+            )
+          : callAgentFrameworkTask(
+              delegatedRequest,
+              sessionId,
+              modelId,
+              delegationRunId,
+              onProgress,
+              subjectId
+            );
+        // D1/D3: register the currently-running delegation in the process
+        // registry. Registration happens at launch time because distinct
+        // requests in one model turn are serialized, not executed in parallel.
+        if (progress) {
+          registerDurableTask(sessionId, toolCallId, task, () => {});
+        }
+        return task;
+      });
+      executions.set(requestKey, execution);
+      executionTail = execution.then(
+        () => undefined,
+        () => undefined
+      );
       return execution;
     },
     inputSchema: z.object({

@@ -131,12 +131,16 @@ for (const [index, body] of [
   });
 }
 
-test("executes only one delegation per turn even for parallel or repeated calls", async () => {
+test("deduplicates identical requests but executes distinct requests serially", async () => {
+  const submittedRunIds: string[] = [];
   const fetch = mock.method(
     globalThis,
     "fetch",
-    (url: string | URL | Request) => {
+    (url: string | URL | Request, init?: RequestInit) => {
       if (String(url).endsWith("/tasks")) {
+        submittedRunIds.push(
+          String(JSON.parse(String(init?.body ?? "{}")).run_id ?? "")
+        );
         return Promise.resolve(
           Response.json({
             task_id: "task-one",
@@ -175,15 +179,21 @@ test("executes only one delegation per turn even for parallel or repeated calls"
       { context: {}, messages: [], toolCallId: "one" }
     );
     const second = tool.execute(
-      { request: "Retry the work with a simpler request" },
+      { request: "Do the work" },
       { context: {}, messages: [], toolCallId: "two" }
     );
     assert.deepEqual(await first, await second);
-    await tool.execute(
-      { request: "Try again" },
+    const third = await tool.execute(
+      { request: "Try a distinct follow-up" },
       { context: {}, messages: [], toolCallId: "three" }
     );
-    assert.equal(fetch.mock.callCount(), 2);
+    assert.equal(third, await tool.execute(
+      { request: "Try a distinct follow-up" },
+      { context: {}, messages: [], toolCallId: "four" }
+    ));
+    assert.equal(fetch.mock.callCount(), 4);
+    assert.equal(submittedRunIds.length, 2);
+    assert.notEqual(submittedRunIds[0], submittedRunIds[1]);
   } finally {
     fetch.mock.restore();
   }
