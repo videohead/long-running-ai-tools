@@ -20,6 +20,7 @@ test("narration and transport failures never imply verified success", () => {
 });
 
 test("history reads structured task state without interpreting ordinary prose", () => {
+  assert.equal(taskStatusFromParts([{ type: "data-durable-reference", data: { runId: "saved-run" } }]), "unknown");
   assert.equal(taskStatusFromParts([{ type: "text", text: "The test failed yesterday but I fixed it" }]), null);
   assert.equal(taskStatusFromParts([{ type: "data-task-status", data: { status: "partial" } }]), "partial");
   assert.equal(taskStatusFromParts([{ type: "tool-delegateToAgentFramework", state: "output-available", output: "The Agent Framework task finished (verdict: PASS)." }]), "verified");

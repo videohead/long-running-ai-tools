@@ -71,10 +71,10 @@ export async function getChatTaskStatuses(chatIds: string[]) {
     parts: message.parts,
   }).from(message).where(and(
     inArray(message.chatId, chatIds),
-    eq(message.role, "assistant"),
+    inArray(message.role, ["assistant", "system"]),
     sql`exists (
       select 1 from jsonb_array_elements(${message.parts}::jsonb) part
-      where part->>'type' in ('data-task-status', 'tool-delegateToAgentFramework')
+      where part->>'type' in ('data-task-status', 'tool-delegateToAgentFramework', 'data-durable-reference')
       or (part->>'type' = 'text' and part->>'text' like 'The durable task %')
     )`
   )).orderBy(message.chatId, desc(message.createdAt), desc(message.id));

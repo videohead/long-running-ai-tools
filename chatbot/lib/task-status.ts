@@ -30,6 +30,7 @@ export function taskStatusPart(report: string) {
 export function taskStatusFromParts(parts: unknown): TaskStatus | null {
   if (!Array.isArray(parts)) return null;
   for (const part of [...parts].reverse()) {
+    if (part?.type === "data-durable-reference") return "unknown";
     if (part?.type === "data-task-status" && isTaskStatus(part.data?.status)) return part.data.status;
     if (part?.type === "tool-delegateToAgentFramework") {
       if (part.state === "output-error") return "unknown";
