@@ -10,6 +10,7 @@ test("strips successful durable transport prose and keeps the report", () => {
   assert.equal(result.isFailure, false);
   assert.equal(result.kind, "markdown");
   assert.equal(result.content, "## Plan\n1. Inspect\n\n## Results\nDone.");
+  assert.equal(result.verdict, "PASS");
 });
 
 test("marks non-passing durable output as failure and keeps report markdown", () => {
@@ -21,8 +22,17 @@ test("marks non-passing durable output as failure and keeps report markdown", ()
   assert.equal(result.kind, "markdown");
   assert.equal(
     result.content,
-    "## Plan\n1. Build\n\n## Verification: FAIL\nBuild failed."
+    "## Plan\n1. Build"
   );
+  assert.equal(result.verdict, "FAIL");
+  assert.equal(result.verification, "## Verification: FAIL\nBuild failed.");
+});
+
+test("verification remains separate from malformed report Markdown", () => {
+  const result = presentAgentFrameworkOutput("The durable task completed without a passing verification (status: partial, verdict: PARTIAL).\n## Results\n[unfinished link](\n\n## Verification: PARTIAL\nTest evidence is missing.");
+  assert.equal(result.verdict, "PARTIAL");
+  assert.match(result.verification ?? "", /Test evidence is missing/);
+  assert.doesNotMatch(result.content, /Test evidence is missing/);
 });
 
 test("extracts task reports from legacy task wrappers", () => {

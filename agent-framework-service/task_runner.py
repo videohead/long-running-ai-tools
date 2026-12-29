@@ -1383,9 +1383,27 @@ class TaskRunner:
         evaluator_input = (
             f"## Plan\n"
             + "\n".join(f"{s.step}. {s.title}: {s.detail}" for s in plan.steps)
+            + "\n\n## Harness-recorded evidence\n"
+            + json.dumps({
+                "model": task.model,
+                "project_scopes": task.project_scopes,
+                "project_profiles": task.project_profiles,
+                "tool_activity": task.tool_activity[-200:],
+                "steps": [{
+                    "step": result.get("step_number"),
+                    "status": result.get("status"),
+                    "error": result.get("error"),
+                    "truncated": result.get("truncated", False),
+                } for result in task.step_results],
+            }, ensure_ascii=False, default=str)
             + f"\n\n## Executor Output\n{step_outputs}\n\n"
             "Verify the executor's output against the plan. Check each step using only "
-            "the plan and output provided; you have no tools."
+            "the plan, harness records and output provided; you have no tools. "
+            "Harness records are independent of executor narration, but project scopes "
+            "are configured roots, not proof of a command's working directory. "
+            "Tool activity is a bounded record, not a complete host audit. "
+            "Do not invent extra acceptance requirements beyond the user's request. "
+            "Missing required evidence or truncated output must not be assumed successful."
         )
         evaluator_input = context_manager.compact_text(
             evaluator_input,

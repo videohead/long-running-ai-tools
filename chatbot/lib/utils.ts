@@ -70,7 +70,7 @@ export function sanitizeText(text: string) {
 }
 
 export function convertToUIMessages(messages: DBMessage[]): ChatMessage[] {
-  return messages.map((message) => {
+  return messages.filter((message) => message.role !== 'system').map((message) => {
     const restored = restoreMessageParts(message.parts);
     return {
       id: message.id,

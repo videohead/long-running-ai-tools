@@ -20,6 +20,8 @@ export type AgentFrameworkPresentation = {
   content: string;
   isFailure: boolean;
   kind: "failure" | "markdown";
+  verdict?: "PASS" | "PARTIAL" | "FAIL";
+  verification?: string;
 };
 
 const PLATFORM_FAILURE_RE = /task_platform_failure=(\{[^\n]+\})/;
@@ -81,6 +83,10 @@ export function presentAgentFrameworkOutput(
   output: string
 ): AgentFrameworkPresentation {
   const text = output.trim();
+  const wrapperVerdict = /^(?:The durable task |The Agent Framework task |Agent Framework run)[^\n]*\bverdict: (PASS|PARTIAL|FAIL)\b/.exec(text)?.[1] as AgentFrameworkPresentation["verdict"];
+  const verificationStart = text.search(/^## Verification:/m);
+  const verification = verificationStart >= 0 ? text.slice(verificationStart).trim() : undefined;
+  const reportText = verificationStart >= 0 ? text.slice(0, verificationStart).trim() : text;
   const platformFailure = platformFailurePresentation(text);
   if (platformFailure) {
     return platformFailure;
@@ -88,34 +94,40 @@ export function presentAgentFrameworkOutput(
   const isFailure = FAILURE_PREFIXES.some((prefix) => text.startsWith(prefix));
 
   for (const marker of REPORT_MARKERS) {
-    const markerIndex = text.indexOf(marker);
+    const markerIndex = reportText.indexOf(marker);
     if (markerIndex >= 0) {
       return {
-        content: text.slice(markerIndex + marker.length).trim(),
+        content: reportText.slice(markerIndex + marker.length).trim(),
         isFailure,
         kind: "markdown",
+        verdict: wrapperVerdict,
+        verification,
       };
     }
   }
 
   if (DURABLE_RESULT_PREFIXES.some((prefix) => text.startsWith(prefix))) {
-    const reportStart = text.indexOf("\n## ");
+    const reportStart = reportText.indexOf("\n## ");
     if (reportStart >= 0) {
       return {
-        content: text.slice(reportStart + 1).trim(),
+        content: reportText.slice(reportStart + 1).trim(),
         isFailure,
         kind: "markdown",
+        verdict: wrapperVerdict,
+        verification,
       };
     }
-    const firstLineEnd = text.indexOf("\n");
+    const firstLineEnd = reportText.indexOf("\n");
     if (firstLineEnd >= 0) {
       return {
-        content: text.slice(firstLineEnd + 1).trim(),
+        content: reportText.slice(firstLineEnd + 1).trim(),
         isFailure,
         kind: "markdown",
+        verdict: wrapperVerdict,
+        verification,
       };
     }
   }
 
-  return { content: text, isFailure, kind: "markdown" };
+  return { content: wrapperVerdict ? reportText : text, isFailure, kind: "markdown", verdict: wrapperVerdict, verification: wrapperVerdict ? verification : undefined };
 }

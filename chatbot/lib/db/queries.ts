@@ -33,6 +33,36 @@ import {
 } from "./schema";
 import { generateHashedPassword } from "./utils";
 import { taskStatusFromParts } from "../task-status";
+import { durableReferenceSchema, durableReportParts, type DurableReference } from "../ai/durable-delivery";
+
+export async function saveDurableReference(chatId: string, reference: DurableReference) {
+  await db.insert(message).values({
+    id: reference.runId, chatId, role: "system", createdAt: new Date(), attachments: [],
+    parts: [{ type: "data-durable-reference", data: reference }],
+  }).onConflictDoNothing({ target: message.id });
+}
+
+export async function getDurableReference(chatId: string) {
+  const rows = await db.select({ parts: message.parts }).from(message).where(and(
+    eq(message.chatId, chatId), eq(message.role, "system"),
+    sql`${message.parts}::jsonb @> '[{"type":"data-durable-reference"}]'::jsonb`
+  )).orderBy(desc(message.createdAt)).limit(1);
+  const parts = rows[0]?.parts as Array<{ type: string; data: unknown }> | undefined;
+  const parsed = durableReferenceSchema.safeParse(parts?.find((part) => part.type === "data-durable-reference")?.data);
+  return parsed.success ? parsed.data : null;
+}
+
+export async function saveDurableReport(chatId: string, reference: DurableReference, text: string, model = reference.model) {
+  await db.insert(message).values({
+    id: reference.reportId, chatId, role: "assistant", createdAt: new Date(), attachments: [],
+    parts: durableReportParts(text, model),
+  }).onConflictDoNothing({ target: message.id });
+}
+
+export async function hasDurableReport(chatId: string, reportId: string) {
+  const rows = await db.select({ id: message.id }).from(message).where(and(eq(message.chatId, chatId), eq(message.id, reportId))).limit(1);
+  return rows.length > 0;
+}
 
 export async function getChatTaskStatuses(chatIds: string[]) {
   if (!chatIds.length) return new Map();

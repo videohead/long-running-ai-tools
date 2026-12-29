@@ -58,7 +58,7 @@ import {
 import type { DBMessage } from "@/lib/db/schema";
 import { ChatbotError } from "@/lib/errors";
 import { logger } from "@/lib/logger";
-import { taskStatusPart } from "@/lib/task-status";
+import { saveDurableReference, saveDurableReport } from "@/lib/db/queries";
 import { persistMessageParts } from "@/lib/message-attribution";
 import { checkIpRateLimit } from "@/lib/ratelimit";
 import type { ChatMessage, WaitingStatusData } from "@/lib/types";
@@ -583,6 +583,8 @@ export async function POST(request: Request) {
           // still read what happened.
           const durableRequest = latestUserText.slice("/durable".length).trim();
           const runIdForTask = crypto.randomUUID();
+          const reference = { runId: runIdForTask, reportId: generateUUID(), model: chatModel };
+          await saveDurableReference(id, reference);
           const execution = callAgentFrameworkPlatformTask(
             durableRequest,
             id,
@@ -616,16 +618,7 @@ export async function POST(request: Request) {
           // one slot per chat.
           const persistDurableResult = async (text: string) => {
             try {
-              await saveMessages({
-                messages: [{
-                  attachments: [],
-                  chatId: id,
-                  createdAt: new Date(),
-                  id: generateUUID(),
-                  parts: [{ text, type: "text" }, taskStatusPart(text)],
-                  role: "assistant",
-                }],
-              });
+              await saveDurableReport(id, reference, text);
             } catch (error) {
               logger.error("chat.durable.persist_failed", { chatId: id, error, runId: runIdForTask });
               throw error;

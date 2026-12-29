@@ -180,6 +180,32 @@ def _make_runner(*, generator, max_total_seconds: float) -> tuple[TaskRunner, Ta
 
 
 class TaskRunnerTests(unittest.TestCase):
+    def test_core_services_profile_resolves_tag_and_explicit_path(self):
+        from project_profiles import resolve_project_profiles
+
+        for request in ("@core-services update documentation", "read /opt/core-services/README.md"):
+            profiles = resolve_project_profiles(request)
+            self.assertEqual([profile.root for profile in profiles], ["/opt/core-services"])
+
+    def test_evaluator_receives_recorded_evidence_and_coverage_limits(self):
+        captured = []
+
+        class RecordingEvaluator(FakeAgent):
+            async def run(self, prompt, session=None):
+                captured.append(prompt)
+                return await super().run(prompt, session=session)
+
+        runner, task = _make_runner(generator=FakeAgent("did it"), max_total_seconds=3600)
+        task.model = "chosen/model"
+        task.project_scopes = ["/opt/core-services"]
+        task.tool_activity = [{"step": 1, "tool": "read_file", "error": False}]
+        runner.evaluator_agent = RecordingEvaluator("VERDICT: PARTIAL")
+        asyncio.run(runner.run())
+        self.assertEqual(len(captured), 1)
+        self.assertIn('"model": "chosen/model"', captured[0])
+        self.assertIn('"tool": "read_file"', captured[0])
+        self.assertIn("not a complete host audit", captured[0])
+
     def test_retryable_tool_fails_step_after_retry_limit(self):
         # New policy (replaces pause-for-correction): a retryable tool error may
         # be retried, but on the TOOL_RETRY_LIMIT-th failure the step FAILS fast

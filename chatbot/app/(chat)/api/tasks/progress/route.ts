@@ -1,6 +1,9 @@
 import { auth } from "@/app/(auth)/auth";
-import { getChatById } from "@/lib/db/queries";
+import { getChatById, getDurableReference, hasDurableReport, saveDurableReport } from "@/lib/db/queries";
 import { getDurableTaskSnapshot } from "@/lib/ai/tools/delegate-agent-framework";
+import { AGENT_FRAMEWORK_URL } from "@/lib/ai/harness-url";
+import { recoverDurableState } from "@/lib/ai/durable-delivery";
+import { logger } from "@/lib/logger";
 
 // D1: the browser-owned durable-progress channel (see
 // core-services/docs/durable-progress-streaming.md). While a durable task
@@ -39,11 +42,22 @@ export async function GET(request: Request) {
   }
 
   const snapshot = getDurableTaskSnapshot(chatId);
-  if (!snapshot) {
-    // No durable task is registered for this chat right now. Distinguish
-    // "gone" from "broken" so the client can stop polling quietly.
-    return Response.json({ error: "no active durable task" }, { status: 404 });
+  if (snapshot && snapshot.taskStatus !== "delivery_failed") {
+    return Response.json(snapshot);
   }
-
-  return Response.json(snapshot);
+  try {
+    const reference = await getDurableReference(chatId);
+    if (!reference) return Response.json({ error: "no active durable task" }, { status: 404 });
+    if (await hasDurableReport(chatId, reference.reportId)) {
+      return Response.json({ delegationId: `durable-${reference.runId}`, terminal: true, status: "completed", message: "Task report is saved." });
+    }
+    const response = await fetch(`${AGENT_FRAMEWORK_URL}/platform/tasks/${encodeURIComponent(chatId)}?subject_id=${encodeURIComponent(session.user.id)}`, { signal: AbortSignal.timeout(15000) });
+    if (!response.ok) throw new Error(`Task recovery returned HTTP ${response.status}`);
+    const recovered = recoverDurableState(await response.json(), chatId, reference);
+    if (recovered.report !== null) await saveDurableReport(chatId, reference, recovered.report, recovered.model);
+    return Response.json(recovered.snapshot);
+  } catch (error) {
+    logger.warn("chat.durable.recovery_failed", { chatId, error });
+    return Response.json({ error: "Task state could not be recovered yet. No work was resubmitted." }, { status: 503 });
+  }
 }

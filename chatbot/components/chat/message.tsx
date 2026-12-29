@@ -38,6 +38,16 @@ import { MessageReasoning } from "./message-reasoning";
 import { PreviewAttachment } from "./preview-attachment";
 import { Weather } from "./weather";
 
+function VerificationResult({ verdict, verification }: { verdict?: string; verification?: string }) {
+  if (!verdict && !verification) return null;
+  return (
+    <section className={cn("my-2 border-l-2 pl-3", verdict === "PASS" ? "border-emerald-600" : "border-amber-600")} data-testid="task-verification">
+      <strong>Verification: {verdict ?? "Not established"}</strong>
+      {verification ? <p className="mt-1 whitespace-pre-wrap break-words text-foreground">{verification.replace(/^## Verification:[^\n]*\n?/, "")}</p> : null}
+    </section>
+  );
+}
+
 function MessageTimestamp({ createdAt }: { createdAt?: string }) {
   const [label, setLabel] = useState("");
 
@@ -496,7 +506,7 @@ const PurePreviewMessage = ({
     if (type === "text") {
       const presentation = isAssistant
         ? presentAgentFrameworkOutput(part.text)
-        : { content: part.text, isFailure: false, kind: "markdown" as const };
+        : { content: part.text, isFailure: false, kind: "markdown" as const, verdict: undefined, verification: undefined };
       return (
         <MessageContent
           className={cn(
@@ -511,6 +521,7 @@ const PurePreviewMessage = ({
           data-testid="message-content"
           key={key}
         >
+          <VerificationResult verdict={presentation.verdict} verification={presentation.verification} />
           {presentation.kind === "failure" ? (
             <div className="flex flex-col gap-2 whitespace-pre-wrap break-words">
               {presentation.content.split("\n\n").map((paragraph) => (
@@ -856,6 +867,7 @@ const PurePreviewMessage = ({
             data-testid="agent-framework-report"
             key={toolCallId}
           >
+            <VerificationResult verdict={presentation.verdict} verification={presentation.verification} />
             <MessageResponse>
               {sanitizeText(presentation.content)}
             </MessageResponse>

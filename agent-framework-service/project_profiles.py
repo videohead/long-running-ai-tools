@@ -28,6 +28,21 @@ class ProjectProfile:
 
 PROJECT_PROFILES: tuple[ProjectProfile, ...] = (
     ProjectProfile(
+        project_id="core-services",
+        aliases=("core-services", "core services"),
+        root="/opt/core-services",
+        architecture="Authenticated chatbot, Agent Framework, Task Gateway and host/browser MCP services",
+        runtime="Single-host Docker Compose platform",
+        toolchain_strategy="service-pinned-docker-tests",
+        start_command="/opt/core-services/scripts/stack start",
+        validation_command="/opt/core-services/test-utilities/run chatbot-unit",
+        instructions=(
+            "/opt/core-services/chatbot/AGENTS.md",
+            "/opt/core-services/.github/instructions/test-utilities.instructions.md",
+        ),
+        notes=("Preserve existing staged and unstaged edits. Do not deploy or restart services unless requested.",),
+    ),
+    ProjectProfile(
         project_id="songbrain",
         aliases=("songbrain", "song brain"),
         root="/opt/dev-projects/songbrain",
