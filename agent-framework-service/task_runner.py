@@ -1148,13 +1148,18 @@ class TaskRunner:
                 tool_counts: dict[str, int] = {}
                 for call in step_activity:
                     tool_counts[call["tool"]] = tool_counts.get(call["tool"], 0) + 1
-                    task.tool_activity.append(
-                        {
-                            "step": step.step,
-                            "tool": call["tool"],
-                            "error": call.get("error", False),
-                        }
-                    )
+                    entry = {
+                        "step": step.step,
+                        "tool": call["tool"],
+                        "error": call.get("error", False),
+                    }
+                    # Only present on failures; keeps the failure CLASS
+                    # (rejected shell syntax vs a real tool fault) countable
+                    # from the task record instead of inferable only by
+                    # reading raw session transcripts.
+                    if call.get("error_type"):
+                        entry["error_type"] = call["error_type"]
+                    task.tool_activity.append(entry)
                 del task.tool_activity[:-200]
                 summary = ", ".join(
                     f"{name} x{count}" for name, count in tool_counts.items()

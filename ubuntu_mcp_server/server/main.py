@@ -88,6 +88,48 @@ class SecurityViolation(Exception):
     pass
 
 
+# Shell builtins have no binary on PATH, so shutil.which() fails for them and
+# they used to surface as "Command not found or not executable: cd" -- a
+# non-retryable SecurityViolation that killed the step outright. They are
+# really correctable model errors, so validate_command raises a retryable
+# ValueError carrying the guidance below. Commands that also exist as real
+# binaries (echo, test, pwd, printf, kill) resolve through which() and never
+# reach this table.
+SHELL_BUILTINS = frozenset({
+    ".", "alias", "bg", "cd", "declare", "eval", "exec", "export", "fg",
+    "history", "jobs", "let", "local", "popd", "pushd", "readonly", "set",
+    "shopt", "source", "trap", "ulimit", "umask", "unalias", "unset", "wait",
+})
+
+# Per-builtin redirection to the supported tool argument or call shape. Keeps
+# the error actionable rather than merely descriptive: the point is to tell the
+# model what to do instead, not only that it was wrong.
+SHELL_BUILTIN_GUIDANCE = {
+    "cd": (
+        "Pass the directory as the working_dir argument instead, and run the "
+        "real command on its own (working_dir='/opt/x', command='ls')."
+    ),
+    "pushd": "Pass the directory as the working_dir argument instead.",
+    "popd": "Pass the directory as the working_dir argument instead.",
+    "export": (
+        "Environment variables cannot be set this way. Invoke the target "
+        "program directly, or use 'env NAME=value program args'."
+    ),
+    "source": "Run the target program directly instead of sourcing a script.",
+    ".": "Run the target program directly instead of sourcing a script.",
+    "eval": "Run the intended program directly as a single executable call.",
+}
+
+# Dev toolchains the image intentionally omits (see Dockerfile: only core
+# utilities plus rg, git, and the docker CLI). Observed in session data as
+# repeat "Command not found" rejections, because the bare error never said
+# where the toolchain actually lives.
+CONTAINER_ONLY_TOOLCHAIN = frozenset({
+    "node", "npm", "npx", "pnpm", "yarn", "tsc", "next",
+    "pip", "pip3", "poetry", "pytest", "uv",
+})
+
+
 class PermissionLevel(Enum):
     """Define permission levels for operations"""
     READ_ONLY = "read_only"
@@ -471,12 +513,48 @@ class SecurityChecker:
                 raise SecurityViolation("Invalid sudo command: missing command to execute.")
             base_command = cmd_parts[1]
 
+        # Shell-syntax rejection runs BEFORE executable resolution. It used to
+        # run last, which made it dead code for the most common form of the
+        # mistake: in "cd /opt/x && ls" the first token is `cd`, so
+        # shutil.which() failed first and raised a NON-retryable
+        # SecurityViolation -- the chain/pipe guidance below was never reached
+        # and the step failed fast instead of letting the model re-express the
+        # command. Observed in session data as the single most frequent
+        # rejection. Checked here so any chained/piped command gets the same
+        # correctable error regardless of which token leads it.
+        self._reject_shell_syntax(cmd_parts)
+
         # Resolve the full path of the command to prevent PATH manipulation
         full_command_path = shutil.which(base_command)
         if not full_command_path:
             # Command not found in PATH - check if it's an absolute path
             if os.path.isabs(base_command) and os.path.exists(base_command) and os.access(base_command, os.X_OK):
                 full_command_path = base_command
+            elif base_command in SHELL_BUILTINS:
+                # A shell builtin is a correctable model error, not a security
+                # violation: there is no binary to run, but the intent maps
+                # onto a tool argument (working_dir) or a separate call.
+                # ValueError keeps it retryable so the model self-corrects.
+                raise ValueError(
+                    f"'{base_command}' is a shell builtin, not an executable, and "
+                    "execute_command runs one program directly without a shell. "
+                    + SHELL_BUILTIN_GUIDANCE.get(
+                        base_command,
+                        "Re-express this as a single executable plus arguments.",
+                    )
+                )
+            elif base_command in CONTAINER_ONLY_TOOLCHAIN:
+                # Stays non-retryable: the binary genuinely is not in this
+                # image, so re-running it cannot succeed and retrying only
+                # burns the step budget. The message names the supported
+                # route so the report, evaluator, and next run inherit it
+                # instead of rediscovering the dead end.
+                raise SecurityViolation(
+                    f"Command not found or not executable: {base_command}. The MCP "
+                    "image deliberately ships no Node/Python project toolchain. Run it "
+                    f"inside the project's container ('docker exec <container> {base_command} ...'), "
+                    "or use the project's documented Docker Compose build."
+                )
             else:
                 raise SecurityViolation(f"Command not found or not executable: {base_command}")
 
@@ -499,8 +577,13 @@ class SecurityChecker:
         if command_basename == "docker":
             self._validate_docker_command(cmd_parts)
 
-        # Additional dangerous pattern checks in full command string
-        # These checks are particularly important if `use_shell_exec` is True.
+        return cmd_parts
+
+    def _reject_shell_syntax(self, cmd_parts: List[str]) -> None:
+        """Reject shell metacharacters with a correctable, retryable error.
+
+        These checks are particularly important if `use_shell_exec` is True.
+        """
         dangerous_patterns = {
             '`': "Backticks (command substitution)",
             '$(': "Dollar-parenthesis (command substitution)",
@@ -528,8 +611,6 @@ class SecurityChecker:
                     "instead of cd, chaining, pipes, redirects, or shell conditionals. "
                     "Re-express this as a single executable plus arguments (no pipe/chain)."
                 )
-
-        return cmd_parts
 
     def _validate_docker_command(self, cmd_parts: List[str]) -> None:
         """Guard docker CLI invocations against mutating protected containers.

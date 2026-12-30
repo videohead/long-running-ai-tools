@@ -7,6 +7,7 @@ runner advertised but did not previously enforce, plus a happy-path completion.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import unittest
 from types import SimpleNamespace
@@ -361,6 +362,54 @@ class TaskRunnerTests(unittest.TestCase):
         self.assertFalse(_tool_result_failed([
             SimpleNamespace(type="text", text='{"return_code":0,"stdout":"ok"}')
         ]))
+
+    def test_tool_activity_records_error_type_for_failed_calls(self):
+        """Rejected shell syntax must be countable as its own failure class.
+
+        Activity entries carried only a boolean, so a correctable misuse
+        (ValueError from the MCP shell-syntax guard) was indistinguishable
+        from a real tool fault when measuring what runs actually fail on.
+        """
+        from pipeline import extract_tool_activity
+
+        response = SimpleNamespace(messages=[
+            SimpleNamespace(
+                role="assistant",
+                contents=[
+                    _function_call("execute_command", "call-1"),
+                    _function_call("read_file", "call-2"),
+                ],
+            ),
+            SimpleNamespace(
+                role="tool",
+                contents=[
+                    SimpleNamespace(
+                        type="function_result",
+                        call_id="call-1",
+                        result=[SimpleNamespace(type="text", text=json.dumps({
+                            "error": True,
+                            "error_type": "ValueError",
+                            "retryable": True,
+                            "message": "Shell syntax is not supported by execute_command",
+                        }))],
+                    ),
+                    SimpleNamespace(
+                        type="function_result",
+                        call_id="call-2",
+                        result=[SimpleNamespace(
+                            type="text", text='{"return_code":0,"stdout":"ok"}'
+                        )],
+                    ),
+                ],
+            ),
+        ])
+
+        activity = extract_tool_activity(response)
+
+        self.assertEqual(
+            [(c["tool"], c["error"], c.get("error_type")) for c in activity],
+            [("execute_command", True, "ValueError"), ("read_file", False, None)],
+        )
 
     def test_planner_timeout_has_actionable_nonempty_message(self):
         runner, _ = _make_runner(

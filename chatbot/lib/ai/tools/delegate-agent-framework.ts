@@ -463,6 +463,11 @@ export function getDurableTaskSnapshot(chatId: string) {
   return durableTaskRegistry.get(chatId)?.snapshot;
 }
 
+export function updateDurableProgress(chatId: string, update: Partial<DurableTaskSnapshot>) {
+  const entry = durableTaskRegistry.get(chatId);
+  if (entry && !entry.snapshot.terminal) entry.snapshot = { ...entry.snapshot, ...update };
+}
+
 /**
  * Register a durable task so the browser can re-attach to it via
  * GET /api/tasks/progress even after the originating /api/chat response has

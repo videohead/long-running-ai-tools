@@ -129,4 +129,15 @@ MCP callers always use host-facing `/opt/...` paths. Ubuntu MCP maps those to `/
 
 Tool failures are structured results with `error`, `error_type`, `message`, `retryable`, and `suggestion`. Nonzero command exits are failures. The generator must correct and retry once; an unrecovered final tool failure marks the plan step failed rather than completed.
 
+`retryable` separates two failure classes, and the distinction decides whether a run survives:
+
+| Class | `error_type` | `retryable` | Harness effect |
+| --- | --- | --- | --- |
+| Correctable misuse: shell syntax (`\|`, `&&`, `;`, redirects, substitution) or a shell builtin such as `cd` | `ValueError` | yes | The model re-expresses the command and continues |
+| Policy boundary: unknown or non-whitelisted binary, forbidden path, sudo | `SecurityViolation` | no | The step fails fast rather than letting the model flail |
+
+Shell-syntax rejection is evaluated before the executable is resolved. That ordering matters: `cd /opt/x && ls` leads with a builtin, so resolving the executable first used to raise a non-retryable `SecurityViolation` and kill the step before the chaining guidance was ever produced. Builtins now return the retryable error and name `working_dir` as the supported alternative.
+
+Failed entries in `tool_activity` carry the reporting `error_type`, so rejected shell calls can be counted as their own class instead of estimated by reading transcripts.
+
 For Node projects, consult the profile and project instructions. Use `docker exec` only when the runtime container has development tools. For a production-only runtime such as AudioBrain's nginx image, use the documented Compose/start build so the Node build stage performs validation.

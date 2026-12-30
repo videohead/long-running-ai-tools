@@ -38,6 +38,7 @@ import {
   callAgentFrameworkPlatformTask,
   createAgentFrameworkTool,
   registerDurableTask,
+  updateDurableProgress,
 } from "@/lib/ai/tools/delegate-agent-framework";
 import { editDocument } from "@/lib/ai/tools/edit-document";
 import { getWeather } from "@/lib/ai/tools/get-weather";
@@ -568,6 +569,16 @@ export async function POST(request: Request) {
             runIdForTask,
             chatModel,
             (update) => {
+              updateDurableProgress(id, {
+                message: update.message,
+                elapsedS: update.elapsedS,
+                history: update.history,
+                iteration: update.iteration,
+                maxIterations: update.maxIterations,
+                modelCalls: update.modelCalls,
+                toolActivity: update.toolActivity,
+                tokensUsed: update.tokensUsed,
+              });
               dataStream.write({
                 data: {
                   elapsedS: update.elapsedS,

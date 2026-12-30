@@ -1435,6 +1435,7 @@ def extract_tool_activity(result: AgentResponse | None) -> list[dict[str, Any]]:
     if result is None:
         return []
     errors_by_call_id: dict[str, bool] = {}
+    error_types_by_call_id: dict[str, str] = {}
     calls: list[dict[str, Any]] = []
     for msg in result.messages:
         for content in getattr(msg, "contents", None) or []:
@@ -1479,11 +1480,49 @@ def extract_tool_activity(result: AgentResponse | None) -> list[dict[str, Any]]:
                 failed = _tool_result_failed(raw)
                 if failed:
                     errors_by_call_id[str(call_id)] = True
+                    error_type = _tool_result_error_type(raw)
+                    if error_type:
+                        error_types_by_call_id[str(call_id)] = error_type
     for call in calls:
         call_id = call.pop("_call_id", None)
         if call_id is not None:
             call["error"] = errors_by_call_id.get(call_id, False)
+            error_type = error_types_by_call_id.get(call_id)
+            if error_type:
+                call["error_type"] = error_type
     return calls
+
+
+def _tool_result_error_type(raw: Any) -> str | None:
+    """Return the ``error_type`` a failing tool payload reported, if any.
+
+    Failures were recorded only as a boolean, so a whole class of them was
+    uncountable: rejected shell syntax and other correctable misuse looked
+    identical to genuine tool faults in tool_activity and the call ledger.
+    Carrying the type makes "what fraction of failures are rejected shell
+    calls" a query instead of an eyeball estimate.
+    """
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            found = _tool_result_error_type(item)
+            if found:
+                return found
+        return None
+    if getattr(raw, "type", None) == "text":
+        return _tool_result_error_type(getattr(raw, "text", ""))
+    if isinstance(raw, dict):
+        if raw.get("type") == "text":
+            return _tool_result_error_type(raw.get("text", ""))
+        error_type = raw.get("error_type")
+        return str(error_type)[:60] if error_type else None
+    text = raw if isinstance(raw, str) else json.dumps(raw, default=str)
+    try:
+        decoded = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(decoded, (dict, list)):
+        return _tool_result_error_type(decoded)
+    return None
 
 
 def _tool_result_failed(raw: Any) -> bool:

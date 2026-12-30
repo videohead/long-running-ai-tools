@@ -51,6 +51,7 @@ from context_manager import context_manager
 from memory_client import MemoryServiceClient
 from project_profiles import (
     PROJECT_PROFILES,
+    explicit_project_root,
     resolve_project_profiles,
     resolve_project_resolution,
     resolve_verified_projects,
@@ -2188,12 +2189,13 @@ def _mcp_json_list(raw: Any) -> list[Any]:
 
 async def _project_preflight(task: TaskState) -> str | None:
     message = task.pending_user_input or task.message
-    if not (task.project_profiles or task.unresolved_projects or "/opt/dev-projects" in message
+    if not (task.project_profiles or task.unresolved_projects or "/opt/dev-projects" in message or "project root:" in message.lower()
             or re.search(r"(?<![\w/])@[A-Za-z]", message)):
         return None
     try:
         selected_profiles = resolve_project_profiles(message)
-        needs_inventory = not selected_profiles or any(profile.root.startswith("/opt/dev-projects/") for profile in selected_profiles)
+        override = explicit_project_root(message)
+        needs_inventory = not override and (not selected_profiles or any(profile.root.startswith("/opt/dev-projects/") for profile in selected_profiles))
         inventory = []
         if needs_inventory:
             async with asyncio.timeout(15):
@@ -2204,7 +2206,7 @@ async def _project_preflight(task: TaskState) -> str | None:
                  and isinstance(item.get("name"), str) and not item.get("is_symlink")]
         verified_roots = []
         for profile in selected_profiles:
-            if not profile.root.startswith("/opt/dev-projects/"):
+            if override or not profile.root.startswith("/opt/dev-projects/"):
                 async with asyncio.timeout(15):
                     root_result = await mcp_tool.call_tool("list_directory", path=profile.root)
                 _mcp_json_list(root_result)

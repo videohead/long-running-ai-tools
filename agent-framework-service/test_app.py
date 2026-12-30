@@ -93,6 +93,16 @@ class HarnessCompletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.profiles, [])
         self.assertTrue(result.unresolved)
 
+    async def test_explicit_root_preflight_checks_selected_directory_only(self):
+        for root in ("/srv/custom-project", "/opt/dev-projects/custom-project"):
+            task = service.TaskState(task_id="root", session_id="root", run_id="root", message=f"Project root: {root}\nUpdate docs")
+            with patch.object(service.mcp_tool, "call_tool", new=AsyncMock(return_value="[]")) as call:
+                self.assertIsNone(await service._project_preflight(task))
+                call.assert_awaited_once_with("list_directory", path=root)
+            self.assertEqual(task.project_scopes, [root])
+        with patch.object(service.mcp_tool, "call_tool", new=AsyncMock(side_effect=PermissionError("denied"))):
+            self.assertIn("Project discovery failed", await service._project_preflight(task))
+
     def test_command_context_instructions_distinguish_host_and_container_paths(self):
         from pipeline import GENERATOR_CONFIG
 

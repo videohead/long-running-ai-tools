@@ -131,6 +131,47 @@ class PolicyConfigTests(unittest.TestCase):
         ):
             checker.validate_command("ls /opt; echo done")
 
+    def test_chain_led_by_shell_builtin_is_retryable_shell_syntax_error(self):
+        checker = SecurityChecker(create_secure_policy())
+
+        # Regression: the shell-syntax check used to run AFTER executable
+        # resolution, so "cd ... && ..." died on shutil.which('cd') as a
+        # non-retryable SecurityViolation and the chain guidance never ran.
+        # The step then failed fast instead of letting the model re-express it.
+        with self.assertRaisesRegex(
+            ValueError,
+            "Shell syntax is not supported by execute_command",
+        ):
+            checker.validate_command("cd /opt/core-services && ls")
+
+    def test_bare_shell_builtin_points_at_working_dir_and_stays_retryable(self):
+        checker = SecurityChecker(create_secure_policy())
+
+        with self.assertRaises(ValueError) as caught:
+            checker.validate_command("cd /opt/core-services")
+
+        message = str(caught.exception)
+        self.assertNotIsInstance(caught.exception, SecurityViolation)
+        self.assertIn("shell builtin", message)
+        self.assertIn("working_dir", message)
+
+    def test_unknown_command_is_still_a_security_violation(self):
+        checker = SecurityChecker(create_secure_policy())
+
+        # The builtin carve-out must not weaken the genuine not-found case.
+        with self.assertRaises(SecurityViolation):
+            checker.validate_command("definitelynotarealbinary --help")
+
+    def test_missing_toolchain_fails_fast_but_names_the_supported_route(self):
+        checker = SecurityChecker(create_secure_policy())
+
+        # Still non-retryable (the binary is genuinely absent, so retrying
+        # only burns budget), but the message must point at docker exec.
+        with self.assertRaises(SecurityViolation) as caught:
+            checker.validate_command("npm run build")
+
+        self.assertIn("docker exec", str(caught.exception))
+
     def test_loads_valid_policy_values(self):
         with tempfile.TemporaryDirectory(dir="/host/tmp") as directory:
             path = Path(directory) / "policy.json"
